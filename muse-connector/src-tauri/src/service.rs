@@ -265,13 +265,19 @@ impl ServiceController {
             .err()
             .filter(|error| !is_missing(error))
             .map(format_io_error);
-        let config = loaded.unwrap_or_else(|_| BridgeConfig {
+        let mut config = loaded.unwrap_or_else(|_| BridgeConfig {
             port: profile.default_port(),
             exec_concurrency_limit: crate::core::config::DEFAULT_EXEC_CONCURRENCY_LIMIT,
             exec_memory_limit_mb: None,
             read_only: true,
             roots: Default::default(),
         });
+        // 界面保存的本机端口优先于 config.json；开发模式固定 18795 不受影响。
+        if !profile.is_development()
+            && let Some(local_port) = desktop.local_port.filter(|port| *port != 0)
+        {
+            config.port = local_port;
+        }
         let paths = BridgePaths {
             config: profile.config_path(),
             token: profile.token_path(),
@@ -2419,6 +2425,92 @@ impl ServiceController {
             Ok(true)
         })?;
         crate::profile::set_current_language(language);
+        Ok(())
+    }
+    /// 保存本机文件服务监听端口（设置页「本机服务端口」）。
+    /// 持久化到 desktop-state.json 的 local_port，启动时覆盖 config.json 的 port；
+    /// 服务运行中则自动重启使新端口生效，失败时恢复旧端口。
+    pub async fn set_local_port(&self, port: u16) -> Result<(), String> {
+        if port == 0 {
+            return Err(msg(
+                "端口必须在 1–65535 之间",
+                "The port must be between 1 and 65535",
+                "ポート番号は 1〜65535 の範囲で指定してください",
+                "포트는 1~65535 사이여야 합니다",
+            ));
+        }
+        if self.profile.is_development() {
+            return Err(msg(
+                "开发模式固定使用端口 18795。",
+                "Development mode always uses port 18795.",
+                "開発モードではポート 18795 が固定です。",
+                "개발 모드에서는 포트 18795가 고정되어 있습니다.",
+            ));
+        }
+        let mut runtime = self.runtime.lock().await;
+        let old_port = self.api.config_snapshot().port;
+        let previous = self.desktop_state().local_port;
+        if old_port == port && previous == Some(port) {
+            return Ok(());
+        }
+        let resume = self.desktop.read().unwrap().desired_enabled;
+        if runtime.api_task.is_some() {
+            self.stop_locked(&mut runtime).await?;
+        }
+        if let Err(e) = self.update_desktop(|state| {
+            state.local_port = Some(port);
+            Ok(true)
+        }) {
+            if resume {
+                let _ = self.start_locked(&mut runtime).await;
+            }
+            return Err(e);
+        }
+        self.api.set_config_port(port);
+        if resume && let Err(e) = self.start_locked(&mut runtime).await {
+            let _ = self.stop_locked(&mut runtime).await;
+            let _ = self.update_desktop(|state| {
+                state.local_port = previous;
+                Ok(true)
+            });
+            self.api.set_config_port(old_port);
+            let restored = self.start_locked(&mut runtime).await;
+            return Err(msgf(
+                "本机端口 {} 无法启用：{}；{}",
+                "Local port {} could not be activated: {}; {}",
+                "ローカルポート {} を有効化できませんでした: {}。{}",
+                "로컬 포트 {}을(를) 활성화하지 못했습니다: {}; {}",
+                &[
+                    &port,
+                    &e,
+                    &if restored.is_ok() {
+                        msg(
+                            "已恢复原端口",
+                            "the original port was restored",
+                            "元のポートに復元しました",
+                            "원래 포트로 복원했습니다",
+                        )
+                    } else {
+                        msg(
+                            "恢复原端口失败，请检查运行日志",
+                            "restoring the original port failed; check the runtime logs",
+                            "元のポートへの復元に失敗しました。実行ログを確認してください",
+                            "원래 포트 복원에 실패했습니다. 런타임 로그를 확인하세요",
+                        )
+                    },
+                ],
+            ));
+        }
+        self.logs.runtime_entry(
+            "info",
+            &msgf(
+                "本机服务端口已改为 {}",
+                "Local service port changed to {}",
+                "ローカルサービスポートを {} に変更しました",
+                "로컬 서비스 포트를 {}(으)로 변경했습니다",
+                &[&port],
+            ),
+        );
         Ok(())
     }
     pub async fn save_device_name(

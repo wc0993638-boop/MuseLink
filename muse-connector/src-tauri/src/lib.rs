@@ -606,6 +606,10 @@ async fn save_preferences(
         .await
 }
 #[tauri::command]
+async fn set_local_port(port: u16, state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.set_local_port(port).await
+}
+#[tauri::command]
 async fn save_device_name(
     name: String,
     update_muse: bool,
@@ -2449,6 +2453,7 @@ pub fn run() {
             save_provider,
             rotate_file_token,
             save_preferences,
+            set_local_port,
             save_device_name,
             confirm_device_name,
             set_language,

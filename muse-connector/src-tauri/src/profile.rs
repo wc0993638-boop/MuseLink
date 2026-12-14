@@ -437,6 +437,10 @@ pub struct DesktopState {
     pub permission_mode: String,
     pub capabilities: Vec<String>,
     pub agent_token_ref: Option<String>,
+    /// 本机文件服务监听端口（设置页「本机服务端口」保存）；
+    /// 未设置时沿用 config.json 的 port（默认 18790）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
 }
 impl Default for DesktopState {
     fn default() -> Self {
@@ -458,6 +462,7 @@ impl Default for DesktopState {
             permission_mode: "request_approval".into(),
             capabilities: vec![],
             agent_token_ref: None,
+            local_port: None,
         }
     }
 }
@@ -1414,5 +1419,20 @@ mod tests {
             18795
         );
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn desktop_state_local_port_roundtrips_and_defaults_to_none() {
+        let state = DesktopState {
+            local_port: Some(18890),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let loaded: DesktopState = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.local_port, Some(18890));
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("local_port");
+        let legacy: DesktopState = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.local_port, None);
     }
 }

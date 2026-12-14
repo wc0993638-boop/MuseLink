@@ -518,6 +518,11 @@ impl ApiState {
         *self.inner.config.write().unwrap() = cfg;
         Ok(())
     }
+    /// 只更新内存中的监听端口（持久化由 desktop-state.json 的 local_port 负责），
+    /// 不要求开放目录非空，文件夹模式下也能改端口。
+    pub fn set_config_port(&self, port: u16) {
+        self.inner.config.write().unwrap().port = port;
+    }
     pub fn rotate_token(&self) -> Result<(), String> {
         self.rotate_token_if(|_| true).map(|_| ())
     }

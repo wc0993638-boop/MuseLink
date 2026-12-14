@@ -5,6 +5,7 @@ import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel, FieldContent, FieldDescription } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ClearLogsDialog, { type ClearLogsScope } from "@/components/clear-logs-dialog";
 import LogExportDialog from "@/components/log-export-dialog";
@@ -41,6 +42,11 @@ export default function Settings({
   const [exportOpen, setExportOpen] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [clearScope, setClearScope] = useState<ClearLogsScope>("all");
+  const [portText, setPortText] = useState("");
+  const configuredPort = s?.config.port;
+  useEffect(() => {
+    if (configuredPort != null) setPortText(String(configuredPort));
+  }, [configuredPort]);
 
   useEffect(() => {
     if (!clearLogsRequest) return;
@@ -61,6 +67,8 @@ export default function Settings({
   const canRebuildIndex = indexStatus.state === "cleared" && savedSearch;
   const tokenCount = s.agent_tokens.length;
   const legacyApiEnabled = s.legacy_api_enabled;
+  const portValue = Number(portText);
+  const portValid = Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535;
   const canToggleLegacyApi = legacyApiEnabled || s.legacy_api_can_enable;
 
   const indexDescription = `${
@@ -138,6 +146,36 @@ export default function Settings({
                 disabled={!!busy}
                 onCheckedChange={updateNotificationsEnabled => void run(t("正在保存更新提醒偏好"), "save_preferences", { updateNotificationsEnabled }, t("更新提醒偏好已保存"))}
               />
+            </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="local-port">{t("本机服务端口")}</FieldLabel>
+                <FieldDescription>
+                  {development
+                    ? t("开发模式固定使用端口 18795。")
+                    : t("本机文件服务监听的端口。被其他程序占用时，改一个空闲端口，保存后自动重启服务。")}
+                  {s.status.api_up ? ` ${t("当前生效：{0}", `127.0.0.1:${s.status.api_port}`)}` : ""}
+                  {portText !== "" && !portValid ? ` ${t("端口必须在 1–65535 之间")}` : ""}
+                </FieldDescription>
+              </FieldContent>
+              <div className="flex shrink-0 items-center gap-2">
+                <Input
+                  id="local-port"
+                  className="w-28"
+                  inputMode="numeric"
+                  value={portText}
+                  disabled={!!busy || development}
+                  onChange={event => setPortText(event.target.value.replace(/[^0-9]/g, ""))}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!!busy || development || !portValid || portValue === s.config.port}
+                  onClick={() => void run(t("正在保存本机端口"), "set_local_port", { port: portValue }, t("本机端口已保存，服务已按新端口重启"))}
+                >
+                  {t("保存")}
+                </Button>
+              </div>
             </Field>
           </FieldGroup>
         </CardContent>

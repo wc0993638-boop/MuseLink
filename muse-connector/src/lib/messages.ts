@@ -1,4 +1,10 @@
 export const english = {
+  "本机服务端口": "Local service port",
+  "本机文件服务监听的端口。被其他程序占用时，改一个空闲端口，保存后自动重启服务。": "Port the local file service listens on. If another program is using it, pick a free port; saving restarts the service automatically.",
+  "正在保存本机端口": "Saving local port",
+  "本机端口已保存，服务已按新端口重启": "Local port saved; the service restarted on the new port",
+  "端口必须在 1–65535 之间": "The port must be between 1 and 65535",
+  "开发模式固定使用端口 18795。": "Development mode always uses port 18795.",
   "部分日志仅保存在内存中": "Some logs are only in memory",
   "部分日志不可用": "Some logs are unavailable",
   "日志读取不完整": "Couldn't load all logs",
@@ -1480,6 +1486,12 @@ export const english = {
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
+  "本机服务端口": "ローカルサービスポート",
+  "本机文件服务监听的端口。被其他程序占用时，改一个空闲端口，保存后自动重启服务。": "ローカルファイルサービスが待ち受けるポートです。他のプログラムに占有されている場合は空きポートに変更してください。保存するとサービスが自動で再起動します。",
+  "正在保存本机端口": "ローカルポートを保存しています",
+  "本机端口已保存，服务已按新端口重启": "ローカルポートを保存し、新しいポートでサービスを再起動しました",
+  "端口必须在 1–65535 之间": "ポート番号は 1〜65535 の範囲で指定してください",
+  "开发模式固定使用端口 18795。": "開発モードではポート 18795 が固定です。",
   "部分日志仅保存在内存中": "一部のログはメモリ内にのみ残っています",
   "部分日志不可用": "一部のログを利用できません",
   "日志读取不完整": "ログをすべて読み込めませんでした",
@@ -2961,6 +2973,12 @@ export const japanese: Record<keyof typeof english, string> = {
 };
 
 export const korean: Record<keyof typeof english, string> = {
+  "本机服务端口": "로컬 서비스 포트",
+  "本机文件服务监听的端口。被其他程序占用时，改一个空闲端口，保存后自动重启服务。": "로컬 파일 서비스가 수신 대기하는 포트입니다. 다른 프로그램이 사용 중이면 비어 있는 포트로 바꾸세요. 저장하면 서비스가 자동으로 다시 시작됩니다.",
+  "正在保存本机端口": "로컬 포트를 저장하는 중",
+  "本机端口已保存，服务已按新端口重启": "로컬 포트를 저장했고 새 포트로 서비스를 다시 시작했습니다",
+  "端口必须在 1–65535 之间": "포트는 1~65535 사이여야 합니다",
+  "开发模式固定使用端口 18795。": "개발 모드에서는 포트 18795가 고정되어 있습니다.",
   "部分日志仅保存在内存中": "일부 로그는 메모리에만 남아 있습니다",
   "部分日志不可用": "일부 로그를 사용할 수 없습니다",
   "日志读取不完整": "로그를 모두 불러오지 못했습니다",
