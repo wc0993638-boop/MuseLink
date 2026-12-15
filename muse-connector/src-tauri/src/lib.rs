@@ -662,7 +662,6 @@ async fn pick_executable(
             "파일 선택 창이 완료되지 않았습니다",
         )
     })?
->>>>>>> upstream/main
 }
 #[tauri::command]
 async fn save_device_name(
