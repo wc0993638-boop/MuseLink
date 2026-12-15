@@ -70,6 +70,7 @@ pub struct Snapshot {
     pub access_configured: bool,
     pub file_access: Option<AccessPolicy>,
     pub ntfs_search_service: Option<bool>,
+    pub everything_bundled: bool,
     pub(crate) index_status: IndexStatus,
     pub agent_enabled: bool,
     pub agent_ready: bool,
@@ -325,6 +326,7 @@ impl ServiceController {
             "공유 폴더를 선택하세요",
         );
         access.attach_runtime_logs(logs.clone());
+        let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -560,6 +562,7 @@ impl ServiceController {
             fresh_setup: self.fresh_setup && !initialized && file_access.is_none(),
             file_access,
             ntfs_search_service,
+            everything_bundled: self.access.everything_bundled(),
             index_status,
             agent_enabled,
             agent_ready,
@@ -2417,6 +2420,61 @@ impl ServiceController {
             Ok(true)
         })?;
         Ok(())
+    }
+    pub async fn save_search_backend(
+        &self,
+        settings: crate::profile::SearchBackendSettings,
+    ) -> Result<crate::profile::SearchBackendSettings, String> {
+        let _operation = self.runtime.lock().await;
+        let previous = self.access.search_backend();
+        let access = self.access.clone();
+        let applied = tauri::async_runtime::spawn_blocking(move || {
+            access.apply_search_backend(settings, true)
+        })
+        .await
+        .map_err(|_| {
+            msg(
+                "更新搜索引擎任务未完成",
+                "Updating the search engine did not complete",
+                "検索エンジンの更新が完了しませんでした",
+                "검색 엔진 업데이트가 완료되지 않았습니다",
+            )
+        })??;
+        if let Err(err) = self.update_desktop(|state| {
+            state.search_backend = applied.clone();
+            Ok(true)
+        }) {
+            let access = self.access.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = access.apply_search_backend(previous, false);
+            })
+            .await;
+            return Err(err);
+        }
+        if applied.mode != crate::profile::SearchBackendMode::ExternalCommand {
+            self.prewarm_file_search();
+        }
+        self.status.send_modify(|_| {});
+        Ok(applied)
+    }
+    pub async fn test_external_search(
+        &self,
+        external: crate::profile::ExternalSearchConfig,
+        query: Option<String>,
+    ) -> Result<crate::core::external_search::ExternalSearchTestResult, String> {
+        let access = self.access.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            access.test_external_search(&external, query.as_deref())
+        })
+        .await
+        .map_err(|_| {
+            msg(
+                "测试外部搜索任务未完成",
+                "Testing the external search command did not complete",
+                "外部検索のテストが完了しませんでした",
+                "외부 검색 테스트가 완료되지 않았습니다",
+            )
+        })
     }
     pub async fn save_language(&self, language: Language) -> Result<(), String> {
         let _operation = self.runtime.lock().await;

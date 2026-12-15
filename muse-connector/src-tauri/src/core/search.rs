@@ -86,6 +86,7 @@ pub enum SearchError {
     Busy,
     CursorExpired,
     IndexCleared,
+    ExternalUnavailable,
 }
 
 impl fmt::Display for SearchError {
@@ -120,6 +121,12 @@ impl fmt::Display for SearchError {
                 "The local index was cleared; rebuild it in File Permissions",
                 "ローカルインデックスが消去されました。「ファイル権限」でインデックスを再作成してください",
                 "로컬 인덱스가 지워졌습니다. 파일 권한에서 인덱스를 다시 만드세요",
+            ),
+            Self::ExternalUnavailable => crate::profile::msg(
+                "外部搜索命令暂时不可用，请在「设置 → 数据」检查配置",
+                "The external search command is unavailable; check Settings -> Data",
+                "外部検索コマンドを利用できません。「設定 → データ」で設定を確認してください",
+                "외부 검색 명령을 사용할 수 없습니다. 「설정 → 데이터」에서 구성을 확인하세요",
             ),
         };
         formatter.write_str(&message)
@@ -620,11 +627,9 @@ pub struct SearchIndex {
     state: Mutex<State>,
     dirty: AtomicBool,
     generation: AtomicU64,
-    #[cfg(any(windows, target_os = "macos"))]
     external_pages: Mutex<VecDeque<ExternalCursor>>,
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 struct ExternalCursor {
     token: String,
     signature: u64,
@@ -650,7 +655,6 @@ impl SearchIndex {
             state: Mutex::new(State::default()),
             dirty: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-            #[cfg(any(windows, target_os = "macos"))]
             external_pages: Mutex::new(VecDeque::new()),
         }
     }
@@ -662,7 +666,11 @@ impl SearchIndex {
     pub fn mark_dirty(&self) {
         self.dirty.store(true, AtomicOrdering::Release);
         self.generation.fetch_add(1, AtomicOrdering::AcqRel);
-        #[cfg(any(windows, target_os = "macos"))]
+        self.external_pages.lock().unwrap().clear();
+    }
+
+    pub(super) fn clear_external_pages(&self) {
+        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         self.external_pages.lock().unwrap().clear();
     }
 
@@ -875,7 +883,7 @@ impl SearchIndex {
                 for (root, (alias, base)) in scope.roots.iter().enumerate() {
                     if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
                         && query.matches(&entry)
-                        && unique.insert((root, entry.path.clone()))
+                        && unique.insert((root, entry_dedup_key(&entry.path)))
                     {
                         entries.push(entry);
                     }
@@ -948,6 +956,164 @@ impl SearchIndex {
         }
         check_cancel(cancel)?;
         Ok(Some(output))
+    }
+
+    pub(super) fn search_external_command(
+        &self,
+        config: &crate::profile::ExternalSearchConfig,
+        roots: &BTreeMap<String, PathBuf>,
+        excluded: &[PathBuf],
+        request: &SearchRequest,
+        cancel: &AtomicBool,
+        allows: &impl Fn(&str, &str) -> bool,
+    ) -> Result<Result<Option<SearchResponse>, String>, SearchError> {
+        check_cancel(cancel)?;
+        let scope = Arc::new(Scope::new(roots, excluded)?);
+        let query = Query::new(request, &scope)?;
+        if scope.roots.is_empty() {
+            return Ok(Ok(None));
+        }
+        let signature = query.signature();
+        let now = Instant::now();
+        let (entries, position, covered, backend) = if let Some(cursor) = &request.cursor {
+            if !cursor.starts_with("ex-") {
+                return Ok(Ok(None));
+            }
+            let mut pages = self.external_pages.lock().unwrap();
+            pages.retain(|page| page.expires > now);
+            let pos = pages
+                .iter()
+                .position(|page| page.token == *cursor)
+                .ok_or(SearchError::CursorExpired)?;
+            // 单次有效游标：立即消费，避免并发/重放绕过；作用域或条件不一致时同样失效。
+            let page = pages.remove(pos).unwrap();
+            if page.signature != signature || page.scope != scope {
+                return Err(SearchError::CursorExpired);
+            }
+            (page.entries, page.position, page.covered, page.backend)
+        } else {
+            if request.refresh {
+                self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            let root_paths: Vec<_> = scope.roots.iter().map(|(_, path)| path.clone()).collect();
+            let candidates = match super::external_search::query(
+                config,
+                &root_paths,
+                &query.name,
+                &query.extensions,
+                query.limit.saturating_mul(4).max(256),
+                super::external_search::DEFAULT_QUERY_TIMEOUT,
+                cancel,
+            ) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    if cancel.load(AtomicOrdering::Acquire) {
+                        return Err(SearchError::Cancelled);
+                    }
+                    return Ok(Err(error));
+                }
+            };
+            let covered = candidates.complete;
+            let mut unique = BTreeSet::new();
+            let mut entries = Vec::new();
+            for path in candidates.paths {
+                check_cancel(cancel)?;
+                for (root, (alias, base)) in scope.roots.iter().enumerate() {
+                    if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
+                        && query.matches(&entry)
+                        && unique.insert((root, entry_dedup_key(&entry.path)))
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
+            entries.sort_unstable_by(Entry::rank);
+            (Arc::new(entries), 0, covered, "external")
+        };
+
+        let state = if covered { "ready" } else { "partial" };
+        let mut output = SearchResponse {
+            hits: Vec::new(),
+            complete: covered,
+            scanning: false,
+            next_cursor: None,
+            backend,
+            scopes: scope
+                .roots
+                .iter()
+                .map(|(root, _)| SearchScope {
+                    root: root.clone(),
+                    state,
+                })
+                .collect(),
+            retry_after_ms: None,
+        };
+        let mut bytes = 512;
+        for (index, entry) in entries.iter().enumerate().skip(position) {
+            check_cancel(cancel)?;
+            let path = scope.roots[entry.root].1.join(&entry.path);
+            if path
+                .parent()
+                .is_none_or(|parent| fs::read_dir(parent).is_err())
+            {
+                continue;
+            }
+            let Some(hit) =
+                live_hit(entry, &scope, allows).filter(|hit| query.matches_time(hit.modified_ms))
+            else {
+                continue;
+            };
+            if !add_hit(&mut output, hit, query.limit, &mut bytes) {
+                let token = format!("ex-{}", super::token::generate());
+                let mut pages = self.external_pages.lock().unwrap();
+                pages.retain(|page| page.expires > now);
+                if pages.len() >= 16 {
+                    pages.pop_front();
+                }
+                pages.push_back(ExternalCursor {
+                    token: token.clone(),
+                    signature,
+                    scope,
+                    entries: entries.clone(),
+                    position: index,
+                    covered,
+                    backend,
+                    expires: now + CURSOR_TTL,
+                });
+                output.next_cursor = Some(token);
+                break;
+            }
+        }
+        check_cancel(cancel)?;
+        Ok(Ok(Some(output)))
+    }
+
+    pub(super) fn filter_external_candidates(
+        roots: &BTreeMap<String, PathBuf>,
+        excluded: &[PathBuf],
+        paths: &[PathBuf],
+        allows: &impl Fn(&str, &str) -> bool,
+    ) -> Vec<String> {
+        let Ok(scope) = Scope::new(roots, excluded) else {
+            return Vec::new();
+        };
+        let mut unique = BTreeSet::new();
+        let mut matched = Vec::new();
+        for path in paths {
+            for (root, (alias, base)) in scope.roots.iter().enumerate() {
+                if let Some(entry) = external_entry(path, root, alias, base, &scope, allows)
+                    && unique.insert((root, entry_dedup_key(&entry.path)))
+                {
+                    let display = if entry.path.is_empty() {
+                        alias.clone()
+                    } else {
+                        format!("{alias}/{}", entry.path)
+                    };
+                    matched.push(display);
+                }
+            }
+        }
+        matched
     }
 
     pub(crate) fn claim_pending_scan(&self, cancel: &AtomicBool) -> Option<Arc<()>> {
@@ -1295,7 +1461,17 @@ fn live_hit(
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+fn entry_dedup_key(relative: &str) -> String {
+    #[cfg(windows)]
+    {
+        relative.to_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        relative.to_string()
+    }
+}
+
 fn external_entry(
     path: &Path,
     root: usize,
@@ -1304,15 +1480,22 @@ fn external_entry(
     scope: &Scope,
     allows: &impl Fn(&str, &str) -> bool,
 ) -> Option<Entry> {
-    if !path.is_absolute() || !protected_path(path, &[base.to_path_buf()]) || !scope.allowed(path) {
+    let candidate = super::path_guard::canonical_non_strict(path).ok()?;
+    if !candidate.is_absolute()
+        || !protected_path(&candidate, &[base.to_path_buf()])
+        || !scope.allowed(&candidate)
+    {
         return None;
     }
-    let relative: PathBuf = path.components().skip(base.components().count()).collect();
+    let relative: PathBuf = candidate
+        .components()
+        .skip(base.components().count())
+        .collect();
     let path_relative = relative_name(&relative)?;
-    if !allows(alias, &path_relative) || fs::read_dir(path.parent()?).is_err() {
+    if !allows(alias, &path_relative) || fs::read_dir(candidate.parent()?).is_err() {
         return None;
     }
-    let metadata = fs::symlink_metadata(path).ok()?;
+    let metadata = fs::symlink_metadata(&candidate).ok()?;
     if is_reparse(&metadata) {
         return None;
     }

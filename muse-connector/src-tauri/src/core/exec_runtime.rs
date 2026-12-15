@@ -17,8 +17,8 @@ use super::config::{
     DEFAULT_EXEC_CONCURRENCY_LIMIT, MAX_EXEC_CONCURRENCY_LIMIT, MIN_EXEC_CONCURRENCY_LIMIT,
 };
 use super::exec_policy::{
-    DEFAULT_WAIT_MS, ExecMode, ExecRequest, MAX_WAIT_MS, RiskTier, ValidatedExec, evaluate,
-    validate_request,
+    DEFAULT_WAIT_MS, ExecMode, ExecRequest, MAX_WAIT_MS, RiskTier, ValidatedExec,
+    evaluate_in_workspace, validate_request,
 };
 use super::sandbox::{self, SandboxBackend};
 use super::token;
@@ -2073,7 +2073,10 @@ impl ExecRuntime {
 
         let (workspace_dir, sensitive_workspace) =
             authorized_workspace_for(&self.access, principal, &validated.root, &validated.cwd_rel)?;
-        let verdict = evaluate(&validated, sensitive_workspace);
+        let verdict =
+            evaluate_in_workspace(&validated, &workspace_dir, sensitive_workspace, |path| {
+                self.access.is_protected_path(path) || self.access.is_write_protected_path(path)
+            });
         let workspace_key = normalize_workspace_key(&workspace_dir);
         let session_key = (principal.token_id.clone(), workspace_key.clone());
         let token_label = principal.display_label();

@@ -9,6 +9,7 @@ pub(crate) mod env_scrub;
 mod everything;
 pub(crate) mod exec_policy;
 pub(crate) mod exec_runtime;
+pub(crate) mod external_search;
 pub(crate) mod handle;
 mod index_storage;
 #[cfg(windows)]

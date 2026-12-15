@@ -2552,6 +2552,9 @@ async fn agent_search(State(state): State<ApiState>, request: Request) -> Respon
             Err(AgentSearchError::Search(SearchError::IndexCleared)) => {
                 (409, "search_index_cleared", true)
             }
+            Err(AgentSearchError::Search(SearchError::ExternalUnavailable)) => {
+                (503, "external search backend unavailable", true)
+            }
             Err(AgentSearchError::WorkerFailed) => (500, "file search unavailable", true),
         };
         respond(

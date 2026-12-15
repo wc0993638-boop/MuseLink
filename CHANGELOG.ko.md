@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+## [v0.6.6] - 2026-12-15
+
+### 신규 기능
+- **검색 엔진 선택 및 제어형 외부 검색 명령(JSON v1 프로토콜)** ([#56](https://github.com/Aenvo/MuseLink/issues/56), [@Dusk541](https://github.com/Dusk541) 제안): 「설정 → 데이터」에 검색 엔진 선택기를 추가해 **자동**, **내장 인덱스만 사용**(전환 즉시 관리형 Everything 프로세스를 종료해 상주 메모리 회수), **외부 검색 명령**을 지원합니다. Arke, Listary 등 기존 전체 검색 도구를 사용하는 환경에서 로컬 명령을 연결할 수 있으며 **검색 테스트** 버튼과 실패 시 내장 인덱스 자동 대체 옵션을 제공합니다.
+  - 크로스 플랫폼 JSON v1 stdin/stdout 프로토콜(`stdin`: `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`, `stdout`: `{"paths":[...],"complete":true}`·`{"entries":[{"path":...}]}`·경로 배열·구조화 오류 `{"error":{"code","message"}}`)을 `core/external_search.rs`에 구현했습니다. 셸을 거치지 않는 `argv` 배열 실행, `env_scrub` 기반 민감/`MUSE_*` 환경 변수 제거, 2.5초 시간 초과 및 8 MiB 출력 제한, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 정리를 강제합니다.
+  - 설정 변경은 로컬 데스크톱 IPC로만 제한되며(`/agent/v1`·`/approval` 쓰기 경로 없음), `AccessRuntime`이 지정된 실행 파일과 인수 내 로컬 스크립트를 동적으로 `write_protected`에 추가해 쓰기 권한을 가진 Muse의 변조를 차단하고, 반환된 모든 후보 경로는 `search.rs::external_entry`를 통해 승인 루트·민감 경로 제외·하위 폴더 토큰·심볼릭 링크/리파스 검증을 거칩니다.
+
+### 수정
+- **`git -C <dir>` 및 하위 명령 `-c`/`-C` 오분류 수정 및 Git 정책 검증 강화** ([#57](https://github.com/Aenvo/MuseLink/issues/57), [@quinnmacro](https://github.com/quinnmacro) 제보): 직접 실행 모드의 Git 인수 분류가 대소문자와 전역/하위 명령 위치를 엄격히 구분하도록 수정해 작업 공간 내 `git -C <dir> status`, `git switch -c`, `git commit -C`, `git grep -c` 같은 일반 명령이 매번 단일 승인을 요구하던 문제를 해결하고, 공백 없는 `-c<key>=<val>`·`--config-env`·`--upload-pack` 설정 주입 우회도 함께 차단했습니다.
+  - `core/exec_policy.rs`에 원본 대소문자를 유지하는 공용 파서 `parse_git_invocation`과 작업 공간 경계 검증 `evaluate_in_workspace`를 추가하고 `core/exec_runtime.rs`에 연결했습니다. 전역 `-C`는 상대 하위 경로와 `canonicalize_direct` + `within`으로 승인 작업 공간 내부임이 확인된 절대 경로만 허용하며 `..`·접두사 충돌·작업 공간 외부·심볼릭 링크/정션 탈출 및 `.git/hooks` 등 민감 디렉터리를 차단합니다. 또한 `-C` 디렉터리 인수를 소비해 하위 명령 위장을 막고 `is_read_only_direct`를 통합해 읽기 전용 `git -C` 명령이 읽기 전용 샌드박스 빠른 경로를 타도록 맞췄으며, `-c<k>=<v>`·`--config-env`·`--upload-pack`·`--receive-pack`·`clone --config`/`-c`·`archive --exec`을 차단합니다.
+- **시작 실패 시 비정상 종료 코드 반환 및 Linux 그래픽 환경 사전 검사** ([#55](https://github.com/Aenvo/MuseLink/issues/55), [@julian-lin-labs](https://github.com/julian-lin-labs) 제보): 시작 프로필 탐색 실패, 데스크톱 앱 초기화 실패 또는 Linux에서 사용 가능한 X11/Wayland/GTK 세션이 없을 때 표준 오류(stderr)와 실행 로그에 명확한 오류를 기록하고 0이 아닌 종료 코드로 깔끔하게 종료하도록 수정했습니다. 상태 `0` 종료나 반복적인 `SIGABRT` 코어 덤프를 방지하여 systemd `Restart=on-failure`가 정상 작동합니다.
+  - `lib.rs`에서 `RuntimeProfile::discover()`와 `tauri::Builder::build()` 실패 시 실행 로그 및 `stderr` 기록 후 종료 코드 `1`로 종료하도록 변경하고, `RunEvent::ExitRequested`에서 기존 종료 코드를 그대로 전달하도록 수정했습니다. Linux에서는 Tauri 초기화 전 `DISPLAY`/`WAYLAND_DISPLAY` 확인 및 `RTLD_DEFAULT`/`libgtk-3.so.0` 기반 `gtk_init_check` 사전 프로브를 수행합니다(심볼을 찾지 못하면 조용히 건너뛰어 일반 데스크톱 실행을 막지 않습니다).
+
 ## [v0.6.5] - 2026-12-14
 
 ### 개선

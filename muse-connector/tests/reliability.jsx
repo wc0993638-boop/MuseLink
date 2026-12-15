@@ -1,8 +1,11 @@
 // Browser-only fixture. Nothing reaches native IPC, a real service, or a user profile.
 import { createRoot } from "react-dom/client";
+import { useState } from "react";
 import { flushSync } from "react-dom";
 import Roots from "@/pages/roots";
 import Logs from "@/pages/logs";
+import Settings from "@/pages/settings";
+import { ConfirmAction } from "@/components/feedback";
 import { GrantAnnouncements, GrantTime } from "@/components/grant-time";
 import ClearLogsDialog from "@/components/clear-logs-dialog";
 import LogExportDialog, { parseLog, filterLogRows } from "@/components/log-export-dialog";
@@ -59,6 +62,22 @@ window.__TAURI_INTERNALS__ = {
       return summary;
     }
     if (command === "close_log_history") return;
+    if (command === "pick_executable") {
+      window.calls.push({ command, args });
+      return window.pickedExecutable ?? "C:\\Tools\\arke-wrapper.exe";
+    }
+    if (command === "test_external_search") {
+      window.calls.push({ command, args });
+      return window.testSearchResponse ?? {
+        ok: true,
+        duration_ms: 42,
+        raw_count: 5,
+        matched_count: 2,
+        complete: true,
+        sample_paths: ["work/alpha.txt", "work/beta.txt"],
+        error: null,
+      };
+    }
     if (command === "preview_log_history") {
       const f = args.filter;
       const matches = filterLogRows(window.archive, f.scope, f.query, "all", f.result, Date.now(), f.token);
@@ -85,8 +104,10 @@ window.renderQA = (patch) => {
   Object.assign(state, patch);
   const bridge = {
     snapshot: {
-      profile: "development", platform: "macos", desktop: { exec_enabled: true },
+      profile: "development", platform: "macos", everything_bundled: false,
+      desktop: { exec_enabled: true, search_backend: { mode: "auto", external: { executable: "", args: [], fallback_to_built_in: true } } },
       token_store_state: "loaded", agent_enabled: true, exec_available: true, exec_enabled: true, exec_supported: true,
+      index_status: { state: "ready", bytes: 1024 }, home: "/qa/home", log_bytes: 0,
       exec_sessions: [], ...state, agent_tokens: state.tokens,
     },
     windowVisible: true,
@@ -96,6 +117,12 @@ window.renderQA = (patch) => {
       if (command === "save_file_access") {
         if (state.fail) return { ok: false, error: "save failed" };
         window.renderQA({ file_access: args.policy });
+      }
+      if (command === "save_search_backend") {
+        if (state.failSearchBackend) return { ok: false, error: "invalid executable" };
+        const nextDesktop = { ...(bridge.snapshot.desktop ?? {}), search_backend: args.settings };
+        window.renderQA({ desktop: nextDesktop });
+        return { ok: true, data: args.settings };
       }
       if (command === "clear_logs") {
         return { ok: true, data: { removed: state.clearRemoved ?? 2 } };
@@ -125,6 +152,8 @@ window.renderQA = (patch) => {
               defaultScope={state.clearDefaultScope ?? "all"}
             />
           </>
+        ) : state.view === "settings" ? (
+          <SettingsTest bridge={bridge} />
         ) :
           state.view === "export" ? <LogExportDialog open={state.open} bridge={bridge}
             onOpenChange={open => window.renderQA({ open })} initialTokenFilter={state.filter} /> :
@@ -133,6 +162,22 @@ window.renderQA = (patch) => {
     </LanguageProvider>,
   ));
 };
+
+function SettingsTest({ bridge }) {
+  const [confirmation, setConfirmation] = useState(null);
+  return (
+    <>
+      <Settings bridge={bridge} confirm={setConfirmation} onManageTokens={() => {}} />
+      <ConfirmAction
+        value={confirmation}
+        close={() => setConfirmation(null)}
+        busy={!!bridge.busy}
+        error={bridge.error}
+        restoreFocus={() => {}}
+      />
+    </>
+  );
+}
 
 function BridgeTest() {
   const { snapshot, refresh } = useBridge();

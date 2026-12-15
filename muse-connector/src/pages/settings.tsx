@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ClearLogsDialog, { type ClearLogsScope } from "@/components/clear-logs-dialog";
 import LogExportDialog from "@/components/log-export-dialog";
+import SearchBackendSection from "@/components/search-backend-section";
 import type { Confirmation } from "@/components/feedback";
 import type { Language } from "@/lib/i18n";
 import { formatBytes, type BridgeModel, type IndexStatus } from "@/lib/use-bridge";
@@ -71,12 +72,15 @@ export default function Settings({
   const portValid = Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535;
   const canToggleLegacyApi = legacyApiEnabled || s.legacy_api_can_enable;
 
+  const searchBackendMode = s.desktop.search_backend?.mode ?? "auto";
   const indexDescription = `${
     !savedSearch && indexStatus.state === "waiting"
       ? t("保存搜索授权后，连接器会在后台建立索引。")
-      : indexStatus.state === "ready" && s.platform === "macos"
-        ? t("Spotlight 索引已就绪")
-        : t(indexLabels[indexStatus.state])
+      : indexStatus.state === "ready" && searchBackendMode === "external_command"
+        ? t("外部搜索命令已就绪")
+        : indexStatus.state === "ready" && s.platform === "macos"
+          ? t("Spotlight 索引已就绪")
+          : t(indexLabels[indexStatus.state])
   }${indexStatus.bytes != null ? t(" · 占用 {0}", formatBytes(indexStatus.bytes)) : ""}`;
 
   return (
@@ -246,6 +250,9 @@ export default function Settings({
               </Button>
             </div>
           </div>
+
+          {/* 2.5 搜索引擎 */}
+          <SearchBackendSection bridge={bridge} confirm={confirm} />
 
           {/* 3. 日志数据 */}
           <div id="settings-logs-row" tabIndex={-1} className="flex flex-col gap-3 rounded-lg focus-visible:outline focus-visible:outline-ring sm:flex-row sm:items-center sm:justify-between">

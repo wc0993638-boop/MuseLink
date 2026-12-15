@@ -126,6 +126,7 @@ pub(crate) struct AccessRuntime {
     agent_tokens_path: PathBuf,
     protected: Vec<PathBuf>,
     write_protected: Vec<PathBuf>,
+    dynamic_write_protected: RwLock<Vec<PathBuf>>,
     search_excluded: Vec<PathBuf>,
     development_home: Option<PathBuf>,
     active: RwLock<ActiveAccess>,
@@ -135,6 +136,9 @@ pub(crate) struct AccessRuntime {
     migrated_legacy_secret: Mutex<Option<String>>,
     pending_secrets: Mutex<HashMap<String, String>>,
     load_warnings: Mutex<Vec<String>>,
+    runtime_logs: std::sync::OnceLock<Arc<super::audit::Audit>>,
+    search_backend: RwLock<crate::profile::SearchBackendSettings>,
+    external_search_logger: super::external_search::ExternalSearchLogger,
     index: Arc<SearchIndex>,
     scoped_indexes: Mutex<VecDeque<(PathBuf, Arc<SearchIndex>)>>,
     mixed_pages: super::search::mixed::Pages,
@@ -156,6 +160,7 @@ impl AccessRuntime {
     }
 
     pub(crate) fn attach_runtime_logs(&self, logs: Arc<super::audit::Audit>) {
+        let _ = self.runtime_logs.set(logs.clone());
         if let Ok(warnings) = self.load_warnings.lock() {
             for warning in warnings.iter() {
                 logs.runtime_entry("warning", warning);
@@ -358,6 +363,7 @@ impl AccessRuntime {
                 agent_tokens_path,
                 protected,
                 write_protected,
+                dynamic_write_protected: RwLock::new(Vec::new()),
                 search_excluded,
                 development_home,
                 active: RwLock::new(ActiveAccess {
@@ -375,6 +381,9 @@ impl AccessRuntime {
                 migrated_legacy_secret: Mutex::new(migrated_legacy_secret),
                 pending_secrets: Mutex::new(HashMap::new()),
                 load_warnings: Mutex::new(load_warnings),
+                runtime_logs: std::sync::OnceLock::new(),
+                search_backend: RwLock::new(crate::profile::SearchBackendSettings::default()),
+                external_search_logger: super::external_search::ExternalSearchLogger::default(),
                 index: Arc::new(SearchIndex::new(cache_path)),
                 scoped_indexes: Mutex::new(VecDeque::new()),
                 mixed_pages: super::search::mixed::Pages::default(),
@@ -1374,11 +1383,15 @@ impl AccessRuntime {
             .map(|resolved| resolved.path)
     }
 
-    fn protected_for(&self, op: Operation) -> &[PathBuf] {
-        match op {
-            Operation::Write => &self.write_protected,
-            Operation::Search | Operation::Read => &self.protected,
+    fn write_protected_paths(&self) -> Vec<PathBuf> {
+        let extra = self.dynamic_write_protected.read().unwrap();
+        if extra.is_empty() {
+            return self.write_protected.clone();
         }
+        let mut combined = Vec::with_capacity(self.write_protected.len() + extra.len());
+        combined.extend(self.write_protected.iter().cloned());
+        combined.extend(extra.iter().cloned());
+        combined
     }
 
     pub(crate) fn resolve_agent_file(
@@ -1389,13 +1402,16 @@ impl AccessRuntime {
     ) -> Result<super::path_guard::Resolved, &'static str> {
         let active = self.active.read().unwrap();
         let policy = active.policy.as_ref().ok_or(ERR_NOT_AUTHORIZED)?;
-        policy.resolve_file(
-            op,
-            &self.operation_roots(policy, op),
-            self.protected_for(op),
-            alias,
-            relative,
-        )
+        let roots = self.operation_roots(policy, op);
+        match op {
+            Operation::Write => {
+                let protected = self.write_protected_paths();
+                policy.resolve_file(op, &roots, &protected, alias, relative)
+            }
+            Operation::Search | Operation::Read => {
+                policy.resolve_file(op, &roots, &self.protected, alias, relative)
+            }
+        }
     }
 
     pub(crate) fn resolve_agent_file_for(
@@ -1686,7 +1702,11 @@ impl AccessRuntime {
     }
 
     pub(crate) fn is_write_protected_path(&self, path: &Path) -> bool {
-        protected_path(path, &self.write_protected)
+        if protected_path(path, &self.write_protected) {
+            return true;
+        }
+        let extra = self.dynamic_write_protected.read().unwrap();
+        protected_path(path, &extra)
     }
 
     pub(crate) fn agent_listing_entry_allowed(&self, path: &Path) -> bool {
@@ -1834,6 +1854,7 @@ impl AccessRuntime {
                 ));
             }
         }
+        let normalized_write_protected = self.write_protected_paths();
         if policy.write == GrantScope::Folders {
             for (alias, path) in &policy.roots {
                 if !policy.permits_folder(alias, Operation::Write) {
@@ -1841,8 +1862,8 @@ impl AccessRuntime {
                 }
                 let canonical =
                     super::path_guard::canonical_non_strict(path).unwrap_or_else(|_| path.clone());
-                if protected_path(path, &self.write_protected)
-                    || protected_path(&canonical, &self.write_protected)
+                if protected_path(path, &normalized_write_protected)
+                    || protected_path(&canonical, &normalized_write_protected)
                 {
                     return Err(super::access::ERR_PROTECTED.into());
                 }
@@ -1852,8 +1873,8 @@ impl AccessRuntime {
             for path in policy.network_roots.values() {
                 let canonical =
                     super::path_guard::canonical_non_strict(path).unwrap_or_else(|_| path.clone());
-                if protected_path(path, &self.write_protected)
-                    || protected_path(&canonical, &self.write_protected)
+                if protected_path(path, &normalized_write_protected)
+                    || protected_path(&canonical, &normalized_write_protected)
                 {
                     return Err(super::access::ERR_PROTECTED.into());
                 }
@@ -1949,6 +1970,14 @@ impl AccessRuntime {
     }
 
     pub(crate) fn prewarm_search(&self) {
+        let backend_mode = self.search_backend.read().unwrap().mode;
+        if backend_mode == crate::profile::SearchBackendMode::ExternalCommand {
+            let phase = *self.index_phase.read().unwrap();
+            if !phase.suspended() {
+                *self.index_phase.write().unwrap() = IndexPhase::Ready;
+            }
+            return;
+        }
         let (roots, cancel) = {
             let mut lifecycle = self.index_lifecycle.lock().unwrap();
             if lifecycle.stopped || self.index_phase.read().unwrap().suspended() {
@@ -2092,7 +2121,7 @@ impl AccessRuntime {
             IndexPhase::Unavailable
         } else if matches!(
             result.backend,
-            "everything_ntfs" | "everything_mixed" | "spotlight"
+            "everything_ntfs" | "everything_mixed" | "spotlight" | "external"
         ) {
             IndexPhase::Ready
         } else {
@@ -2115,9 +2144,163 @@ impl AccessRuntime {
         self.stop_search_engine();
     }
 
+    pub(crate) fn everything_bundled(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.everything.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn search_backend(&self) -> crate::profile::SearchBackendSettings {
+        self.search_backend.read().unwrap().clone()
+    }
+
+    pub(crate) fn apply_search_backend(
+        &self,
+        settings: crate::profile::SearchBackendSettings,
+        strict: bool,
+    ) -> Result<crate::profile::SearchBackendSettings, String> {
+        let normalized = match settings.mode {
+            crate::profile::SearchBackendMode::ExternalCommand => {
+                match super::external_search::normalize_and_validate_config(&settings.external) {
+                    Ok(valid) => crate::profile::SearchBackendSettings {
+                        mode: crate::profile::SearchBackendMode::ExternalCommand,
+                        external: valid,
+                    },
+                    Err(err) if strict => return Err(err),
+                    Err(err) => {
+                        self.external_search_logger
+                            .log_warning(self.runtime_logs.get(), &err);
+                        settings
+                    }
+                }
+            }
+            crate::profile::SearchBackendMode::Auto
+            | crate::profile::SearchBackendMode::BuiltIn => crate::profile::SearchBackendSettings {
+                mode: settings.mode,
+                external: crate::profile::ExternalSearchConfig {
+                    executable: settings.external.executable.trim().to_string(),
+                    args: settings.external.args,
+                    fallback_to_built_in: settings.external.fallback_to_built_in,
+                },
+            },
+        };
+
+        let protected = if normalized.mode == crate::profile::SearchBackendMode::ExternalCommand {
+            super::external_search::protected_write_paths(&normalized.external)
+        } else {
+            Vec::new()
+        };
+
+        if normalized.mode != crate::profile::SearchBackendMode::Auto {
+            // 立即停掉并回收托管 Everything / Spotlight 后台进程以释放内存。
+            self.stop_search_engine();
+        }
+        *self.dynamic_write_protected.write().unwrap() = protected;
+        *self.search_backend.write().unwrap() = normalized.clone();
+        self.index.clear_external_pages();
+        self.mixed_pages.clear();
+
+        let phase = *self.index_phase.read().unwrap();
+        if !phase.suspended() {
+            *self.index_phase.write().unwrap() = match normalized.mode {
+                crate::profile::SearchBackendMode::Auto => IndexPhase::Waiting,
+                crate::profile::SearchBackendMode::BuiltIn => IndexPhase::DirectorySearch,
+                crate::profile::SearchBackendMode::ExternalCommand => IndexPhase::Ready,
+            };
+        }
+
+        Ok(normalized)
+    }
+
+    pub(crate) fn test_external_search(
+        &self,
+        external: &crate::profile::ExternalSearchConfig,
+        query_text: Option<&str>,
+    ) -> super::external_search::ExternalSearchTestResult {
+        let query_str = query_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("test");
+
+        let local_roots: BTreeMap<String, PathBuf> = self
+            .policy()
+            .and_then(|policy| {
+                let local = self.operation_roots(&policy, Operation::Search);
+                policy.roots_for(Operation::Search, &local)
+            })
+            .map(|mut roots| {
+                roots.retain(|_, path| !super::access::is_network_path(path));
+                roots
+            })
+            .unwrap_or_default();
+
+        let root_paths: Vec<PathBuf> = local_roots
+            .values()
+            .map(|path| super::access::canonicalize_direct(path).unwrap_or_else(|| path.clone()))
+            .collect();
+        let cancel = AtomicBool::new(false);
+        match super::external_search::query(
+            external,
+            &root_paths,
+            query_str,
+            &[],
+            64,
+            super::external_search::TEST_QUERY_TIMEOUT,
+            &cancel,
+        ) {
+            Ok(candidates) => {
+                let raw_count = candidates.paths.len();
+                let (matched_count, sample_paths) = if local_roots.is_empty() {
+                    let samples = candidates
+                        .paths
+                        .iter()
+                        .take(5)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    (raw_count, samples)
+                } else {
+                    let excluded = self.search_exclusions_for(&local_roots);
+                    let matched = SearchIndex::filter_external_candidates(
+                        &local_roots,
+                        &excluded,
+                        &candidates.paths,
+                        &|_, _| true,
+                    );
+                    let count = matched.len();
+                    (count, matched.into_iter().take(5).collect())
+                };
+                super::external_search::ExternalSearchTestResult {
+                    ok: true,
+                    duration_ms: candidates.duration_ms,
+                    raw_count,
+                    matched_count,
+                    complete: candidates.complete,
+                    sample_paths,
+                    error: None,
+                }
+            }
+            Err(error) => super::external_search::ExternalSearchTestResult {
+                ok: false,
+                duration_ms: 0,
+                raw_count: 0,
+                matched_count: 0,
+                complete: false,
+                sample_paths: Vec::new(),
+                error: Some(error),
+            },
+        }
+    }
+
     pub(crate) fn ntfs_search_service(&self) -> Option<bool> {
         #[cfg(windows)]
-        if self.everything.is_some() {
+        if self.search_backend.read().unwrap().mode == crate::profile::SearchBackendMode::Auto
+            && self.everything.is_some()
+        {
             return Some(self.development_home.is_none() && super::everything::service_running());
         }
         None
@@ -2237,12 +2420,11 @@ impl AccessRuntime {
     }
 
     pub(crate) fn permits_legacy(&self, target: &Path, writing: bool) -> bool {
-        let protected = if writing {
-            &self.write_protected
-        } else {
-            &self.protected
-        };
-        if protected_path(target, protected) {
+        if writing {
+            if self.is_write_protected_path(target) {
+                return false;
+            }
+        } else if protected_path(target, &self.protected) {
             return false;
         }
         let access = self.active.read().unwrap();
@@ -2608,38 +2790,86 @@ impl AccessRuntime {
         allows: &impl Fn(&str, &str) -> bool,
     ) -> Result<(SearchResponse, Option<Arc<SearchIndex>>), SearchError> {
         let excluded = self.search_exclusions_for(local_roots);
-        #[cfg(windows)]
-        if let Some(engine) = &self.everything {
-            let local_authorized: Vec<PathBuf> = authorized_roots
-                .iter()
-                .filter(|p| !super::access::is_network_path(p))
-                .cloned()
-                .collect();
-            if let Some(response) = index.search_everything(
-                engine,
-                local_roots,
-                &local_authorized,
-                &excluded,
-                request,
-                cancel,
-                allows,
-            )? {
-                return Ok((response, None));
+        let backend = self.search_backend.read().unwrap().clone();
+        match backend.mode {
+            crate::profile::SearchBackendMode::Auto => {
+                #[cfg(windows)]
+                if let Some(engine) = &self.everything {
+                    let local_authorized: Vec<PathBuf> = authorized_roots
+                        .iter()
+                        .filter(|p| !super::access::is_network_path(p))
+                        .cloned()
+                        .collect();
+                    if let Some(response) = index.search_everything(
+                        engine,
+                        local_roots,
+                        &local_authorized,
+                        &excluded,
+                        request,
+                        cancel,
+                        allows,
+                    )? {
+                        return Ok((response, None));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(engine) = &self.spotlight
+                    && let Some(response) = index.search_spotlight(
+                        engine,
+                        local_roots,
+                        authorized_roots,
+                        &excluded,
+                        request,
+                        cancel,
+                        allows,
+                    )?
+                {
+                    return Ok((response, None));
+                }
             }
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(engine) = &self.spotlight
-            && let Some(response) = index.search_spotlight(
-                engine,
-                local_roots,
-                authorized_roots,
-                &excluded,
-                request,
-                cancel,
-                allows,
-            )?
-        {
-            return Ok((response, None));
+            crate::profile::SearchBackendMode::BuiltIn => {
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let _ = authorized_roots;
+            }
+            crate::profile::SearchBackendMode::ExternalCommand => {
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let _ = authorized_roots;
+                match index.search_external_command(
+                    &backend.external,
+                    local_roots,
+                    &excluded,
+                    request,
+                    cancel,
+                    allows,
+                )? {
+                    Ok(Some(response)) => return Ok((response, None)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let detail = if backend.external.fallback_to_built_in {
+                            crate::profile::msgf(
+                                "外部搜索命令失败，已自动回退内置索引：{}",
+                                "External search command failed; fell back to the built-in index: {}",
+                                "外部検索コマンドに失敗したため、内蔵インデックスへフォールバックしました：{}",
+                                "외부 검색 명령이 실패해 내장 인덱스로 대체했습니다: {}",
+                                &[&error],
+                            )
+                        } else {
+                            crate::profile::msgf(
+                                "外部搜索命令失败：{}",
+                                "External search command failed: {}",
+                                "外部検索コマンドに失敗しました：{}",
+                                "외부 검색 명령이 실패했습니다: {}",
+                                &[&error],
+                            )
+                        };
+                        self.external_search_logger
+                            .log_warning(self.runtime_logs.get(), &detail);
+                        if !backend.external.fallback_to_built_in {
+                            return Err(SearchError::ExternalUnavailable);
+                        }
+                    }
+                }
+            }
         }
         let response = index.search(local_roots, &excluded, request, cancel, allows)?;
         let pending = (response.backend == "built_in" && response.scanning).then(|| index.clone());
@@ -4487,6 +4717,349 @@ mod tests {
                 .err(),
             Some(super::super::path_guard::ERR_INVALID)
         );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn search_backend_switching_external_filtering_fallback_and_write_protection() {
+        use crate::profile::{ExternalSearchConfig, SearchBackendMode, SearchBackendSettings};
+
+        let base =
+            std::env::temp_dir().join(format!("muse-link-ext-backend-{}", token::generate()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed_root = base.join("allowed");
+        let sub_a = allowed_root.join("sub_a");
+        let sub_b = allowed_root.join("sub_b");
+        let outside = base.join("outside");
+        let home = base.join("home");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let hit_a = sub_a.join("target-a.txt");
+        let hit_b = sub_b.join("target-b.txt");
+        let hit_outside = outside.join("target-secret.txt");
+        let editable = allowed_root.join("editable.txt");
+        std::fs::write(&hit_a, "a").unwrap();
+        std::fs::write(&hit_b, "b").unwrap();
+        std::fs::write(&hit_outside, "secret").unwrap();
+        std::fs::write(&editable, "ok").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (runtime, open_error) = AccessRuntime::open(&profile);
+        assert!(open_error.is_none());
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".into(), allowed_root.clone())]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        runtime.save(policy, false).unwrap();
+
+        let full_token = runtime.issue_agent_token(|_| {}).unwrap();
+        let full_auth = format!("Bearer {full_token}");
+        let scoped = runtime
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "sub-a".into(),
+                    scopes: super::agent_tokens::AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                    },
+                    roots: Some(std::collections::BTreeSet::from(["work/sub_a".into()])),
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let scoped_auth = format!("Bearer {}", scoped.secret);
+
+        // 1) BuiltIn mode forces built_in backend and hides NTFS service hint.
+        runtime
+            .apply_search_backend(
+                SearchBackendSettings {
+                    mode: SearchBackendMode::BuiltIn,
+                    external: ExternalSearchConfig::default(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(runtime.ntfs_search_service(), None);
+        let built_in_res = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(built_in_res.backend, "built_in");
+
+        // 2) ExternalCommand script placed inside the writable authorized root:
+        // returns both authorized and unauthorized paths, and must become dynamically write-protected.
+        #[cfg(windows)]
+        let (ext_cfg, script_rel) = {
+            let response_file = base.join("adapter-response.json");
+            let response_json = serde_json::json!({
+                "paths": [hit_a, hit_b, hit_outside],
+                "complete": true
+            });
+            std::fs::write(&response_file, response_json.to_string()).unwrap();
+
+            let script = allowed_root.join("adapter.cmd");
+            let body = format!("@echo off\r\ntype \"{}\"\r\n", response_file.display());
+            std::fs::write(&script, body).unwrap();
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe");
+            (
+                ExternalSearchConfig {
+                    executable: cmd.to_string_lossy().into_owned(),
+                    args: vec![
+                        "/d".into(),
+                        "/c".into(),
+                        script.to_string_lossy().into_owned(),
+                    ],
+                    fallback_to_built_in: true,
+                },
+                "adapter.cmd",
+            )
+        };
+        #[cfg(unix)]
+        let (ext_cfg, script_rel) = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = allowed_root.join("adapter.sh");
+            let body = format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '{{\"paths\":[\"%s\",\"%s\",\"%s\"],\"complete\":true}}\\n' '{}' '{}' '{}'\n",
+                hit_a.to_string_lossy().replace('\'', "'\\''"),
+                hit_b.to_string_lossy().replace('\'', "'\\''"),
+                hit_outside.to_string_lossy().replace('\'', "'\\''"),
+            );
+            std::fs::write(&script, body).unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            (
+                ExternalSearchConfig {
+                    executable: script.to_string_lossy().into_owned(),
+                    args: vec![],
+                    fallback_to_built_in: true,
+                },
+                "adapter.sh",
+            )
+        };
+
+        // Test helper reports raw vs authorized counts accurately.
+        let test_res = runtime.test_external_search(&ext_cfg, Some("target"));
+        assert!(test_res.ok, "external test failed: {:?}", test_res.error);
+        assert_eq!(test_res.raw_count, 3);
+        assert_eq!(test_res.matched_count, 2);
+
+        runtime
+            .apply_search_backend(
+                SearchBackendSettings {
+                    mode: SearchBackendMode::ExternalCommand,
+                    external: ext_cfg.clone(),
+                },
+                true,
+            )
+            .unwrap();
+
+        // External search returns backend="external" and strips outside paths.
+        let ext_res = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_res.backend, "external");
+        let paths: Vec<&str> = ext_res.hits.iter().map(|h| h.path.as_str()).collect();
+        assert!(paths.contains(&"sub_a/target-a.txt"));
+        assert!(paths.contains(&"sub_b/target-b.txt"));
+        assert!(!paths.iter().any(|p| p.contains("secret")));
+
+        // Cursor pagination & refresh bypass on external backend, plus slash/trailing-space query trimming.
+        let paged_one = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "  TARGET ".into(),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paged_one.hits.len(), 1);
+        let cursor = paged_one
+            .next_cursor
+            .expect("expected external pagination cursor");
+        let paged_two = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    limit: Some(1),
+                    cursor: Some(cursor.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paged_two.hits.len(), 1);
+        assert_ne!(paged_two.hits[0].path, paged_one.hits[0].path);
+        // Replaying single-use cursor must fail closed with CursorExpired.
+        let replay = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    limit: Some(1),
+                    cursor: Some(cursor),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            replay,
+            Err(AgentSearchError::Search(SearchError::CursorExpired))
+        ));
+
+        // Subfolder-scoped token still isolates sibling folders on external backend.
+        let scoped_res = runtime
+            .clone()
+            .search_agent(
+                &scoped_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped_res.backend, "external");
+        assert_eq!(scoped_res.hits.len(), 1);
+        assert_eq!(scoped_res.hits[0].path, "sub_a/target-a.txt");
+
+        // Dynamic write protection blocks Muse from tampering with the external search script,
+        // while ordinary files in the same authorized folder remain writable.
+        assert_eq!(
+            runtime
+                .resolve_agent_file(Operation::Write, "work", script_rel)
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+        assert!(
+            runtime
+                .resolve_agent_file(Operation::Write, "work", "editable.txt")
+                .is_ok()
+        );
+
+        // 3) Failing external command falls back to built_in when enabled, or returns ExternalUnavailable when disabled.
+        #[cfg(windows)]
+        let failing_cfg = {
+            let script = allowed_root.join("fail.cmd");
+            std::fs::write(&script, "@echo off\r\nexit /b 9\r\n").unwrap();
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe");
+            ExternalSearchConfig {
+                executable: cmd.to_string_lossy().into_owned(),
+                args: vec![
+                    "/d".into(),
+                    "/c".into(),
+                    script.to_string_lossy().into_owned(),
+                ],
+                fallback_to_built_in: true,
+            }
+        };
+        #[cfg(unix)]
+        let failing_cfg = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = allowed_root.join("fail.sh");
+            std::fs::write(&script, "#!/bin/sh\nexit 9\n").unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            ExternalSearchConfig {
+                executable: script.to_string_lossy().into_owned(),
+                args: vec![],
+                fallback_to_built_in: true,
+            }
+        };
+
+        runtime
+            .apply_search_backend(
+                SearchBackendSettings {
+                    mode: SearchBackendMode::ExternalCommand,
+                    external: failing_cfg.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        let fallback_res = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback_res.backend, "built_in");
+
+        let mut no_fallback = failing_cfg;
+        no_fallback.fallback_to_built_in = false;
+        runtime
+            .apply_search_backend(
+                SearchBackendSettings {
+                    mode: SearchBackendMode::ExternalCommand,
+                    external: no_fallback,
+                },
+                true,
+            )
+            .unwrap();
+        let err = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AgentSearchError::Search(SearchError::ExternalUnavailable)
+        ));
 
         let _ = std::fs::remove_dir_all(base);
     }

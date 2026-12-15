@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+## [v0.6.6] - 2026-12-15
+
+### 新機能
+- **検索エンジン選択と制御付き外部検索コマンド（JSON v1 プロトコル）**（[#56](https://github.com/Aenvo/MuseLink/issues/56) · [@Dusk541](https://github.com/Dusk541)）：「設定 → データ」に検索エンジン選択を追加し、「自動」「内蔵インデックスのみ」（切り替え時に管理下の Everything プロセスを即時停止してメモリを解放）「外部検索コマンド」に対応しました。Arke や Listary などの既存インデックスツールをローカルから連携でき、「検索をテスト」ボタンと失敗時の内蔵インデックス自動フォールバック設定も備えています。
+  - クロスプラットフォーム対応の JSON v1 stdin/stdout プロトコル（`stdin`: `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`、`stdout`: `{"paths":[...],"complete":true}`・`{"entries":[{"path":...}]}`・パス配列・構造化エラー `{"error":{"code","message"}}`）を `core/external_search.rs` に実装。シェルを介さない `argv` 配列実行、`env_scrub` による機密／`MUSE_*` 環境変数の除去、2.5 秒タイムアウト・8 MiB 出力上限、Windows `ChildJob`／Unix `setsid`+`killpg` によるプロセスツリー回収を強制します。
+  - 設定変更はローカルのデスクトップ IPC のみに限定（`/agent/v1`・`/approval` からの変更不可）。`AccessRuntime` が外部実行ファイルと引数内のローカルスクリプトを動的に `write_protected` へ追加して改ざんによる権限昇格を防ぎ、返却パスはすべて `search.rs::external_entry` で認可ルート・機密除外・サブフォルダー限定トークン・シンボリックリンク／リパース検証を適用します。
+
+### 修正
+- **`git -C <dir>` およびサブコマンドの `-c`／`-C` 誤判定を修正し Git ポリシー検証を強化**（[#57](https://github.com/Aenvo/MuseLink/issues/57) · [@quinnmacro](https://github.com/quinnmacro)）：直接実行モードの Git 引数解析で大文字・小文字とグローバル／サブコマンド位置を厳密に区別するようにし、ワークスペース内の `git -C <dir> status`・`git switch -c`・`git commit -C`・`git grep -c` などで毎回個別承認が求められる問題を解消しました。あわせて密着形式 `-c<key>=<val>`・`--config-env`・`--upload-pack` による設定インジェクション対策も補強しています。
+  - `core/exec_policy.rs` に元の大小文字を保持する共通パーサー `parse_git_invocation` とワークスペース境界検証 `evaluate_in_workspace` を追加し `core/exec_runtime.rs` に接続。グローバル `-C` は相対サブパスおよび `canonicalize_direct`＋`within` で認可ワークスペース内と確認できた絶対パスを許可し、`..`・前方一致衝突・ワークスペース外・シンボリックリンク／ジャンクション脱出・`.git/hooks` 等の機密ディレクトリを `Always` へ引き上げます。`-C` のディレクトリ引数を消費してサブコマンド偽装を防止しつつ `is_read_only_direct` を共通化し、密着形式 `-c<k>=<v>`・`--config-env`・`--upload-pack`・`--receive-pack`・`clone --config`／`-c`・`archive --exec` も遮断します。
+- **起動失敗時の非ゼロ終了コード化と Linux グラフィカル環境プリフライト検査**（[#55](https://github.com/Aenvo/MuseLink/issues/55) · [@julian-lin-labs](https://github.com/julian-lin-labs)）：起動時のプロファイル検出失敗・デスクトップアプリ初期化失敗・Linux で利用可能な X11／Wayland／GTK セッションがない場合、標準エラー出力と実行ログに明確なエラーを記録して非ゼロ終了コードで正常終了するよう修正しました。`0` 終了や `SIGABRT` コアダンプの連発を防ぎ、systemd の `Restart=on-failure` が期待どおりに機能します。
+  - `lib.rs` で `RuntimeProfile::discover()` および `tauri::Builder::build()` 失敗時に実行ログと `stderr` へ出力したうえで終了コード `1` で終了するようにし、`RunEvent::ExitRequested` では元の終了コードを透過しました。Linux では Tauri 初期化前に `DISPLAY`／`WAYLAND_DISPLAY` 確認と `RTLD_DEFAULT`／`libgtk-3.so.0` 経由の `gtk_init_check` プローブを実行します（シンボル解決に失敗した場合は静かにスキップし、通常のデスクトップ起動を妨げません）。
+
 ## [v0.6.5] - 2026-12-14
 
 ### 改善

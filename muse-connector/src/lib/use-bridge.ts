@@ -11,6 +11,25 @@ export interface SavedCloudflareSettings { tunnel_id: string; hostname: string }
 export interface BridgeConfig { port: number; read_only: boolean; roots: Record<string, string> }
 export type FileAccessMode = "folders" | "full";
 export type FileGrantScope = "off" | "folders" | "all_local";
+export type SearchBackendMode = "auto" | "built_in" | "external_command";
+export interface ExternalSearchConfig {
+  executable: string;
+  args: string[];
+  fallback_to_built_in: boolean;
+}
+export interface SearchBackendSettings {
+  mode: SearchBackendMode;
+  external: ExternalSearchConfig;
+}
+export interface ExternalSearchTestResult {
+  ok: boolean;
+  duration_ms: number;
+  raw_count: number;
+  matched_count: number;
+  complete: boolean;
+  sample_paths: string[];
+  error: string | null;
+}
 export interface FolderGrant { search: boolean; read: boolean; write: boolean }
 export interface IndexStatus {
   state: "waiting" | "indexing" | "ready" | "directory_search" | "unavailable" | "clearing" | "cleared" | "clear_failed";
@@ -229,6 +248,7 @@ export interface Snapshot {
   file_token_version: string | null;
   file_access: FileAccessPolicy | null;
   ntfs_search_service: boolean | null;
+  everything_bundled?: boolean;
   index_status: IndexStatus;
   access_configured: boolean;
   connection_configured: boolean;
@@ -250,7 +270,7 @@ export interface Snapshot {
   recent_execs: RecentExecView[];
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };
