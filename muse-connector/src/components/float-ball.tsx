@@ -6,10 +6,10 @@ import appIcon from "../../src-tauri/icons/128x128.png";
 import { detectBrowserLanguage, LanguageProvider, useLanguage, type Language } from "@/lib/i18n";
 import type { Snapshot } from "@/lib/use-bridge";
 
-// 桌面悬浮图标：小乖人物（透明背景，无圆底）。待机播休闲动画，有真实活动（命令执行、待审批、
+// 桌面悬浮图标：小乖原始头像（原样圆形裁切，不抠背景）。待机播休闲动画，有真实活动（命令执行、待审批、
 // 文件活动、协作任务进行中）时切工作动画；单击打开主窗口，拖动移动，右键菜单。
-const IDLE_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-idle.webm`;
-const WORKING_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-working.webm`;
+const IDLE_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-idle.mp4`;
+const WORKING_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-working.mp4`;
 // 文件活动是瞬时的，活动后保持工作动画几秒再回待机，避免频繁闪烁。
 const ACTIVITY_HOLD_MS = 4000;
 
@@ -193,17 +193,16 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           position: "relative",
           width: 68,
           height: 68,
-          background: "transparent",
           filter: "drop-shadow(0 3px 8px rgb(0 0 0 / 0.35))",
         }}
       >
-        <div style={{ position: "absolute", inset: 0, background: "transparent" }}>
+        <div style={{ position: "absolute", inset: 0, borderRadius: "50%", overflow: "hidden", background: "#fff" }}>
           {failedVideos.has("idle") && failedVideos.has("working") ? (
             <img
               src={appIcon}
               alt=""
               draggable={false}
-              style={{ width: "100%", height: "100%", objectFit: "contain", pointerEvents: "none", background: "transparent" }}
+              style={{ width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", background: "transparent" }}
             />
           ) : (
             <>
@@ -221,7 +220,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
                   inset: 0,
                   width: "100%",
                   height: "100%",
-                  objectFit: "contain",
+                  objectFit: "cover",
                   pointerEvents: "none",
                   background: "transparent",
                   opacity: working && !failedVideos.has("working") ? 0 : 1,
@@ -242,7 +241,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
                   inset: 0,
                   width: "100%",
                   height: "100%",
-                  objectFit: "contain",
+                  objectFit: "cover",
                   pointerEvents: "none",
                   background: "transparent",
                   opacity: working && !failedVideos.has("working") ? 1 : 0,

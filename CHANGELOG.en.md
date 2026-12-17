@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.4] - 2026-12-17
+
+### Fixed
+- **Floating icon restored to the original avatar**: idle/working animations are back to the original avatar as-is (circular crop), with no background removal; the red update badge is kept.
+
 ## [v0.7.3] - 2026-12-17
 
 ### Fixed and improved
