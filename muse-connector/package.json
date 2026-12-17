@@ -1,7 +1,7 @@
 {
   "name": "muse-connector",
   "private": true,
-  "version": "0.6.8",
+  "version": "0.6.9",
   "description": "MuseLink desktop UI for securely connecting Muse to Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — per-Muse folder-tree tokens, OS-handle file isolation, native write-restricted command sandboxes, and out-of-band remote approval with PIN.",
   "license": "MIT",
   "homepage": "https://github.com/Aenvo/MuseLink",

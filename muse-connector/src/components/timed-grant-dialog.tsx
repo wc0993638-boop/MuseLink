@@ -78,7 +78,6 @@ export default function TimedGrantDialog({
     : presetLabel ? t(presetLabel) : "—";
 
   const longConfirm = useMemo(() => {
-    if (isPermanent) return { required: true, kind: "permanent" as const, expected: "永久" };
     if (isFull && durationSec > 4 * 3600) {
       return { required: true, kind: "hours" as const, expected: String(Math.round(durationSec / 3600)) };
     }
@@ -527,18 +526,21 @@ export default function TimedGrantDialog({
               <span>{t("我已了解沙箱免审批范围，确认开启")}</span>
             )}
           </label>
+          {isPermanent ? (
+            <p className={`text-caption font-medium ${isFull ? "text-status-error" : "text-status-warning"}`}>
+              {t("永久授权不会自动到期，直到手动收回。")}
+            </p>
+          ) : null}
           {longConfirm.required ? (
             <div className="flex flex-col gap-1.5">
               <span id="long-duration-label" className={`text-caption font-medium ${isFull ? "text-status-error" : "text-status-warning"}`}>
-                {longConfirm.kind === "permanent"
-                  ? t("永久授权不会自动到期，需二次确认：请输入「{0}」", longConfirm.expected)
-                  : longConfirm.kind === "days"
+                {longConfirm.kind === "days"
                   ? t("超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」", longConfirm.expected)
                   : t("超过 4 小时的完全放行需二次确认：请输入时长数字「{0}」", longConfirm.expected)}
               </span>
               <Input
                 type="text"
-                inputMode={longConfirm.kind === "permanent" ? "text" : "numeric"}
+                inputMode="numeric"
                 aria-labelledby="long-duration-label"
                 value={longConfirmInput}
                 onChange={(e) => setLongConfirmInput(e.target.value)}
