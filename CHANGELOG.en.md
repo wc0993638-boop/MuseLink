@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.9] - 2026-12-18
+
+### Fixed and improved
+- **Floating pill dragging fixed**: manual follow-the-pointer dragging from anywhere on the pill; window size now matches the pill with no white edges.
+
 ## [v0.7.8] - 2026-12-18
 
 ### Fixed and improved

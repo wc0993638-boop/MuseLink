@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import appIcon from "../../src-tauri/icons/128x128.png";
 import { detectBrowserLanguage, LanguageProvider, useLanguage, type Language } from "@/lib/i18n";
 import type { Snapshot } from "@/lib/use-bridge";
@@ -123,7 +123,7 @@ export default function FloatBall() {
 function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null; working: boolean; updateVersion: string | null }) {
   const { t } = useLanguage();
   const [failedVideos, setFailedVideos] = useState<ReadonlySet<string>>(new Set());
-  const press = useRef<{ x: number; y: number; at: number; dragged: boolean } | null>(null);
+  const press = useRef<{ x: number; y: number; at: number; dragged: boolean; winX: number; winY: number } | null>(null);
 
   const health = snapshot?.status.health;
   const dotColor =
@@ -170,15 +170,23 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
       }}
       onPointerDown={event => {
         if (event.button !== 0) return;
-        press.current = { x: event.clientX, y: event.clientY, at: Date.now(), dragged: false };
+        event.currentTarget.setPointerCapture(event.pointerId);
+        press.current = { x: event.screenX, y: event.screenY, at: Date.now(), dragged: false, winX: 0, winY: 0 };
+        if (isTauri()) {
+          void getCurrentWindow().outerPosition().then(position => {
+            if (press.current) { press.current.winX = position.x; press.current.winY = position.y; }
+          }).catch(() => {});
+        }
       }}
       onPointerMove={event => {
         const current = press.current;
-        if (!current || current.dragged) return;
-        if (Math.hypot(event.clientX - current.x, event.clientY - current.y) > 4) {
-          current.dragged = true;
-          if (isTauri()) void getCurrentWindow().startDragging().catch(() => {});
-        }
+        if (!current || !isTauri()) return;
+        const scale = window.devicePixelRatio || 1;
+        const dx = (event.screenX - current.x) * scale;
+        const dy = (event.screenY - current.y) * scale;
+        if (!current.dragged && Math.hypot(dx, dy) <= 4) return;
+        current.dragged = true;
+        void getCurrentWindow().setPosition(new PhysicalPosition(Math.round(current.winX + dx), Math.round(current.winY + dy))).catch(() => {});
       }}
       onPointerUp={event => {
         const current = press.current;

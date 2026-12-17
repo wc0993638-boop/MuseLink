@@ -11,6 +11,7 @@
     "core:window:allow-close",
     "core:window:allow-start-dragging",
     "core:window:allow-outer-position",
+    "core:window:allow-set-position",
     "opener:default",
     "notification:default"
   ]
