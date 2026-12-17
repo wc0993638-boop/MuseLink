@@ -1,55 +1,37 @@
 name: Build Windows (Frances)
-
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
-  contents: read
-
+  contents: write
 jobs:
   build-windows:
-    name: Build Windows portable
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      CARGO_TERM_COLOR: always
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 11.7.0
-
-      - name: Install Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: muse-connector/pnpm-lock.yaml
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: muse-connector/src-tauri
-
-      - name: Install locked dependencies
-        run: pnpm -C muse-connector install --frozen-lockfile
-
-      - name: Build Windows portable exe
-        run: pnpm -C muse-connector tauri build --no-bundle
-
-      - name: Upload portable exe
-        uses: actions/upload-artifact@v7
-        with:
-          name: MuseLink-windows-portable
-          path: muse-connector/src-tauri/target/release/muse-connector.exe
-          if-no-files-found: error
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with: {version: 11.7.0}
+      - uses: actions/setup-node@v6
+        with: {node-version: 22, cache: pnpm, cache-dependency-path: muse-connector/pnpm-lock.yaml}
+      - uses: Swatinem/rust-cache@v2
+        with: {workspaces: muse-connector/src-tauri}
+      - run: pnpm -C muse-connector install --frozen-lockfile
+      - name: Build with updater artifacts
+        run: pnpm -C muse-connector tauri build
+      - name: Make latest.json and release
+        shell: pwsh
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          $v = (Get-Content muse-connector/package.json | ConvertFrom-Json).version
+          $nsis = Get-ChildItem muse-connector/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $sig = Get-Content "$($nsis.FullName).sig" -Raw
+          $latest = @{version=$v; notes="MuseLink $v"; pub_date=(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"); platforms=@{"windows-x86_64"=@{signature=$sig.Trim(); url="https://github.com/wc0993638-boop/MuseLink/releases/download/v$v/$($nsis.Name)"}}} | ConvertTo-Json -Depth 5
+          $latest | Out-File latest.json -Encoding utf8
+          gh release create "v$v" $nsis.FullName latest.json --title "MuseLink v$v" --notes "MuseLink $v" 2>$null; if ($LASTEXITCODE -ne 0) { gh release upload "v$v" $nsis.FullName latest.json --clobber }
+      - uses: actions/upload-artifact@v7
+        with: {name: MuseLink-windows-portable, path: muse-connector/src-tauri/target/release/muse-connector.exe}
