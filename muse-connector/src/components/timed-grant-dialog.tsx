@@ -538,7 +538,7 @@ export default function TimedGrantDialog({
               </span>
               <Input
                 type="text"
-                inputMode="numeric"
+                inputMode={longConfirm.kind === "permanent" ? "text" : "numeric"}
                 aria-labelledby="long-duration-label"
                 value={longConfirmInput}
                 onChange={(e) => setLongConfirmInput(e.target.value)}
