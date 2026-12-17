@@ -159,6 +159,18 @@ export default function Settings({
             </Field>
             <Field orientation="horizontal">
               <FieldContent>
+                <FieldLabel htmlFor="floating-icon">{t("桌面悬浮图标")}</FieldLabel>
+                <FieldDescription>{t("在桌面显示小乖悬浮图标，单击打开 MuseLink，可拖动位置，右键打开菜单。")}</FieldDescription>
+              </FieldContent>
+              <Switch
+                id="floating-icon"
+                checked={s.desktop.floating_icon_enabled ?? true}
+                disabled={!!busy}
+                onCheckedChange={floatingIconEnabled => void run(t("正在保存窗口偏好"), "save_preferences", { floatingIconEnabled }, t("窗口偏好已保存"))}
+              />
+            </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
                 <FieldLabel htmlFor="update-notifications">{t("发现新版本时发送桌面通知")}</FieldLabel>
                 <FieldDescription>{t("后台自动检查到可用更新时，通过系统通知进行提醒。")}</FieldDescription>
               </FieldContent>

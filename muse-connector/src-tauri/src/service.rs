@@ -2513,6 +2513,7 @@ impl ServiceController {
         close_to_tray: Option<bool>,
         start_minimized: Option<bool>,
         update_notifications_enabled: Option<bool>,
+        floating_icon_enabled: Option<bool>,
     ) -> Result<(), String> {
         let _operation = self.runtime.lock().await;
         self.update_desktop(|state| {
@@ -2525,6 +2526,21 @@ impl ServiceController {
             if let Some(value) = update_notifications_enabled {
                 state.update_notifications_enabled = value;
             }
+            if let Some(value) = floating_icon_enabled {
+                state.floating_icon_enabled = value;
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+    /// 记住悬浮图标拖到的位置（物理像素），下次启动回到原处。
+    pub fn save_float_position(&self, x: i32, y: i32) -> Result<(), String> {
+        self.update_desktop(|state| {
+            if state.float_x == Some(x) && state.float_y == Some(y) {
+                return Ok(false);
+            }
+            state.float_x = Some(x);
+            state.float_y = Some(y);
             Ok(true)
         })?;
         Ok(())

@@ -6,6 +6,12 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.2] - 2026-12-17
+
+### Added
+- **Floating desktop icon**: an always-on-top avatar ball on your desktop whose idle/working animations follow real activity, with a status dot for connection and permanent grants; click to open the main window, drag to move (position is remembered), right-click for open / pause connection / quit, and turn it off under Settings.
+  - Adds a separate transparent always-on-top `float` window and `float_icon.rs`; state comes from the real snapshot (command execution, pending approvals, file activity, collaboration tasks). Avatar videos are stored as base64 text and decoded at build time, falling back to a static icon if missing.
+
 ## [v0.7.1] - 2026-12-17
 
 ### Merged

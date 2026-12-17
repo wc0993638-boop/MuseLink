@@ -461,6 +461,14 @@ pub struct DesktopState {
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
     pub update_notifications_enabled: bool,
+    /// 桌面悬浮图标（小乖头像球）：默认显示，设置页可关闭。
+    #[serde(default = "default_true")]
+    pub floating_icon_enabled: bool,
+    /// 悬浮图标上次拖到的位置（物理像素），未拖动过时居右下角默认位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_y: Option<i32>,
     #[serde(default = "default_language")]
     pub language: Language,
     pub device_name: String,
@@ -501,6 +509,9 @@ impl Default for DesktopState {
             start_minimized: false,
             close_to_tray: true,
             update_notifications_enabled: true,
+            floating_icon_enabled: true,
+            float_x: None,
+            float_y: None,
             language: default_language(),
             device_name: String::new(),
             device_name_update: None,
@@ -1265,6 +1276,7 @@ mod tests {
         assert!(!DesktopState::default().start_minimized);
         assert!(DesktopState::default().close_to_tray);
         assert!(DesktopState::default().update_notifications_enabled);
+        assert!(DesktopState::default().floating_icon_enabled);
         std::fs::write(
             profile.state_path(),
             r#"{"close_to_tray":false,"provider":{"kind":"cloudflare_quick"}}"#,
@@ -1273,6 +1285,8 @@ mod tests {
         let legacy = profile.load_desktop().unwrap();
         assert!(!legacy.close_to_tray);
         assert!(legacy.update_notifications_enabled);
+        assert!(legacy.floating_icon_enabled);
+        assert_eq!(legacy.float_x, None);
         assert_eq!(legacy.provider.kind, ProviderKind::Tailscale);
         std::fs::write(
             profile.state_path(),

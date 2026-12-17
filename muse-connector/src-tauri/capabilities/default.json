@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
-  "windows": ["main"],
+  "description": "Capability for the main and floating icon windows",
+  "windows": ["main", "float"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
@@ -10,6 +10,7 @@
     "core:window:allow-is-maximized",
     "core:window:allow-close",
     "core:window:allow-start-dragging",
+    "core:window:allow-outer-position",
     "opener:default",
     "notification:default"
   ]

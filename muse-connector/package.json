@@ -1,7 +1,7 @@
 {
   "name": "muse-connector",
   "private": true,
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "MuseLink extends what Muse can do on Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — dispatch tasks to local coding Agents (Claude Code, Codex, Antigravity, Cursor) with isolated Git worktrees, DAG dependencies, and Git-evidence review, run sandboxed commands, and manage multiple devices with per-Muse tokens and out-of-band remote approval.",
   "license": "MIT",
   "homepage": "https://github.com/Aenvo/MuseLink",
@@ -12,8 +12,8 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "node scripts/check-en-purity.mjs && tsc && vite build",
+    "dev": "node scripts/decode-float-assets.mjs && vite",
+    "build": "node scripts/decode-float-assets.mjs && node scripts/check-en-purity.mjs && tsc && vite build",
     "test:reliability": "node --test tests/reliability.test.mjs tests/webkit.test.mjs",
     "check:en": "node scripts/check-en-purity.mjs",
     "preview": "vite preview",

@@ -6,6 +6,8 @@ src-tauri/target/
 # --- 前端 ---
 node_modules/
 dist/
+# 悬浮图标头像视频由 scripts/decode-float-assets.mjs 从 float-assets/*.b64 生成
+muse-connector/public/assets/*.mp4
 dist-ssr/
 *.local
 

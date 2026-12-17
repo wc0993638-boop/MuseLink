@@ -2,6 +2,7 @@
 pub mod capabilities;
 mod clipboard;
 pub mod core;
+mod float_icon;
 mod legacy;
 mod log_history;
 pub mod profile;
@@ -968,11 +969,22 @@ async fn save_preferences(
     close_to_tray: Option<bool>,
     start_minimized: Option<bool>,
     update_notifications_enabled: Option<bool>,
+    floating_icon_enabled: Option<bool>,
+    app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     state
-        .save_window_preferences(close_to_tray, start_minimized, update_notifications_enabled)
-        .await
+        .save_window_preferences(
+            close_to_tray,
+            start_minimized,
+            update_notifications_enabled,
+            floating_icon_enabled,
+        )
+        .await?;
+    if floating_icon_enabled.is_some() {
+        float_icon::sync(&app);
+    }
+    Ok(())
 }
 #[tauri::command]
 async fn set_local_port(port: u16, state: tauri::State<'_, Services>) -> Result<(), String> {
@@ -2728,8 +2740,17 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
+        .on_menu_event(|app, event| {
+            float_icon::handle_menu_event(app, event.id().as_ref());
+        })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                // 悬浮图标关闭只隐藏自身，绝不走主窗口的托盘/退出逻辑。
+                if window.label() == float_icon::FLOAT_LABEL {
+                    let _ = window.hide();
+                    api.prevent_close();
+                    return;
+                }
                 let _ = window.set_always_on_top(false);
                 #[cfg(target_os = "macos")]
                 let _ = window.set_visible_on_all_workspaces(false);
@@ -2837,6 +2858,7 @@ pub fn run() {
                 }
             });
             tray::build_tray(app.handle())?;
+            float_icon::sync(app.handle());
             tray::spawn_status_watcher(app.handle().clone(), startup.subscribe());
             updater::spawn_background_checker(app.handle().clone(), startup.clone());
             let mut status = startup.subscribe();
@@ -2844,10 +2866,18 @@ pub fn run() {
             let events = startup.clone();
             tauri::async_runtime::spawn(async move {
                 while status.changed().await.is_ok() {
-                    if is_main_window_visible(&handle)
-                        && let Some(window) = handle.get_webview_window("main")
-                    {
-                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                    let main_visible = is_main_window_visible(&handle);
+                    let float_window = handle.get_webview_window(float_icon::FLOAT_LABEL);
+                    if main_visible || float_window.is_some() {
+                        let snapshot = events.snapshot();
+                        if main_visible
+                            && let Some(window) = handle.get_webview_window("main")
+                        {
+                            let _ = window.emit("bridge-snapshot", &snapshot);
+                        }
+                        if let Some(window) = float_window {
+                            let _ = window.emit("bridge-snapshot", &snapshot);
+                        }
                     }
                 }
             });
@@ -3204,6 +3234,11 @@ pub fn run() {
             save_provider,
             rotate_file_token,
             save_preferences,
+            float_icon::float_open_main,
+            float_icon::float_toggle_connection,
+            float_icon::float_quit,
+            float_icon::float_menu,
+            float_icon::float_save_position,
             set_local_port,
             save_search_backend,
             test_external_search,
