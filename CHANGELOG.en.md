@@ -6,6 +6,13 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.3] - 2026-12-17
+
+### Fixed and improved
+- **Floating icon shows only the character**: removed the white square and circular backdrop; idle/working animations now have a transparent background showing only the character.
+  - Avatar animations were cut out frame by frame into alpha WebM; the floating window background is fully transparent.
+- **Clearer update prompt**: when a new version is available, a red update badge appears on the floating icon; click to open the main window to see the update prompt and upgrade. Desktop notifications and the main-window prompt are unchanged.
+
 ## [v0.7.2] - 2026-12-17
 
 ### Added

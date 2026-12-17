@@ -6,10 +6,10 @@ import appIcon from "../../src-tauri/icons/128x128.png";
 import { detectBrowserLanguage, LanguageProvider, useLanguage, type Language } from "@/lib/i18n";
 import type { Snapshot } from "@/lib/use-bridge";
 
-// 桌面悬浮图标：小乖头像球。待机播休闲动画，有真实活动（命令执行、待审批、
+// 桌面悬浮图标：小乖人物（透明背景，无圆底）。待机播休闲动画，有真实活动（命令执行、待审批、
 // 文件活动、协作任务进行中）时切工作动画；单击打开主窗口，拖动移动，右键菜单。
-const IDLE_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-idle.mp4`;
-const WORKING_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-working.mp4`;
+const IDLE_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-idle.webm`;
+const WORKING_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-working.webm`;
 // 文件活动是瞬时的，活动后保持工作动画几秒再回待机，避免频繁闪烁。
 const ACTIVITY_HOLD_MS = 4000;
 
@@ -27,6 +27,7 @@ function snapshotBusy(snapshot: Snapshot): boolean {
 export default function FloatBall() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [working, setWorking] = useState(false);
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
   const lastFileTotal = useRef<number | null>(null);
   const lastActivityAt = useRef(0);
   const busyNow = useRef(false);
@@ -83,15 +84,43 @@ export default function FloatBall() {
     return () => clearInterval(timer);
   }, []);
 
+  // 有新版本时悬浮图标右上角亮红点提示，单击打开主窗口即可看到更新提示并升级。
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const accept = (result: { available?: boolean; version?: string | null } | null) => {
+      if (!disposed) setUpdateVersion(result?.available && result.version ? result.version : null);
+    };
+    const refresh = () => {
+      void invoke<{ result: { available?: boolean; version?: string | null } | null }>(
+        "get_update_state",
+        { consumePrompt: false },
+      )
+        .then(state => accept(state.result))
+        .catch(() => {});
+    };
+    refresh();
+    const poll = setInterval(refresh, 60000);
+    const subscription = listen<{ available?: boolean; version?: string | null }>(
+      "update-status-changed",
+      ({ payload }) => accept(payload),
+    ).catch(() => null);
+    return () => {
+      disposed = true;
+      clearInterval(poll);
+      void subscription.then(stop => stop?.());
+    };
+  }, []);
+
   const language: Language = snapshot?.desktop.language ?? detectBrowserLanguage();
   return (
     <LanguageProvider language={language}>
-      <Ball snapshot={snapshot} working={working} />
+      <Ball snapshot={snapshot} working={working} updateVersion={updateVersion} />
     </LanguageProvider>
   );
 }
 
-function Ball({ snapshot, working }: { snapshot: Snapshot | null; working: boolean }) {
+function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null; working: boolean; updateVersion: string | null }) {
   const { t } = useLanguage();
   const [failedVideos, setFailedVideos] = useState<ReadonlySet<string>>(new Set());
   const press = useRef<{ x: number; y: number; at: number; dragged: boolean } | null>(null);
@@ -110,6 +139,7 @@ function Ball({ snapshot, working }: { snapshot: Snapshot | null; working: boole
     t("打开 MuseLink"),
     working ? t("小乖正在工作") : t("小乖待机中"),
     permanent ? t("永久授权") : null,
+    updateVersion ? t("发现新版本 v{0}", updateVersion) : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -161,23 +191,19 @@ function Ball({ snapshot, working }: { snapshot: Snapshot | null; working: boole
       <div
         style={{
           position: "relative",
-          width: 64,
-          height: 64,
-          borderRadius: "50%",
-          overflow: "visible",
-          boxShadow: permanent
-            ? "0 0 0 2px var(--status-warning), 0 4px 16px rgb(0 0 0 / 0.35)"
-            : "0 4px 16px rgb(0 0 0 / 0.35)",
-          background: "var(--card)",
+          width: 68,
+          height: 68,
+          background: "transparent",
+          filter: "drop-shadow(0 3px 8px rgb(0 0 0 / 0.35))",
         }}
       >
-        <div style={{ position: "absolute", inset: 0, borderRadius: "50%", overflow: "hidden" }}>
+        <div style={{ position: "absolute", inset: 0, background: "transparent" }}>
           {failedVideos.has("idle") && failedVideos.has("working") ? (
             <img
               src={appIcon}
               alt=""
               draggable={false}
-              style={{ width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none" }}
+              style={{ width: "100%", height: "100%", objectFit: "contain", pointerEvents: "none", background: "transparent" }}
             />
           ) : (
             <>
@@ -195,8 +221,9 @@ function Ball({ snapshot, working }: { snapshot: Snapshot | null; working: boole
                   inset: 0,
                   width: "100%",
                   height: "100%",
-                  objectFit: "cover",
+                  objectFit: "contain",
                   pointerEvents: "none",
+                  background: "transparent",
                   opacity: working && !failedVideos.has("working") ? 0 : 1,
                   transition: "opacity 0.25s ease",
                 }}
@@ -215,8 +242,9 @@ function Ball({ snapshot, working }: { snapshot: Snapshot | null; working: boole
                   inset: 0,
                   width: "100%",
                   height: "100%",
-                  objectFit: "cover",
+                  objectFit: "contain",
                   pointerEvents: "none",
+                  background: "transparent",
                   opacity: working && !failedVideos.has("working") ? 1 : 0,
                   transition: "opacity 0.25s ease",
                 }}
@@ -238,7 +266,30 @@ function Ball({ snapshot, working }: { snapshot: Snapshot | null; working: boole
             pointerEvents: "none",
           }}
         />
-        {permanent ? (
+        {updateVersion ? (
+          <span
+            aria-hidden
+            style={{
+              position: "absolute",
+              right: 0,
+              top: 0,
+              minWidth: 16,
+              height: 16,
+              padding: "0 4px",
+              borderRadius: 999,
+              background: "var(--status-error)",
+              color: "#fff",
+              fontSize: 11,
+              fontWeight: 700,
+              lineHeight: "16px",
+              textAlign: "center",
+              border: "2px solid var(--background)",
+              pointerEvents: "none",
+            }}
+          >
+            ↑
+          </span>
+        ) : permanent ? (
           <span
             aria-hidden
             style={{

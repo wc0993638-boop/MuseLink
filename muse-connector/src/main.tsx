@@ -11,6 +11,9 @@ if (new URLSearchParams(window.location.search).has("float")) {
   document.documentElement.style.background = "transparent";
   document.body.style.background = "transparent";
   root.style.background = "transparent";
+  const clear = document.createElement("style");
+  clear.textContent = "html,body,#root{background:transparent !important;margin:0;overflow:hidden}";
+  document.head.appendChild(clear);
   void import("./components/float-ball").then(({ default: FloatBall }) => {
     ReactDOM.createRoot(root).render(
       <React.StrictMode>

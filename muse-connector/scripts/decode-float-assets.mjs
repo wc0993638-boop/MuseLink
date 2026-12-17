@@ -1,5 +1,5 @@
-// 悬浮图标小乖头像视频（待机 / 工作两态）以 base64 文本存放在 float-assets/，
-// 构建前解码为 public/assets/*.mp4 供悬浮球 <video> 播放。
+// 悬浮图标小乖头像动画（待机 / 工作两态，带透明通道的 WebM，只留人物无背景）
+// 以 base64 文本存放在 float-assets/，构建前解码为 public/assets/*.webm。
 // 解码失败不阻断构建：悬浮球会回退为静态应用图标。
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -9,7 +9,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const sourceDir = join(here, "..", "float-assets");
 const targetDir = join(here, "..", "public", "assets");
 
-for (const name of ["avatar-idle.mp4", "avatar-working.mp4"]) {
+for (const name of ["avatar-idle.webm", "avatar-working.webm"]) {
   try {
     const encoded = readFileSync(join(sourceDir, `${name}.b64`), "utf8");
     const bytes = Buffer.from(encoded.replace(/\s+/g, ""), "base64");
