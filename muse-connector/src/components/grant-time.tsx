@@ -44,7 +44,9 @@ export function GrantTime({
   mode?: "remaining" | "next";
 }) {
   const { t } = useLanguage();
-  const text = formatTimedRemaining(expires - useServerTime(snapshot), t);
+  const now = useServerTime(snapshot);
+  if (!expires) return <span role="timer" aria-live="off">{t("永久授权")}</span>;
+  const text = formatTimedRemaining(expires - now, t);
   return (
     <span role="timer" aria-live="off">
       {mode === "remaining" ? t("剩余 {0}", text) : mode === "next" ? t("最早结束 · {0}", text) : text}
@@ -63,7 +65,7 @@ export function GrantAnnouncements({ snapshot }: { snapshot: Snapshot }) {
     const current = new Map<string, { label: string; ending: boolean }>();
     for (const grant of grants) {
       const label = [grant.token_label, t(grant.tier === "full" ? "完全放行" : "沙箱内免审批")].join(" · ");
-      const ending = grant.expires_at_ms - now <= 60000;
+      const ending = grant.expires_at_ms > 0 && grant.expires_at_ms - now <= 60000;
       const old = previous.current.get(grant.grant_id);
       if (!old || (ending && !old.ending)) {
         changes.push(`${label} · ${t(ending ? "授权将在一分钟内结束" : "授权已生效")}`);

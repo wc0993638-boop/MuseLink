@@ -106,7 +106,8 @@ impl TimedGrantTier {
     }
 
     pub(crate) fn valid_duration(self, seconds: u64) -> bool {
-        (MIN_TIMED_GRANT_SECS..=self.max_duration_secs()).contains(&seconds)
+        // 0 = 永久授权（Frances 2026-12-17 要求，两个档位都可永久，直到手动收回）
+        seconds == 0 || (MIN_TIMED_GRANT_SECS..=self.max_duration_secs()).contains(&seconds)
     }
 
     pub(crate) fn requires_remote_pin(self, duration_sec: u64) -> bool {
@@ -428,7 +429,7 @@ fn visible_expiry_at(deadline: Instant, wall_deadline: u64, now: Instant, wall_m
 
 impl TimedGrantEntry {
     fn is_expired(&self, now: Instant, wall_ms: u64) -> bool {
-        remaining(self.expires_at, self.expires_at_ms, now, wall_ms).is_zero()
+        self.duration_sec != 0 && remaining(self.expires_at, self.expires_at_ms, now, wall_ms).is_zero()
     }
 }
 
@@ -1373,7 +1374,7 @@ impl ExecRuntime {
                 tier: g.tier,
                 duration_sec: g.duration_sec,
                 created_at: g.created_at.clone(),
-                expires_at_ms: visible_expiry_at(g.expires_at, g.expires_at_ms, now, wall_ms),
+                expires_at_ms: if g.duration_sec == 0 { 0 } else { visible_expiry_at(g.expires_at, g.expires_at_ms, now, wall_ms) },
                 granted_by: g.granted_by.clone(),
                 running_jobs: running_counts.get(&g.token_id).copied().unwrap_or(0),
                 running_preview: running_previews
@@ -1386,7 +1387,7 @@ impl ExecRuntime {
                 active_sessions: session_counts.get(&g.token_id).copied().unwrap_or(0),
             })
             .collect();
-        list.sort_by_key(|item| item.expires_at_ms);
+        list.sort_by_key(|item| if item.expires_at_ms == 0 { u64::MAX } else { item.expires_at_ms });
         list
     }
 
@@ -1468,7 +1469,7 @@ impl ExecRuntime {
             principals.push((principal, scope_fingerprint));
         }
 
-        let delta = Duration::from_secs(duration_sec);
+        let delta = if duration_sec == 0 { Duration::from_secs(10 * 365 * 86400) } else { Duration::from_secs(duration_sec) };
         let granted_by = actor.audit_label();
 
         let (views, replacements, outcome) = {
@@ -1490,7 +1491,7 @@ impl ExecRuntime {
             }
             let created_at = now_iso();
             let expires_at = now + delta;
-            let expires_at_ms = epoch_ms_after(delta);
+            let expires_at_ms = if duration_sec == 0 { 0 } else { epoch_ms_after(delta) };
             let mut views = Vec::with_capacity(principals.len());
             let mut replacements = Vec::with_capacity(principals.len());
             for (principal, scope_fingerprint) in &principals {

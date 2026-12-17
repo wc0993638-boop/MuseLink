@@ -57,6 +57,7 @@ export default function TimedGrantDialog({
   const isMultiMode = tokens.length > 1;
   const isFull = tier === "full";
 
+  const isPermanent = preset === "permanent";
   const custom = preset === "custom" || preset === "custom_days";
   const days = preset === "custom_days";
   const rawDuration = days ? customDays : customHours;
@@ -72,11 +73,12 @@ export default function TimedGrantDialog({
   );
   const selectedNames = selectedTokens.map((tok) => formatTokenLabel(tok));
   const presetLabel = PRESET_SECONDS.find((item) => item.sec === durationSec)?.label;
-  const durationLabel = custom
+  const durationLabel = isPermanent ? t("永久") : custom
     ? durationSec ? t(days ? "{0}天" : "{0} 小时", Number(rawDuration)) : "—"
     : presetLabel ? t(presetLabel) : "—";
 
   const longConfirm = useMemo(() => {
+    if (isPermanent) return { required: true, kind: "permanent" as const, expected: "永久" };
     if (isFull && durationSec > 4 * 3600) {
       return { required: true, kind: "hours" as const, expected: String(Math.round(durationSec / 3600)) };
     }
@@ -84,10 +86,10 @@ export default function TimedGrantDialog({
       return { required: true, kind: "days" as const, expected: String(Math.round(durationSec / 86400)) };
     }
     return { required: false, kind: "none" as const, expected: "" };
-  }, [isFull, durationSec]);
+  }, [isFull, durationSec, isPermanent]);
 
   const longConfirmOk = !longConfirm.required || longConfirmInput.trim() === longConfirm.expected;
-  const delaySeconds = isFull || durationSec > 24 * 3600 ? 5 : durationSec > 3600 ? 3 : 0;
+  const delaySeconds = isPermanent || isFull || durationSec > 24 * 3600 ? 5 : durationSec > 3600 ? 3 : 0;
 
   useEffect(() => {
     if (!open) return;
@@ -174,7 +176,7 @@ export default function TimedGrantDialog({
     return t("清空");
   }, [ungrantedTokens, selectedIds, tokens.length, t]);
 
-  const canSubmit = durationSec > 0 && selectedIds.length > 0 && acknowledged && longConfirmOk && countdown === 0 && !submitting;
+  const canSubmit = (isPermanent || durationSec > 0) && selectedIds.length > 0 && acknowledged && longConfirmOk && countdown === 0 && !submitting;
   const submit = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
@@ -208,7 +210,7 @@ export default function TimedGrantDialog({
         <DialogHeader className="gap-1.5">
           <DialogTitle className="flex items-center gap-2 text-[17px] leading-6 font-bold text-foreground">
             <AlertTriangle className={isFull ? "size-[18px] shrink-0 text-status-error" : "size-[18px] shrink-0 text-status-warning"} />
-            <span>{isFull ? t("要开启完全放行吗？") : t("要开启沙箱内限时免审批吗？")}</span>
+            <span>{isPermanent ? (isFull ? t("要开启完全放行永久授权吗？") : t("要开启沙箱内永久免审批吗？")) : isFull ? t("要开启完全放行吗？") : t("要开启沙箱内限时免审批吗？")}</span>
           </DialogTitle>
           <div data-slot="grant-summary" className="flex min-w-0 items-center gap-1 text-caption leading-5 text-muted-foreground">
             <span className="truncate font-medium text-foreground" title={selectedNames.join(", ")}>
@@ -361,7 +363,7 @@ export default function TimedGrantDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <span className="text-caption font-medium text-muted-foreground">{t("限时时长")}</span>
+            <span className="text-caption font-medium text-muted-foreground">{t("授权时长")}</span>
             <div className="flex flex-wrap gap-1.5">
               {PRESET_SECONDS.map((item) => (
                 <Button
@@ -392,6 +394,14 @@ export default function TimedGrantDialog({
                   {t("自定义天数")}
                 </Button>
               ) : null}
+              <Button
+                type="button"
+                size="sm"
+                variant={isPermanent ? "default" : "outline"}
+                onClick={() => setPreset("permanent")}
+              >
+                {t("永久")}
+              </Button>
             </div>
             {preset === "custom" ? (
               <div className="mt-1 flex items-center gap-2">
@@ -520,7 +530,9 @@ export default function TimedGrantDialog({
           {longConfirm.required ? (
             <div className="flex flex-col gap-1.5">
               <span id="long-duration-label" className={`text-caption font-medium ${isFull ? "text-status-error" : "text-status-warning"}`}>
-                {longConfirm.kind === "days"
+                {longConfirm.kind === "permanent"
+                  ? t("永久授权不会自动到期，需二次确认：请输入「{0}」", longConfirm.expected)
+                  : longConfirm.kind === "days"
                   ? t("超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」", longConfirm.expected)
                   : t("超过 4 小时的完全放行需二次确认：请输入时长数字「{0}」", longConfirm.expected)}
               </span>
