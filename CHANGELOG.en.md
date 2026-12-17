@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.6] - 2026-12-18
+
+### Fixed and improved
+- **Floating icon is now a white pill**: avatar on the left, name on the right, no square corners and no shadow; it only snaps back when it reaches the screen edge.
+
 ## [v0.7.5] - 2026-12-17
 
 ### Fixed and improved

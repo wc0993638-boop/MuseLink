@@ -7,9 +7,10 @@ use tauri::menu::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const FLOAT_LABEL: &str = "float";
-const FLOAT_SIZE: f64 = 72.0;
-/// 弹回后与屏幕工作区边缘保持的距离（逻辑像素）。
-const EDGE_MARGIN: f64 = 8.0;
+const FLOAT_WIDTH: f64 = 148.0;
+const FLOAT_HEIGHT: f64 = 60.0;
+/// 弹回后与屏幕工作区边缘保持的距离（逻辑像素）；0 表示贴到屏幕边缘才弹回、弹回后贴边。
+const EDGE_MARGIN: f64 = 0.0;
 static MOVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SNAPPING: AtomicBool = AtomicBool::new(false);
 
@@ -190,7 +191,7 @@ fn create_float_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         tauri::WebviewUrl::App("index.html?float=1".into()),
     )
     .title("MuseLink")
-    .inner_size(FLOAT_SIZE, FLOAT_SIZE)
+    .inner_size(FLOAT_WIDTH, FLOAT_HEIGHT)
     .resizable(false)
     .decorations(false)
     .transparent(true)
@@ -217,23 +218,24 @@ fn float_position(
     };
     let work = monitor.work_area();
     let scale = monitor.scale_factor();
-    let ball = (FLOAT_SIZE * scale).round() as i32;
+    let ball_w = (FLOAT_WIDTH * scale).round() as i32;
+    let ball_h = (FLOAT_HEIGHT * scale).round() as i32;
     let margin = (24.0 * scale).round() as i32;
     let edge = (EDGE_MARGIN * scale).round() as i32;
     let default = (
-        work.position.x + work.size.width as i32 - ball - margin,
-        work.position.y + work.size.height as i32 - ball - margin,
+        work.position.x + work.size.width as i32 - ball_w - margin,
+        work.position.y + work.size.height as i32 - ball_h - margin,
     );
     match (saved_x, saved_y) {
         (Some(x), Some(y)) => Some((
             x.clamp(
                 work.position.x + edge,
-                (work.position.x + work.size.width as i32 - ball - edge)
+                (work.position.x + work.size.width as i32 - ball_w - edge)
                     .max(work.position.x + edge),
             ),
             y.clamp(
                 work.position.y + edge,
-                (work.position.y + work.size.height as i32 - ball - edge)
+                (work.position.y + work.size.height as i32 - ball_h - edge)
                     .max(work.position.y + edge),
             ),
         )),

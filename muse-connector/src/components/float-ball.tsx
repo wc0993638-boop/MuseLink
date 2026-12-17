@@ -191,117 +191,36 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
       <div
         style={{
           position: "relative",
-          width: 68,
-          height: 68,
+          width: 144,
+          height: 56,
+          borderRadius: 999,
+          background: "#fff",
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "0 18px 0 6px",
+          boxSizing: "border-box",
+          boxShadow: "none",
         }}
       >
-        <div style={{ position: "absolute", inset: 0, borderRadius: "50%", overflow: "hidden", background: "#fff" }}>
-          {failedVideos.has("idle") && failedVideos.has("working") ? (
-            <img
-              src={appIcon}
-              alt=""
-              draggable={false}
-              style={{ width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", background: "transparent" }}
-            />
-          ) : (
-            <>
-              <video
-                src={IDLE_VIDEO}
-                muted
-                loop
-                autoPlay
-                playsInline
-                preload="auto"
-                draggable={false}
-                onError={() => markFailed("idle")}
-                style={{
-                  position: "absolute",
-                  inset: 0,
-                  width: "100%",
-                  height: "100%",
-                  objectFit: "cover",
-                  pointerEvents: "none",
-                  background: "transparent",
-                  opacity: working && !failedVideos.has("working") ? 0 : 1,
-                  transition: "opacity 0.25s ease",
-                }}
-              />
-              <video
-                src={WORKING_VIDEO}
-                muted
-                loop
-                autoPlay
-                playsInline
-                preload="auto"
-                draggable={false}
-                onError={() => markFailed("working")}
-                style={{
-                  position: "absolute",
-                  inset: 0,
-                  width: "100%",
-                  height: "100%",
-                  objectFit: "cover",
-                  pointerEvents: "none",
-                  background: "transparent",
-                  opacity: working && !failedVideos.has("working") ? 1 : 0,
-                  transition: "opacity 0.25s ease",
-                }}
-              />
-            </>
-          )}
+        <div style={{ position: "relative", width: 44, height: 44, flex: "none" }}>
+          <div style={{ position: "absolute", inset: 0, borderRadius: "50%", overflow: "hidden", background: "#fff" }}>
+            {failedVideos.has("idle") && failedVideos.has("working") ? (
+              <img src={appIcon} alt="" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none" }} />
+            ) : (
+              <>
+                <video src={IDLE_VIDEO} muted loop autoPlay playsInline preload="auto" draggable={false} onError={() => markFailed("idle")} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", opacity: working && !failedVideos.has("working") ? 0 : 1, transition: "opacity 0.25s ease" }} />
+                <video src={WORKING_VIDEO} muted loop autoPlay playsInline preload="auto" draggable={false} onError={() => markFailed("working")} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", opacity: working && !failedVideos.has("working") ? 1 : 0, transition: "opacity 0.25s ease" }} />
+              </>
+            )}
+          </div>
+          <span aria-hidden style={{ position: "absolute", right: 0, bottom: 0, width: 12, height: 12, borderRadius: "50%", background: dotColor, border: "2px solid #fff", pointerEvents: "none", boxSizing: "border-box" }} />
         </div>
-        <span
-          aria-hidden
-          style={{
-            position: "absolute",
-            right: 1,
-            bottom: 1,
-            width: 14,
-            height: 14,
-            borderRadius: "50%",
-            background: dotColor,
-            border: "2px solid var(--background)",
-            pointerEvents: "none",
-          }}
-        />
+        <span style={{ fontSize: 21, lineHeight: 1, color: "#222", fontFamily: '"Microsoft YaHei", "Segoe UI", system-ui, sans-serif', pointerEvents: "none", whiteSpace: "nowrap" }}>小乖</span>
         {updateVersion ? (
-          <span
-            aria-hidden
-            style={{
-              position: "absolute",
-              right: 0,
-              top: 0,
-              minWidth: 16,
-              height: 16,
-              padding: "0 4px",
-              borderRadius: 999,
-              background: "var(--status-error)",
-              color: "#fff",
-              fontSize: 11,
-              fontWeight: 700,
-              lineHeight: "16px",
-              textAlign: "center",
-              border: "2px solid var(--background)",
-              pointerEvents: "none",
-            }}
-          >
-            ↑
-          </span>
+          <span aria-hidden style={{ position: "absolute", right: 2, top: 2, minWidth: 16, height: 16, padding: "0 4px", borderRadius: 999, background: "var(--status-error)", color: "#fff", fontSize: 11, fontWeight: 700, lineHeight: "16px", textAlign: "center", border: "2px solid #fff", pointerEvents: "none", boxSizing: "border-box" }}>↑</span>
         ) : permanent ? (
-          <span
-            aria-hidden
-            style={{
-              position: "absolute",
-              right: 1,
-              top: 1,
-              width: 12,
-              height: 12,
-              borderRadius: "50%",
-              background: "var(--status-warning)",
-              border: "2px solid var(--background)",
-              pointerEvents: "none",
-            }}
-          />
+          <span aria-hidden style={{ position: "absolute", right: 4, top: 4, width: 10, height: 10, borderRadius: "50%", background: "var(--status-warning)", border: "2px solid #fff", pointerEvents: "none", boxSizing: "border-box" }} />
         ) : null}
       </div>
     </div>
