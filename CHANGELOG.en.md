@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.10] - 2026-12-18
+
+### Fixed and improved
+- **Floating pill snaps flush to the screen edge**: the window now matches the pill's exact size, so it only bounces back after crossing the edge and settles directly against it with no transparent gap.
+
 ## [v0.7.9] - 2026-12-18
 
 ### Fixed and improved

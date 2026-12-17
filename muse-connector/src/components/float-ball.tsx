@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize, PhysicalPosition } from "@tauri-apps/api/window";
 import appIcon from "../../src-tauri/icons/128x128.png";
 import { detectBrowserLanguage, LanguageProvider, useLanguage, type Language } from "@/lib/i18n";
 import type { Snapshot } from "@/lib/use-bridge";
@@ -124,6 +124,22 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
   const { t } = useLanguage();
   const [failedVideos, setFailedVideos] = useState<ReadonlySet<string>>(new Set());
   const press = useRef<{ x: number; y: number; at: number; dragged: boolean; winX: number; winY: number } | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+
+  // 窗口尺寸与胶囊完全一致：窗口比胶囊宽时，贴边的是窗口、胶囊离边缘还隔着透明边。
+  useEffect(() => {
+    if (!isTauri() || !pillRef.current) return;
+    let lastWidth = 0;
+    const observer = new ResizeObserver(entries => {
+      const width = Math.ceil(entries[0].borderBoxSize?.[0]?.inlineSize ?? entries[0].contentRect.width);
+      if (width > 0 && Math.abs(width - lastWidth) > 1) {
+        lastWidth = width;
+        void getCurrentWindow().setSize(new LogicalSize(width, 40)).catch(() => {});
+      }
+    });
+    observer.observe(pillRef.current);
+    return () => observer.disconnect();
+  }, []);
 
   const health = snapshot?.status.health;
   const dotColor =
@@ -202,6 +218,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
       }}
     >
       <div
+        ref={pillRef}
         style={{
           position: "relative",
           width: "fit-content",

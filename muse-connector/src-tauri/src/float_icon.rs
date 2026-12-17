@@ -7,8 +7,8 @@ use tauri::menu::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const FLOAT_LABEL: &str = "float";
-const FLOAT_WIDTH: f64 = 204.0;
-const FLOAT_HEIGHT: f64 = 44.0;
+const FLOAT_WIDTH: f64 = 120.0;
+const FLOAT_HEIGHT: f64 = 40.0;
 /// 弹回后与屏幕工作区边缘保持的距离（逻辑像素）；0 表示贴到屏幕边缘才弹回、弹回后贴边。
 const EDGE_MARGIN: f64 = 0.0;
 static MOVE_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -166,7 +166,8 @@ fn sync_inner(app: &AppHandle) {
     };
     let _ = window.set_always_on_top(true);
     let _ = window.set_skip_taskbar(true);
-    if let Some((x, y)) = float_position(app, desktop.float_x, desktop.float_y) {
+    let actual = window.outer_size().ok().map(|size| (size.width as i32, size.height as i32));
+    if let Some((x, y)) = float_position(app, desktop.float_x, desktop.float_y, actual) {
         let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
     }
     let _ = window.show();
@@ -209,6 +210,7 @@ fn float_position(
     app: &AppHandle,
     saved_x: Option<i32>,
     saved_y: Option<i32>,
+    actual_size: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     let monitor = match (saved_x, saved_y) {
         (Some(x), Some(y)) => {
@@ -218,8 +220,11 @@ fn float_position(
     };
     let work = monitor.work_area();
     let scale = monitor.scale_factor();
-    let ball_w = (FLOAT_WIDTH * scale).round() as i32;
-    let ball_h = (FLOAT_HEIGHT * scale).round() as i32;
+    // 窗口已由前端缩到与胶囊同宽同高，夹回时用实际尺寸，贴边零间隙。
+    let (ball_w, ball_h) = actual_size.unwrap_or((
+        (FLOAT_WIDTH * scale).round() as i32,
+        (FLOAT_HEIGHT * scale).round() as i32,
+    ));
     let margin = (24.0 * scale).round() as i32;
     let edge = (EDGE_MARGIN * scale).round() as i32;
     let default = (
