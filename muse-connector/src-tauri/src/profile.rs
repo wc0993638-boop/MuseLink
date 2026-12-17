@@ -464,6 +464,9 @@ pub struct DesktopState {
     /// 桌面悬浮图标（小乖头像球）：默认显示，设置页可关闭。
     #[serde(default = "default_true")]
     pub floating_icon_enabled: bool,
+    /// 悬浮图标显示名手动覆盖；为空时显示连接的 Muse 同步过来的名字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_name_override: Option<String>,
     /// 悬浮图标上次拖到的位置（物理像素），未拖动过时居右下角默认位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_x: Option<i32>,
@@ -510,6 +513,7 @@ impl Default for DesktopState {
             close_to_tray: true,
             update_notifications_enabled: true,
             floating_icon_enabled: true,
+            floating_name_override: None,
             float_x: None,
             float_y: None,
             language: default_language(),

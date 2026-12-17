@@ -135,9 +135,14 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           ? "var(--muted-foreground)"
           : "var(--status-warning)";
   const permanent = snapshot?.timed_grants.some(grant => grant.duration_sec === 0) ?? false;
+  // 显示名：设置里手动填的优先；否则用连接的 Muse 同步过来的名字（最近用过的令牌）；都没有才显示小乖。
+  const connectedName = [...(snapshot?.agent_tokens ?? [])]
+    .filter(token => token.enabled && token.muse_name?.trim())
+    .sort((a, b) => (b.last_used_at ?? "").localeCompare(a.last_used_at ?? ""))[0]?.muse_name?.trim();
+  const displayName = snapshot?.desktop.floating_name_override?.trim() || connectedName || "小乖";
   const title = [
     t("打开 MuseLink"),
-    working ? t("小乖正在工作") : t("小乖待机中"),
+    working ? t("{0}正在工作", displayName) : t("{0}待机中", displayName),
     permanent ? t("永久授权") : null,
     updateVersion ? t("发现新版本 v{0}", updateVersion) : null,
   ]
@@ -191,7 +196,9 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
       <div
         style={{
           position: "relative",
-          width: 144,
+          width: "fit-content",
+          minWidth: 120,
+          maxWidth: 224,
           height: 56,
           borderRadius: 999,
           background: "#fff",
@@ -216,7 +223,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           </div>
           <span aria-hidden style={{ position: "absolute", right: 0, bottom: 0, width: 12, height: 12, borderRadius: "50%", background: dotColor, border: "2px solid #fff", pointerEvents: "none", boxSizing: "border-box" }} />
         </div>
-        <span style={{ fontSize: 21, lineHeight: 1, color: "#222", fontFamily: '"Microsoft YaHei", "Segoe UI", system-ui, sans-serif', pointerEvents: "none", whiteSpace: "nowrap" }}>小乖</span>
+        <span style={{ fontSize: 21, lineHeight: 1, color: "#222", fontFamily: '"Microsoft YaHei", "Segoe UI", system-ui, sans-serif', pointerEvents: "none", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{displayName}</span>
         {updateVersion ? (
           <span aria-hidden style={{ position: "absolute", right: 2, top: 2, minWidth: 16, height: 16, padding: "0 4px", borderRadius: 999, background: "var(--status-error)", color: "#fff", fontSize: 11, fontWeight: 700, lineHeight: "16px", textAlign: "center", border: "2px solid #fff", pointerEvents: "none", boxSizing: "border-box" }}>↑</span>
         ) : permanent ? (

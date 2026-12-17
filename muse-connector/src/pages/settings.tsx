@@ -50,6 +50,9 @@ export default function Settings({
     if (configuredPort != null) setPortText(String(configuredPort));
   }, [configuredPort]);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [floatNameText, setFloatNameText] = useState("");
+  const savedFloatName = s?.desktop.floating_name_override ?? "";
+  useEffect(() => { setFloatNameText(savedFloatName); }, [savedFloatName]);
 
   useEffect(() => {
     if (!clearLogsRequest) return;
@@ -168,6 +171,16 @@ export default function Settings({
                 disabled={!!busy}
                 onCheckedChange={floatingIconEnabled => void run(t("正在保存窗口偏好"), "save_preferences", { floatingIconEnabled }, t("窗口偏好已保存"))}
               />
+            </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="floating-name">{t("悬浮图标名字")}</FieldLabel>
+                <FieldDescription>{t("默认显示连接的 Muse 的名字；填了就显示填的，清空恢复默认。")}</FieldDescription>
+              </FieldContent>
+              <div className="flex shrink-0 items-center gap-2">
+                <Input id="floating-name" className="w-36" maxLength={24} value={floatNameText} placeholder={t("自动")} onChange={event => setFloatNameText(event.target.value)} />
+                <Button size="sm" disabled={!!busy || floatNameText.trim() === savedFloatName} onClick={() => void run(t("正在保存窗口偏好"), "save_preferences", { floatingNameOverride: floatNameText }, t("窗口偏好已保存"))}>{t("保存")}</Button>
+              </div>
             </Field>
             <Field orientation="horizontal">
               <FieldContent>

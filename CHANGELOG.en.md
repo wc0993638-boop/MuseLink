@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.7] - 2026-12-18
+
+### Fixed and improved
+- **Floating icon shows the connected Muse's name**: it no longer always shows a fixed name; it displays the name synced from the currently connected Muse. You can override it in Settings, or clear it to restore automatic.
+
 ## [v0.7.6] - 2026-12-18
 
 ### Fixed and improved

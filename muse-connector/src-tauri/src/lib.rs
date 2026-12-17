@@ -970,6 +970,7 @@ async fn save_preferences(
     start_minimized: Option<bool>,
     update_notifications_enabled: Option<bool>,
     floating_icon_enabled: Option<bool>,
+    floating_name_override: Option<String>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
@@ -979,6 +980,7 @@ async fn save_preferences(
             start_minimized,
             update_notifications_enabled,
             floating_icon_enabled,
+            floating_name_override,
         )
         .await?;
     if floating_icon_enabled.is_some() {

@@ -2514,6 +2514,7 @@ impl ServiceController {
         start_minimized: Option<bool>,
         update_notifications_enabled: Option<bool>,
         floating_icon_enabled: Option<bool>,
+        floating_name_override: Option<String>,
     ) -> Result<(), String> {
         let _operation = self.runtime.lock().await;
         self.update_desktop(|state| {
@@ -2528,6 +2529,14 @@ impl ServiceController {
             }
             if let Some(value) = floating_icon_enabled {
                 state.floating_icon_enabled = value;
+            }
+            if let Some(value) = floating_name_override {
+                let trimmed = value.trim();
+                state.floating_name_override = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.chars().take(24).collect())
+                };
             }
             Ok(true)
         })?;
