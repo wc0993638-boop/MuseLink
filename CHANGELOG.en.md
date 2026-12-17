@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.8] - 2026-12-18
+
+### Fixed and improved
+- **Smaller floating pill, no white corners**: the pill is more compact and the avatar is cleanly circle-cropped, leaving a clean capsule only.
+
 ## [v0.7.7] - 2026-12-18
 
 ### Fixed and improved

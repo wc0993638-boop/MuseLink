@@ -7,8 +7,8 @@ use tauri::menu::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const FLOAT_LABEL: &str = "float";
-const FLOAT_WIDTH: f64 = 232.0;
-const FLOAT_HEIGHT: f64 = 60.0;
+const FLOAT_WIDTH: f64 = 204.0;
+const FLOAT_HEIGHT: f64 = 44.0;
 /// 弹回后与屏幕工作区边缘保持的距离（逻辑像素）；0 表示贴到屏幕边缘才弹回、弹回后贴边。
 const EDGE_MARGIN: f64 = 0.0;
 static MOVE_GENERATION: AtomicU64 = AtomicU64::new(0);
