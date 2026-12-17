@@ -6,6 +6,13 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.6.9] - 2026-12-17
+
+### Fixed
+- Permanent grants (sandbox / full) no longer require typed confirmation; the acknowledgement checkbox is enough.
+- Added permanent grant option for both tiers; never expires until revoked.
+
+
 ## [v0.6.6] - 2026-12-15
 
 ### Added
