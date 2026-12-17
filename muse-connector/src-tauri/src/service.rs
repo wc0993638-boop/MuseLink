@@ -53,6 +53,64 @@ fn supervisor_interval(failures: u32) -> Duration {
     Duration::from_secs(15 << failures.saturating_sub(1).min(3))
 }
 
+/// 断线自动重连（仅 Tailscale 隧道）：巡检连续降级才触发，避免网络抖一下
+/// 就重启隧道；重连只停/启隧道 Serve，不走 stop_locked，因此不会经
+/// exec.abort_all 清掉内存里的免审批（永久）授权，也不改 desired_enabled、
+/// 本机端口和文件夹授权。
+const AUTO_RECONNECT_MIN_DEGRADED_CHECKS: u32 = 3;
+const AUTO_RECONNECT_MIN_DEGRADED_SECS: u64 = 45;
+
+#[derive(Default)]
+struct AutoReconnect {
+    degraded_checks: u32,
+    degraded_since: Option<Instant>,
+    attempts: u32,
+    next_attempt_at: Option<Instant>,
+}
+
+enum AutoReconnectAction {
+    None,
+    Reconnect(u32),
+    Recovered(u32),
+}
+
+impl AutoReconnect {
+    fn backoff(attempt: u32) -> Duration {
+        Duration::from_secs(match attempt {
+            0 | 1 => 60,
+            2 => 120,
+            _ => 300,
+        })
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn observe(&mut self, online: bool, now: Instant) -> AutoReconnectAction {
+        if online {
+            let attempts = self.attempts;
+            self.reset();
+            return if attempts > 0 {
+                AutoReconnectAction::Recovered(attempts)
+            } else {
+                AutoReconnectAction::None
+            };
+        }
+        self.degraded_checks = self.degraded_checks.saturating_add(1);
+        let since = *self.degraded_since.get_or_insert(now);
+        if self.degraded_checks >= AUTO_RECONNECT_MIN_DEGRADED_CHECKS
+            && now.duration_since(since) >= Duration::from_secs(AUTO_RECONNECT_MIN_DEGRADED_SECS)
+            && self.next_attempt_at.is_none_or(|at| now >= at)
+        {
+            self.attempts = self.attempts.saturating_add(1);
+            self.next_attempt_at = Some(now + Self::backoff(self.attempts));
+            self.degraded_checks = 0;
+            self.degraded_since = None;
+            return AutoReconnectAction::Reconnect(self.attempts);
+        }
+        AutoReconnectAction::None
+    }
+}
+
 struct Runtime {
     api_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     shutdown: Option<watch::Sender<bool>>,
@@ -60,6 +118,7 @@ struct Runtime {
     actual_port: u16,
     retries: u32,
     generation: u64,
+    auto_reconnect: AutoReconnect,
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
@@ -470,6 +529,7 @@ impl ServiceController {
                 actual_port: port,
                 retries: 0,
                 generation: 0,
+                auto_reconnect: AutoReconnect::default(),
             }),
             status,
             initialized: AtomicBool::new(initialized),
@@ -1976,6 +2036,94 @@ impl ServiceController {
             _ => self.start_locked(&mut runtime).await,
         };
         self.record_retry(&mut runtime, result);
+        self.maybe_auto_reconnect(&mut runtime).await;
+    }
+    /// 隧道持续降级（Tailscale 节点未在线等）时自动重配隧道 Serve，
+    /// 等价手动停/启连接里的隧道部分；刻意不调用 stop_locked/toggle，
+    /// 避免 abort_all 清掉内存里的免审批（永久）授权。
+    async fn maybe_auto_reconnect(&self, runtime: &mut Runtime) {
+        if !self.desktop_state().provider.kind.is_tailscale() {
+            runtime.auto_reconnect.reset();
+            return;
+        }
+        let action = match self.status().health {
+            Health::Up => runtime.auto_reconnect.observe(true, Instant::now()),
+            Health::Degraded | Health::Down => {
+                runtime.auto_reconnect.observe(false, Instant::now())
+            }
+            _ => {
+                runtime.auto_reconnect.reset();
+                AutoReconnectAction::None
+            }
+        };
+        match action {
+            AutoReconnectAction::None => {}
+            AutoReconnectAction::Recovered(attempts) => {
+                self.logs.runtime_event(
+                    RuntimeLogCategory::Tunnel,
+                    "info",
+                    &msgf(
+                        "连接已恢复，自动重连退避已重置（共尝试 {} 次）",
+                        "Connection recovered; auto-reconnect backoff reset ({} attempt(s))",
+                        "接続が回復しました。自動再接続のバックオフをリセットしました（{} 回試行）",
+                        "연결이 복구되었습니다. 자동 재연결 백오프를 초기화했습니다({}회 시도)",
+                        &[&attempts],
+                    ),
+                );
+            }
+            AutoReconnectAction::Reconnect(attempt) => {
+                let note = msgf(
+                    "检测到断线，正在自动重连（第 {} 次）",
+                    "Disconnection detected; automatically reconnecting (attempt {})",
+                    "切断を検出しました。自動再接続しています（{} 回目）",
+                    "연결 끊김을 감지했습니다. 자동 재연결 중입니다({}번째)",
+                    &[&attempt],
+                );
+                self.logs
+                    .runtime_event(RuntimeLogCategory::Tunnel, "warning", &note);
+                self.status.send_modify(|status| {
+                    status.note = note.clone();
+                    status.last_check = now_iso();
+                });
+                let result = match runtime.tunnel.stop().await {
+                    Ok(_) => self.start_locked(runtime).await,
+                    Err(error) => Err(error),
+                };
+                if self.status().health == Health::Up {
+                    runtime.auto_reconnect.reset();
+                    self.logs.runtime_event(
+                        RuntimeLogCategory::Tunnel,
+                        "info",
+                        &msgf(
+                            "自动重连成功，连接已恢复（第 {} 次）",
+                            "Auto-reconnect succeeded; connection recovered (attempt {})",
+                            "自動再接続に成功し、接続が回復しました（{} 回目）",
+                            "자동 재연결에 성공하여 연결이 복구되었습니다({}번째)",
+                            &[&attempt],
+                        ),
+                    );
+                } else {
+                    let wait = AutoReconnect::backoff(attempt).as_secs();
+                    let detail = match &result {
+                        Ok(()) => String::new(),
+                        Err(error) => format!("：{error}"),
+                    };
+                    let note = msgf(
+                        "自动重连后仍未恢复（第 {} 次），{} 秒后再次尝试{}",
+                        "Still not recovered after auto-reconnect (attempt {}); retrying in {}s{}",
+                        "自動再接続後も回復していません（{} 回目）。{} 秒後に再試行します{}",
+                        "자동 재연결 후에도 복구되지 않았습니다({}번째). {}초 후 다시 시도합니다{}",
+                        &[&attempt, &wait, &detail],
+                    );
+                    self.logs
+                        .runtime_event(RuntimeLogCategory::Tunnel, "warning", &note);
+                    self.status.send_modify(|status| {
+                        status.note = note.clone();
+                        status.last_check = now_iso();
+                    });
+                }
+            }
+        }
     }
     fn record_retry(&self, runtime: &mut Runtime, result: Result<(), String>) {
         if let Err(error) = result {
@@ -2308,6 +2456,7 @@ impl ServiceController {
             ));
         }
         runtime.retries = 0;
+        runtime.auto_reconnect.reset();
         if enable {
             if let Some(error) = self.setup_error.read().unwrap().clone() {
                 return Err(error);
@@ -5422,6 +5571,86 @@ mod tests {
         controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn auto_reconnect_debounce_backoff_and_recovery_reset() {
+        let base = Instant::now();
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        let mut reconnect = AutoReconnect::default();
+        // 防抖：连续 3 次降级但持续不足 45 秒不触发。
+        assert!(matches!(
+            reconnect.observe(false, at(0)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(15)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(30)),
+            AutoReconnectAction::None
+        ));
+        // 持续满 45 秒后第 1 次重连，退避 60 秒。
+        assert!(matches!(
+            reconnect.observe(false, at(45)),
+            AutoReconnectAction::Reconnect(1)
+        ));
+        assert_eq!(AutoReconnect::backoff(1).as_secs(), 60);
+        assert_eq!(AutoReconnect::backoff(2).as_secs(), 120);
+        assert_eq!(AutoReconnect::backoff(3).as_secs(), 300);
+        assert_eq!(AutoReconnect::backoff(9).as_secs(), 300);
+        // 退避期内即使再次连续降级也不提前触发；到点后第 2 次。
+        assert!(matches!(
+            reconnect.observe(false, at(60)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(90)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(104)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(105)),
+            AutoReconnectAction::Reconnect(2)
+        ));
+        // 第 3 次退避 120 秒封顶前：225 秒前不触发，到点触发。
+        assert!(matches!(
+            reconnect.observe(false, at(150)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(190)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(224)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(225)),
+            AutoReconnectAction::Reconnect(3)
+        ));
+        // 恢复后重置：再次在线不报恢复，降级计数从零开始。
+        assert!(matches!(
+            reconnect.observe(true, at(240)),
+            AutoReconnectAction::Recovered(3)
+        ));
+        assert!(matches!(
+            reconnect.observe(true, at(255)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(300)),
+            AutoReconnectAction::None
+        ));
+        assert!(matches!(
+            reconnect.observe(false, at(345)),
+            AutoReconnectAction::None
+        ));
     }
 
     #[tokio::test]

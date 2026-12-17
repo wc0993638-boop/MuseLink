@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.11] - 2026-12-18
+
+### Added
+- **Auto-reconnect on disconnect**: when the Tailscale node drops and the connection stays degraded, the tunnel is reconfigured automatically (after consecutive checks confirm it, retrying with 1/2/5-minute backoff and resetting on recovery), so there is no need to manually pause/resume the connection; auto-reconnect does not clear the in-memory approval-free (permanent) grant.
+
 ## [v0.7.10] - 2026-12-18
 
 ### Fixed and improved
