@@ -57,9 +57,10 @@ const PROGRESS_EVENT: &str = "update-progress";
 const UPDATE_STATUS_EVENT: &str = "update-status-changed";
 const UPDATE_OPEN_PROMPT_EVENT: &str = "update-open-prompt";
 pub const UPDATE_NOTIFICATION_ID: i32 = 2001;
-const BACKGROUND_INITIAL_DELAY: Duration = Duration::from_secs(15);
-const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(8 * 60 * 60);
-const BACKGROUND_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const BACKGROUND_INITIAL_DELAY: Duration = Duration::from_secs(3);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const BACKGROUND_RETRY_INTERVAL: Duration = Duration::from_secs(120);
+const BACKGROUND_AVAILABLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -852,10 +853,11 @@ pub fn spawn_background_checker(app: AppHandle, state: Arc<ServiceController>) {
             }
             let runtime = app.state::<UpdaterRuntime>();
             let outcome = run_update_check(&app, &state, runtime.inner(), true).await;
-            let wait = if outcome.is_ok() {
-                BACKGROUND_CHECK_INTERVAL
-            } else {
-                BACKGROUND_RETRY_INTERVAL
+            let wait = match &outcome {
+                // 已发现新版就慢下来，避免每 5 秒重复记日志/刷新托盘；通知本身已按版本去重。
+                Ok(result) if result.available => BACKGROUND_AVAILABLE_INTERVAL,
+                Ok(_) => BACKGROUND_CHECK_INTERVAL,
+                Err(_) => BACKGROUND_RETRY_INTERVAL,
             };
             tokio::time::sleep(wait).await;
         }

@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.12] - 2026-12-18
+
+### Fixed & improved
+- **Faster update prompts**: background update checks now run every 5 seconds, so a new release triggers the system notification and the floating capsule's red badge within seconds; checks slow down once an update is found, and retry after 2 minutes on failure.
+
 ## [v0.7.11] - 2026-12-18
 
 ### Added
