@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.6.10] - 2026-12-17
+
+### Fixed
+- Removed the authorization confirmation countdown; the confirm button is enabled immediately after acknowledging the risk.
+
 ## [v0.6.9] - 2026-12-17
 
 ### Fixed

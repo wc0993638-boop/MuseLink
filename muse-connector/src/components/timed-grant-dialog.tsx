@@ -51,8 +51,8 @@ export default function TimedGrantDialog({
   const [customDays, setCustomDays] = useState<string>("3");
   const [longConfirmInput, setLongConfirmInput] = useState<string>("");
   const [acknowledged, setAcknowledged] = useState(false);
-  const [countdown, setCountdown] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const isMultiMode = tokens.length > 1;
   const isFull = tier === "full";
@@ -63,7 +63,8 @@ export default function TimedGrantDialog({
   const rawDuration = days ? customDays : customHours;
   const validCustom = /^[0-9]+$/.test(rawDuration) && Number(rawDuration) >= 1
     && Number(rawDuration) <= (days ? 7 : 24) && !(days && isFull);
-  const durationSec = custom
+  // 永久授权后端约定 durationSec = 0；Number("permanent") 是 NaN，会被后端拒绝
+  const durationSec = isPermanent ? 0 : custom
     ? validCustom ? Number(rawDuration) * (days ? 86400 : 3600) : 0
     : Number(preset);
 
@@ -88,7 +89,6 @@ export default function TimedGrantDialog({
   }, [isFull, durationSec, isPermanent]);
 
   const longConfirmOk = !longConfirm.required || longConfirmInput.trim() === longConfirm.expected;
-  const delaySeconds = isPermanent || isFull || durationSec > 24 * 3600 ? 5 : durationSec > 3600 ? 3 : 0;
 
   useEffect(() => {
     if (!open) return;
@@ -114,27 +114,11 @@ export default function TimedGrantDialog({
       grant_id: grantsByToken.get(tok.id)?.grant_id ?? null,
     }])),
   }), [bridge.snapshot?.run_id, selectedTokens, grantsByToken]);
-  const selectionKey = JSON.stringify(expected);
   useLayoutEffect(() => {
     if (!open) return;
     setAcknowledged(false);
     setLongConfirmInput("");
-    if (delaySeconds <= 0) {
-      setCountdown(0);
-      return;
-    }
-    setCountdown(delaySeconds);
-    const timer = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [open, selectionKey, delaySeconds, tier, preset, rawDuration]);
+  }, [open, tier, preset]);
 
   const overwriteCount = useMemo(
     () => selectedIds.filter((id) => grantsByToken.has(id)).length,
@@ -175,10 +159,11 @@ export default function TimedGrantDialog({
     return t("清空");
   }, [ungrantedTokens, selectedIds, tokens.length, t]);
 
-  const canSubmit = (isPermanent || durationSec > 0) && selectedIds.length > 0 && acknowledged && longConfirmOk && countdown === 0 && !submitting;
+  const canSubmit = (isPermanent || durationSec > 0) && selectedIds.length > 0 && acknowledged && longConfirmOk && !submitting;
   const submit = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
+    setSubmitError(null);
     try {
       const res = await bridge.run(
         t("正在开启限时免审批"),
@@ -191,6 +176,7 @@ export default function TimedGrantDialog({
       if (res.ok) {
         onOpenChange(false);
       } else {
+        setSubmitError(res.error);
         setAcknowledged(false);
         setLongConfirmInput("");
         await bridge.refresh();
@@ -551,6 +537,9 @@ export default function TimedGrantDialog({
           ) : null}
         </div>
 
+        {submitError ? (
+          <p role="alert" className="shrink-0 text-caption font-medium text-status-error">{submitError}</p>
+        ) : null}
         <DialogFooter className="shrink-0 gap-2 pt-1">
           <Button type="button" variant="secondary" onClick={() => onOpenChange(false)}>
             {t("取消")}
@@ -562,7 +551,7 @@ export default function TimedGrantDialog({
             onClick={() => void submit()}
           >
             <AlertTriangle data-icon="inline-start" className="size-4" />
-            {countdown > 0 ? t("确认（{0}s）", countdown) : t("确认开启")}
+            {t("确认开启")}
           </Button>
         </DialogFooter>
       </DialogContent>
