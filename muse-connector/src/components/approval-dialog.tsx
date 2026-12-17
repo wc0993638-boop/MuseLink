@@ -132,7 +132,7 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
           }
         }}
         onPointerDownOutside={(event) => event.preventDefault()}
-        className="max-w-lg gap-4 rounded-xl"
+        className="max-w-xl gap-4 rounded-xl"
       >
         <DialogHeader className="gap-1.5">
           <div className="flex flex-wrap items-center gap-2">

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import FileAccessPanel from "@/components/file-access-panel";
-import RemoteApprovalPanel from "@/components/remote-approval-panel";
 import { GrantTime } from "@/components/grant-time";
 import RevokeTimedGrantsDialog, { reportRevocation } from "@/components/revoke-timed-grants-dialog";
 import RunningJobsPopover from "@/components/running-jobs-popover";
@@ -24,7 +23,6 @@ export default function Roots({
   onAccessSaved,
   confirm,
   onManageTokens,
-  onOpenConnection,
 }: {
   bridge: BridgeModel;
   guided: boolean;
@@ -32,7 +30,6 @@ export default function Roots({
   onAccessSaved: () => void;
   confirm: (value: Confirmation) => void;
   onManageTokens: () => void;
-  onOpenConnection?: () => void;
 }) {
   const { t } = useLanguage();
   const [timedOpen, setTimedOpen] = useState(false);
@@ -282,7 +279,7 @@ export default function Roots({
 
                     {!hasActiveTimedGrants && !execAvailable ? (
                       <div className="rounded-md border border-status-warning/40 bg-transparent px-3 py-2 text-caption text-status-warning">
-                        {t("当前「文件权限」里还没有同时允许「读取」和「写入」的文件夹，命令执行暂不可用。请先在上方启用搜索、读取和写入权限。")}
+                        {t("当前还没有同时允许「读取」和「写入」的文件夹，命令执行暂不可用。请先在上方启用搜索、读取和写入权限。")}
                       </div>
                     ) : !hasActiveTimedGrants && !hasExecTokens ? (
                       <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-status-warning/40 bg-transparent px-3 py-2.5">
@@ -370,14 +367,6 @@ export default function Roots({
               ) : null}
             </CardContent>
           </Card>
-
-          {/* 3. Cross-device remote approval console (independent card) */}
-          <RemoteApprovalPanel
-            bridge={bridge}
-            confirm={confirm}
-            execEnabled={execEnabled}
-            onOpenConnection={onOpenConnection ?? onManageTokens}
-          />
         </>
       ) : null}
 

@@ -50,6 +50,10 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route("/api/device-name", post(api_rename_device))
         .route("/api/logout", post(api_logout))
         .route("/api/approvals/{id}/decide", post(api_decide_approval))
+        .route(
+            "/api/task-approvals/{id}/decide",
+            post(api_decide_task_approval),
+        )
         .route("/api/timed-grants", post(api_grant_timed))
         .route("/api/timed-grants/revoke", post(api_revoke_timed))
         .route("/api/sessions/revoke", post(api_revoke_sessions))
@@ -384,6 +388,10 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "revision": revision,
         "server_now_ms": views.server_now_ms,
         "pending_approvals": views.pending_approvals,
+        "pending_task_approvals": state
+            .agent_tasks()
+            .map(|t| t.pending_approvals())
+            .unwrap_or_default(),
         "timed_grants": views.timed_grants,
         "sessions": views.sessions,
         "tokens": tokens,
@@ -821,6 +829,96 @@ async fn api_decide_approval(
         StatusCode::OK,
         json!({"ok": true, "state": build_state_payload(&state, Some(&device))}),
     )
+}
+
+async fn api_decide_task_approval(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let payload: DecideRequest = match read_json_body(body).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let approve = match payload.decision.as_str() {
+        "approve" | "allow" | "allow_once" => true,
+        "deny" | "reject" => false,
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_decision",
+                    "allowed": ["approve", "deny"],
+                }),
+            );
+        }
+    };
+    let Some(tasks) = state.agent_tasks() else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": "agent_tasks_unavailable"}),
+        );
+    };
+    let remote = state.remote_approval().unwrap();
+    let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
+    if approve && remote.has_pin() {
+        if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-approvals/decide",
+                true,
+                Some(format!("pin_failed:{id}")),
+                if err == PinVerifyError::Locked {
+                    429
+                } else {
+                    403
+                },
+                Some(actor_label),
+            );
+            return pin_error_response(err);
+        }
+    }
+    match tasks.decide_approval(&id, approve, &actor_label, None) {
+        Ok(_) => {
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-approvals/decide",
+                true,
+                Some(format!("{id}:approve={approve}")),
+                200,
+                Some(actor_label),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({"ok": true, "state": build_state_payload(&state, Some(&device))}),
+            )
+        }
+        Err(err) => {
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-approvals/decide",
+                true,
+                Some(format!("rejected:{id}")),
+                404,
+                Some(actor_label),
+            );
+            json_response(
+                StatusCode::NOT_FOUND,
+                json!({
+                    "error": err.message(),
+                    "state": build_state_payload(&state, Some(&device)),
+                }),
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]

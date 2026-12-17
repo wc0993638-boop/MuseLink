@@ -8,6 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import ClearLogsDialog, { type ClearLogsScope } from "@/components/clear-logs-dialog";
+import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import LogExportDialog from "@/components/log-export-dialog";
 import SearchBackendSection from "@/components/search-backend-section";
 import type { Confirmation } from "@/components/feedback";
@@ -48,6 +49,7 @@ export default function Settings({
   useEffect(() => {
     if (configuredPort != null) setPortText(String(configuredPort));
   }, [configuredPort]);
+  const [archivedOpen, setArchivedOpen] = useState(false);
 
   useEffect(() => {
     if (!clearLogsRequest) return;
@@ -67,6 +69,22 @@ export default function Settings({
     && indexStatus.state !== "cleared" && indexStatus.state !== "clearing";
   const canRebuildIndex = indexStatus.state === "cleared" && savedSearch;
   const tokenCount = s.agent_tokens.length;
+  const archivedSpacesCount = s.agent_tasks?.archived_spaces_count ?? 0;
+  const archivedTasksCount = s.agent_tasks?.archived_tasks_count ?? 0;
+  const archivedBytes = s.agent_tasks?.archived_bytes ?? 0;
+  const archivedSummary =
+    archivedSpacesCount > 0 && archivedTasksCount > 0
+      ? t(
+          "已归档 {0} 个空间、{1} 项任务 · 占用 {2}",
+          archivedSpacesCount,
+          archivedTasksCount,
+          formatBytes(archivedBytes),
+        )
+      : archivedSpacesCount > 0
+        ? t("已归档 {0} 个空间 · 占用 {1}", archivedSpacesCount, formatBytes(archivedBytes))
+        : archivedTasksCount > 0
+          ? t("已归档 {0} 项任务 · 占用 {1}", archivedTasksCount, formatBytes(archivedBytes))
+          : t("暂无已归档的空间或任务");
   const legacyApiEnabled = s.legacy_api_enabled;
   const portValue = Number(portText);
   const portValid = Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535;
@@ -254,7 +272,25 @@ export default function Settings({
           {/* 2.5 搜索引擎 */}
           <SearchBackendSection bridge={bridge} confirm={confirm} />
 
-          {/* 3. 日志数据 */}
+          {/* 3. 已归档的协作 */}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 flex-col gap-1">
+              <p className="text-sm font-medium text-foreground">{t("已归档的协作")}</p>
+              <p className="text-caption text-muted-foreground">{archivedSummary}</p>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!!busy || !isTauri()}
+                onClick={() => setArchivedOpen(true)}
+              >
+                {t("管理归档")}
+              </Button>
+            </div>
+          </div>
+
+          {/* 4. 日志数据 */}
           <div id="settings-logs-row" tabIndex={-1} className="flex flex-col gap-3 rounded-lg focus-visible:outline focus-visible:outline-ring sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 flex-col gap-1">
               <p className="text-sm font-medium text-foreground">{t("日志数据")}</p>
@@ -332,7 +368,7 @@ export default function Settings({
             <FieldContent>
               <FieldLabel htmlFor="legacy-api-enabled">{t("旧版 /api 接口")}</FieldLabel>
               <FieldDescription>
-                {t("仅用于兼容早期 File Bridge（/api/*），需先在「文件权限」保存指定文件夹后才可开启；MuseLink v0.1.0 及以上用户无需开启。")}
+                {t("仅用于兼容早期 File Bridge（/api/*），需先在「权限」保存指定文件夹后才可开启；MuseLink v0.1.0 及以上用户无需开启。")}
               </FieldDescription>
             </FieldContent>
             <Switch
@@ -402,6 +438,12 @@ export default function Settings({
         onOpenChange={setClearOpen}
         bridge={bridge}
         defaultScope={clearScope}
+      />
+      <ArchivedCollabDialog
+        open={archivedOpen}
+        onOpenChange={setArchivedOpen}
+        bridge={bridge}
+        confirm={confirm}
       />
       <LogExportDialog open={exportOpen} onOpenChange={setExportOpen} bridge={bridge} />
     </div>

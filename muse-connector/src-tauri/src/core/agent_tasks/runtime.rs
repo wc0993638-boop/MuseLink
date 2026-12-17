@@ -1,0 +1,4946 @@
+//! Agent 任务总线运行时：状态机、CAS 认领锁、Plan-First 门控、澄清挂起、3 轮返工熔断、
+//! Git Worktree 生命周期、空间管理与令牌紧急停用原子联动。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+#[path = "collaboration.rs"]
+mod collaboration;
+#[path = "handoff.rs"]
+mod handoff;
+#[path = "inspection.rs"]
+mod inspection;
+use super::model::{
+    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, PreviousAttempt, TaskDirection, TaskEndpoint,
+    TaskMessage, TaskMessageKind, UpstreamTaskContext,
+};
+pub use inspection::TaskQuery;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tokio::sync::watch;
+
+use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
+use super::super::access_runtime::AccessRuntime;
+use super::super::agent_tokens::{AgentPrincipal, AgentTaskInboxMode};
+use super::super::audit::{AuditEntry, now_iso};
+use super::super::token;
+use super::git_ops;
+use super::model::{
+    AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView,
+    AgentTaskSubmitRequest, AgentTasksSnapshot, ChecklistItem, ClarificationQuestion,
+    ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
+    GitBaseline, HandoffFilePreview, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
+    PurgeArchivedOutcome, RevisionFeedback, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
+    TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
+    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, sanitize_multiline,
+    sanitize_single_line, truncate_utf8_bytes,
+};
+use super::store::{IdempotencyEntry, TaskStore};
+use super::trash;
+
+pub const MAX_TASK_WAIT_MS: u64 = 25_000;
+
+pub trait TaskAuditSink: Send + Sync {
+    fn record_task_audit(&self, entry: AuditEntry);
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskError {
+    Disabled,
+    Forbidden(String),
+    Invalid(String),
+    NotFound,
+    Conflict(String),
+    Busy(String),
+    Internal(String),
+}
+
+impl TaskError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Disabled => "agent tasks are disabled",
+            Self::Forbidden(m)
+            | Self::Invalid(m)
+            | Self::Conflict(m)
+            | Self::Busy(m)
+            | Self::Internal(m) => m,
+            Self::NotFound => "task not found",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanSubmitInput {
+    pub summary: String,
+    pub files_to_touch: Vec<String>,
+    pub risks: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultSubmitInput {
+    pub summary: String,
+    pub checklist: Vec<ChecklistItem>,
+    pub verification_runs: Vec<VerificationRun>,
+    pub external_ref: Option<Value>,
+    pub self_reported_usage: Option<Value>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpTaskSummary {
+    pub task_id: String,
+    pub space_id: String,
+    pub title: String,
+    pub goal: String,
+    pub root: String,
+    pub cwd: String,
+    pub status: AgentTaskStatus,
+    pub workspace_mode: WorkspaceMode,
+    pub require_plan_review: bool,
+    pub revision: u32,
+    pub max_revisions: u32,
+    pub claimed_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpClaimPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_contexts: Vec<UpstreamTaskContext>,
+    pub task_id: String,
+    pub space_id: String,
+    pub status: AgentTaskStatus,
+    pub revision: u32,
+    pub max_revisions: u32,
+    pub effective_cwd: String,
+    pub handoff_dir: String,
+    pub workspace_mode: WorkspaceMode,
+    pub worktree_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_context: Option<String>,
+    pub spec: super::model::TaskSpec,
+    pub boundary_notice: String,
+    pub latest_revision_feedback: Option<RevisionFeedback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<super::model::TaskMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<super::model::TaskPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clarifications: Vec<super::model::ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_handoff_files: Vec<super::model::HandoffFileEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_result_summary: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    previous_cursor: u64,
+    spaces: bool,
+    index: bool,
+    tasks: Vec<(TaskRecord, Vec<TaskEvent>, Option<GitBaseline>)>,
+}
+
+struct RuntimeState {
+    pending: PendingWrites,
+    enabled: bool,
+    default_workspace_mode: WorkspaceMode,
+    inbox_mode: AgentTaskInboxMode,
+    max_active_tasks: usize,
+    max_inbox_handoffs: usize,
+    mcp_running: bool,
+    mcp_port: Option<u16>,
+    mcp_token_hint: Option<String>,
+    mcp_last_client: Option<String>,
+    mcp_last_seen_at: Option<String>,
+    mcp_last_auth_error_at: Option<String>,
+    mcp_clients: HashMap<String, ConnectedMcpClient>,
+    spaces: Vec<TaskSpace>,
+    tasks: HashMap<String, TaskRecord>,
+    baselines: HashMap<String, GitBaseline>,
+    preparing: std::collections::HashSet<String>,
+    idempotency: HashMap<String, IdempotencyEntry>,
+    change_seq: u64,
+}
+
+pub struct AgentTaskRuntime {
+    store: TaskStore,
+    access: Arc<AccessRuntime>,
+    state: Mutex<RuntimeState>,
+    writer: Mutex<u64>,
+    write_turn: Condvar,
+    handoff_writer: Mutex<()>,
+    changed: Condvar,
+    events_tx: watch::Sender<u64>,
+    audit: OnceLock<Arc<dyn TaskAuditSink>>,
+    on_approval_created: OnceLock<Arc<dyn Fn(&TaskApprovalView) + Send + Sync>>,
+    on_change: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl AgentTaskRuntime {
+    pub(crate) fn new(
+        bridge_home: &Path,
+        initial_enabled: bool,
+        default_workspace_mode: WorkspaceMode,
+        inbox_mode: AgentTaskInboxMode,
+        access: Arc<AccessRuntime>,
+    ) -> Arc<Self> {
+        let store = TaskStore::new(bridge_home);
+        let (spaces, mut tasks, baselines, idempotency) = store.load_all();
+        let mut change_seq = store
+            .load_cursor()
+            .max(tasks.values().map(|t| t.last_change_seq).max().unwrap_or(0));
+        // Give legacy tasks distinct first-sync positions, even across limited pages.
+        let mut legacy: Vec<_> = tasks
+            .values_mut()
+            .filter(|t| t.last_change_seq == 0)
+            .collect();
+        legacy.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        change_seq = change_seq.max(legacy.len() as u64);
+        for (i, task) in legacy.into_iter().enumerate() {
+            task.last_change_seq = i as u64 + 1;
+        }
+        let (events_tx, _) = watch::channel(change_seq);
+        let runtime = Arc::new(Self {
+            store,
+            access,
+            writer: Mutex::new(change_seq),
+            write_turn: Condvar::new(),
+            handoff_writer: Mutex::new(()),
+            state: Mutex::new(RuntimeState {
+                pending: PendingWrites::default(),
+                enabled: initial_enabled,
+                default_workspace_mode,
+                inbox_mode,
+                max_active_tasks: DEFAULT_MAX_ACTIVE_TASKS,
+                max_inbox_handoffs: DEFAULT_MAX_INBOX_HANDOFFS,
+                mcp_running: false,
+                mcp_port: None,
+                mcp_token_hint: None,
+                mcp_last_client: None,
+                mcp_last_seen_at: None,
+                mcp_last_auth_error_at: None,
+                mcp_clients: HashMap::new(),
+                spaces,
+                tasks,
+                baselines,
+                preparing: Default::default(),
+                idempotency,
+                change_seq,
+            }),
+            changed: Condvar::new(),
+            events_tx,
+            audit: OnceLock::new(),
+            on_approval_created: OnceLock::new(),
+            on_change: OnceLock::new(),
+        });
+        runtime.recover_dependencies();
+        runtime
+    }
+
+    pub fn set_audit_sink(&self, sink: Arc<dyn TaskAuditSink>) {
+        let _ = self.audit.set(sink);
+    }
+
+    pub fn set_approval_notifier(&self, cb: Arc<dyn Fn(&TaskApprovalView) + Send + Sync>) {
+        let _ = self.on_approval_created.set(cb);
+    }
+
+    pub fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.on_change.set(cb);
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.state.lock().unwrap().enabled
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut st = self.state.lock().unwrap();
+        if st.enabled != enabled {
+            st.enabled = enabled;
+            let _ = self.finish(st);
+        }
+    }
+
+    pub fn set_default_workspace_mode(&self, mode: WorkspaceMode) {
+        let mut st = self.state.lock().unwrap();
+        if st.default_workspace_mode != mode {
+            st.default_workspace_mode = mode;
+            let _ = self.finish(st);
+        }
+    }
+
+    pub fn set_inbox_mode(&self, mode: AgentTaskInboxMode) {
+        let mut st = self.state.lock().unwrap();
+        if st.inbox_mode != mode {
+            st.inbox_mode = mode;
+            let _ = self.finish(st);
+        }
+    }
+
+    pub fn set_mcp_status(&self, running: bool, port: Option<u16>, token_hint: Option<String>) {
+        let mut st = self.state.lock().unwrap();
+        st.mcp_running = running;
+        st.mcp_port = port;
+        st.mcp_token_hint = token_hint;
+        let _ = self.finish(st);
+    }
+
+    pub fn record_mcp_activity(&self, client_name: Option<&str>) {
+        self.record_mcp_client_activity(client_name, None, None);
+    }
+
+    pub fn record_mcp_client_activity(
+        &self,
+        client_name: Option<&str>,
+        client_version: Option<&str>,
+        worker_kind: Option<&str>,
+    ) {
+        self.record_mcp_client_activity_ex(client_name, client_version, worker_kind, false);
+    }
+
+    pub fn record_mcp_client_activity_ex(
+        &self,
+        client_name: Option<&str>,
+        client_version: Option<&str>,
+        worker_kind: Option<&str>,
+        is_tool_call: bool,
+    ) {
+        const MAX_TRACKED_MCP_CLIENTS: usize = 16;
+        let now = now_iso();
+        let cleaned_name = client_name
+            .map(|c| sanitize_single_line(c, 64))
+            .filter(|c| !c.is_empty());
+        if !is_tool_call
+            && cleaned_name
+                .as_deref()
+                .is_some_and(is_ephemeral_probe_client)
+        {
+            return;
+        }
+        let cleaned_version = client_version
+            .map(|v| sanitize_single_line(v, 32))
+            .filter(|v| !v.is_empty());
+        let cleaned_kind = worker_kind
+            .map(|k| sanitize_single_line(k, 48))
+            .filter(|k| !k.is_empty());
+        let mut notify = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let prev_seen = st.mcp_last_seen_at.is_some();
+            let prev_err = st.mcp_last_auth_error_at.is_some();
+            let client_changed = cleaned_name.is_some() && st.mcp_last_client != cleaned_name;
+            if let Some(ref name) = cleaned_name {
+                st.mcp_last_client = Some(name.clone());
+                let key = name.to_ascii_lowercase();
+                if let Some(entry) = st.mcp_clients.get_mut(&key) {
+                    entry.last_seen_at = now.clone();
+                    entry.request_count = entry.request_count.saturating_add(1);
+                    if cleaned_version.is_some() && entry.version != cleaned_version {
+                        entry.version = cleaned_version.clone();
+                        notify = true;
+                    }
+                    if cleaned_kind.is_some() && entry.worker_kind != cleaned_kind {
+                        entry.worker_kind = cleaned_kind.clone();
+                        notify = true;
+                    }
+                    if entry.request_count <= 3 || entry.request_count % 5 == 0 {
+                        notify = true;
+                    }
+                } else {
+                    if st.mcp_clients.len() >= MAX_TRACKED_MCP_CLIENTS
+                        && let Some(oldest_key) = st
+                            .mcp_clients
+                            .iter()
+                            .min_by(|a, b| a.1.last_seen_at.cmp(&b.1.last_seen_at))
+                            .map(|(k, _)| k.clone())
+                    {
+                        st.mcp_clients.remove(&oldest_key);
+                    }
+                    st.mcp_clients.insert(
+                        key.clone(),
+                        ConnectedMcpClient {
+                            client_id: key,
+                            name: name.clone(),
+                            version: cleaned_version,
+                            worker_kind: cleaned_kind,
+                            first_seen_at: now.clone(),
+                            last_seen_at: now.clone(),
+                            request_count: 1,
+                        },
+                    );
+                    notify = true;
+                }
+            }
+            st.mcp_last_seen_at = Some(now);
+            st.mcp_last_auth_error_at = None;
+            if !prev_seen || prev_err || client_changed {
+                notify = true;
+            }
+        }
+        if notify && let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub fn remove_mcp_client(&self, client_name: &str) {
+        let key = sanitize_single_line(client_name, 64).to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let removed = {
+            let mut st = self.state.lock().unwrap();
+            let did_remove = st.mcp_clients.remove(&key).is_some();
+            if did_remove && st.mcp_clients.is_empty() {
+                st.mcp_last_seen_at = None;
+                st.mcp_last_client = None;
+            }
+            did_remove
+        };
+        if removed && let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub fn clear_mcp_clients(&self) {
+        let changed = {
+            let mut st = self.state.lock().unwrap();
+            let had_any = !st.mcp_clients.is_empty()
+                || st.mcp_last_seen_at.is_some()
+                || st.mcp_last_client.is_some()
+                || st.mcp_last_auth_error_at.is_some();
+            st.mcp_clients.clear();
+            st.mcp_last_seen_at = None;
+            st.mcp_last_client = None;
+            st.mcp_last_auth_error_at = None;
+            had_any
+        };
+        if changed && let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub fn record_mcp_auth_failure(&self) {
+        let now = now_iso();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.mcp_last_auth_error_at = Some(now);
+        }
+        if let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub(crate) fn available_for(&self, principal: &AgentPrincipal) -> bool {
+        if !self.state.lock().unwrap().enabled || !principal.allows_agent_tasks() {
+            return false;
+        }
+        let read_roots = self
+            .access
+            .agent_roots_for(principal, Operation::Read)
+            .unwrap_or_default();
+        let write_roots = self
+            .access
+            .agent_roots_for(principal, Operation::Write)
+            .unwrap_or_default();
+        write_roots.iter().any(|(alias, path)| {
+            !super::super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+        })
+    }
+
+    pub fn snapshot(&self) -> AgentTasksSnapshot {
+        let st = self.current_state();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let spaces: Vec<TaskSpaceSummary> = st
+            .spaces
+            .iter()
+            .map(|space| {
+                let mut total = 0usize;
+                let mut active = 0usize;
+                let mut archived_tasks = 0usize;
+                let mut awaiting_approval = 0usize;
+                let mut needs_attention = 0usize;
+                for task in st.tasks.values().filter(|t| t.space_id == space.space_id) {
+                    if task.archived {
+                        archived_tasks += 1;
+                        continue;
+                    }
+                    total += 1;
+                    if task.status.is_active() {
+                        active += 1;
+                    }
+                    if task.status == AgentTaskStatus::AwaitingApproval {
+                        awaiting_approval += 1;
+                    }
+                    if task.needs_local_attention() {
+                        needs_attention += 1;
+                    }
+                }
+                TaskSpaceSummary {
+                    space: space.clone(),
+                    total_tasks: total,
+                    active_tasks: active,
+                    archived_tasks,
+                    awaiting_approval,
+                    needs_attention,
+                }
+            })
+            .collect();
+
+        let mut pending_approvals: Vec<TaskApprovalView> = st
+            .tasks
+            .values()
+            .filter(|t| t.status == AgentTaskStatus::AwaitingApproval)
+            .map(|t| approval_view_of(t, now_ms))
+            .collect();
+        pending_approvals.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+        let archived_space_ids: std::collections::HashSet<&str> = st
+            .spaces
+            .iter()
+            .filter(|s| s.archived)
+            .map(|s| s.space_id.as_str())
+            .collect();
+        let archived_spaces_count = archived_space_ids.len();
+        let mut archived_tasks_count = 0usize;
+        let mut archived_dirs = Vec::new();
+        for task in st.tasks.values() {
+            if task.archived || archived_space_ids.contains(task.space_id.as_str()) {
+                archived_tasks_count += 1;
+                let wt_dir = task
+                    .managed_worktree
+                    .as_ref()
+                    .filter(|w| !w.cleaned)
+                    .map(|w| w.worktree_dir.as_path());
+                archived_dirs.push((task.task_id.clone(), wt_dir.map(Path::to_owned)));
+            }
+        }
+
+        let active_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status.is_active()
+            })
+            .count();
+        let queued_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status == AgentTaskStatus::Queued
+                    && !t.needs_local_attention()
+            })
+            .count();
+        let in_progress_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status.is_active()
+                    && !t.needs_local_attention()
+                    && t.status != AgentTaskStatus::Queued
+            })
+            .count();
+        let stale_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status.is_active()
+                    && t.host_restarted_stale
+            })
+            .count();
+        let needs_attention_count = spaces
+            .iter()
+            .filter(|s| !s.space.archived)
+            .map(|s| s.needs_attention)
+            .sum();
+        let mcp_endpoint = st
+            .mcp_port
+            .filter(|_| st.mcp_running)
+            .map(|p| format!("http://127.0.0.1:{p}/mcp"));
+
+        let mut mcp_clients: Vec<ConnectedMcpClient> = st.mcp_clients.values().cloned().collect();
+        mcp_clients.sort_by(|a, b| {
+            b.last_seen_at
+                .cmp(&a.last_seen_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut snapshot = AgentTasksSnapshot {
+            enabled: st.enabled,
+            mcp_running: st.mcp_running,
+            mcp_port: st.mcp_port,
+            mcp_endpoint,
+            mcp_token_hint: st.mcp_token_hint.clone(),
+            mcp_last_client: st.mcp_last_client.clone(),
+            mcp_last_seen_at: st.mcp_last_seen_at.clone(),
+            mcp_last_auth_error_at: st.mcp_last_auth_error_at.clone(),
+            mcp_clients,
+            default_workspace_mode: st.default_workspace_mode,
+            inbox_mode: st.inbox_mode,
+            spaces,
+            pending_approvals,
+            active_count,
+            in_progress_count,
+            queued_count,
+            needs_attention_count,
+            stale_count,
+            archived_spaces_count,
+            archived_tasks_count,
+            archived_bytes: 0,
+        };
+        drop(st);
+        for (id, wt) in archived_dirs {
+            let usage = self.store.compute_task_disk_usage(&id, wt.as_deref());
+            snapshot.archived_bytes = snapshot.archived_bytes.saturating_add(usage.total_bytes);
+        }
+        snapshot
+    }
+
+    pub fn attention_counts(&self) -> (usize, usize) {
+        let st = self.current_state();
+        if !st.enabled {
+            return (0, 0);
+        }
+        let mut queued = 0usize;
+        let mut needs_attention = 0usize;
+        for task in st.tasks.values() {
+            if task.archived {
+                continue;
+            }
+            if task.status == AgentTaskStatus::Queued {
+                queued += 1;
+            }
+            if task.needs_local_attention() {
+                needs_attention += 1;
+            }
+        }
+        (queued, needs_attention)
+    }
+
+    pub fn pending_approvals(&self) -> Vec<TaskApprovalView> {
+        let st = self.current_state();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut list: Vec<TaskApprovalView> = st
+            .tasks
+            .values()
+            .filter(|t| t.status == AgentTaskStatus::AwaitingApproval)
+            .map(|t| approval_view_of(t, now_ms))
+            .collect();
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list
+    }
+
+    pub fn list_space_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {
+        let st = self.current_state();
+        let records: Vec<_> = st
+            .tasks
+            .values()
+            .filter(|t| space_id.is_none_or(|sid| t.space_id == sid))
+            .cloned()
+            .collect();
+        drop(st);
+        let mut list: Vec<_> = records.iter().map(|t| self.detail_view_of(t)).collect();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list
+    }
+
+    pub fn get_task_detail(&self, task_id: &str) -> Option<TaskDetailView> {
+        let st = self.current_state();
+        let record = st.tasks.get(task_id)?.clone();
+        drop(st);
+        Some(self.detail_view_of(&record))
+    }
+
+    // ---------- Space Management ----------
+
+    pub fn create_space(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<TaskSpace, TaskError> {
+        let clean_name = sanitize_single_line(name, 64);
+        if clean_name.is_empty() {
+            return Err(TaskError::Invalid("space name is required".to_owned()));
+        }
+        let clean_desc = description.and_then(|d| {
+            let s = sanitize_multiline(d, 2000);
+            (!s.is_empty()).then_some(s)
+        });
+        let now = now_iso();
+        let space = TaskSpace {
+            space_id: format!("spc_{}", short_id()),
+            name: clean_name,
+            description: clean_desc,
+            default_root: None,
+            default_cwd_rel: None,
+            archived: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let mut st = self.state.lock().unwrap();
+        st.spaces.push(space.clone());
+        st.pending.spaces = true;
+        self.finish(st)?;
+        Ok(space)
+    }
+
+    pub fn rename_space(
+        &self,
+        space_id: &str,
+        name: &str,
+        archived: Option<bool>,
+    ) -> Result<TaskSpace, TaskError> {
+        let clean_name = sanitize_single_line(name, 64);
+        if clean_name.is_empty() {
+            return Err(TaskError::Invalid("space name is required".to_owned()));
+        }
+        let mut st = self.state.lock().unwrap();
+        let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) else {
+            return Err(TaskError::NotFound);
+        };
+        let was_archived = space.archived;
+        space.name = clean_name;
+        if let Some(arch) = archived
+            && space.space_id != DEFAULT_SPACE_ID
+        {
+            space.archived = arch;
+        }
+        space.updated_at = now_iso();
+        let updated = space.clone();
+        if was_archived && !updated.archived {
+            self.space_restored(&mut st, space_id);
+        }
+        st.pending.spaces = true;
+        self.finish(st)?;
+        Ok(updated)
+    }
+
+    pub fn update_space(
+        &self,
+        space_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<TaskSpace, TaskError> {
+        let mut st = self.state.lock().unwrap();
+        let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) else {
+            return Err(TaskError::NotFound);
+        };
+        if let Some(raw_name) = name
+            && space.space_id != DEFAULT_SPACE_ID
+        {
+            let clean_name = sanitize_single_line(raw_name, 64);
+            if clean_name.is_empty() {
+                return Err(TaskError::Invalid("space name is required".to_owned()));
+            }
+            space.name = clean_name;
+        }
+        if let Some(raw_desc) = description {
+            let clean_desc = sanitize_multiline(raw_desc, 2000);
+            space.description = (!clean_desc.is_empty()).then_some(clean_desc);
+        }
+        space.updated_at = now_iso();
+        let updated = space.clone();
+        st.pending.spaces = true;
+        self.finish(st)?;
+        Ok(updated)
+    }
+
+    pub fn move_task_to_space(&self, task_id: &str, space_id: &str) -> Result<(), TaskError> {
+        let mut st = self.state.lock().unwrap();
+        if !st.spaces.iter().any(|s| s.space_id == space_id) {
+            return Err(TaskError::NotFound);
+        }
+        let Some(task) = st.tasks.get_mut(task_id) else {
+            return Err(TaskError::NotFound);
+        };
+        task.space_id = space_id.to_owned();
+        task.updated_at = now_iso();
+        self.push_event(task, "moved", "desktop:local", None, None);
+        self.finish(st)?;
+        Ok(())
+    }
+
+    // ---------- Muse Side: Submit / Poll / Reply / Result / Cancel ----------
+
+    pub(crate) fn submit_task(
+        &self,
+        principal: &AgentPrincipal,
+        req: AgentTaskSubmitRequest,
+        client_ip: &str,
+    ) -> Result<(u16, AgentTaskStatusView), TaskError> {
+        let spec = req.validate().map_err(TaskError::Invalid)?;
+
+        // Verify directory authorization & reject drive roots / network shares / protected dirs.
+        let source_cwd = self.resolve_task_cwd(principal, &spec.root, &spec.cwd)?;
+
+        let mut st = self.current_state();
+        if !st.enabled {
+            return Err(TaskError::Disabled);
+        }
+
+        // Idempotency check by (token_id, idempotency_key).
+        let idem_key = format!("{}:{}", principal.token_id, spec.idempotency_key);
+        if let Some(existing) = st.idempotency.get(&idem_key)
+            && let Some(record) = st.tasks.get(&existing.task_id)
+            && record.token_id == principal.token_id
+            && record.direction == TaskDirection::MuseToAgent
+        {
+            let view = status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+            return Ok((202, view));
+        }
+
+        let active_count = st
+            .tasks
+            .values()
+            .filter(|t| t.direction != TaskDirection::AgentToMuse && t.status.is_active())
+            .count();
+        if active_count >= st.max_active_tasks {
+            return Err(TaskError::Busy(
+                "too many active agent tasks; wait for completion or cancel an existing task"
+                    .to_owned(),
+            ));
+        }
+
+        let task_id = format!("tsk_{}", short_id());
+        // A guessed upstream ID must not disclose an unapproved handoff.
+        if spec.depends_on.iter().any(|id| {
+            !st.tasks
+                .get(id)
+                .is_some_and(|t| t.visible_for(&principal.token_id))
+        }) {
+            return Err(TaskError::Invalid("unknown dependency".into()));
+        }
+        st.validate_dependencies(&task_id, &principal.token_id, &spec.depends_on)?;
+        // Resolve or auto-create target space.
+        let space_id = self.resolve_or_create_space_locked(&mut st, &spec);
+        let spec_hash = spec.compute_hash();
+        let workspace_mode = spec.workspace_mode.unwrap_or(st.default_workspace_mode);
+        let now = now_iso();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let direct_inbox = st.inbox_mode == AgentTaskInboxMode::NotifyDirect;
+        let (initial_status, terminal_reason) = if direct_inbox {
+            st.gate(
+                &spec.depends_on,
+                TaskDirection::MuseToAgent,
+                &principal.token_id,
+            )
+        } else {
+            (AgentTaskStatus::AwaitingApproval, None)
+        };
+        let approval_expires_at_ms =
+            (!direct_inbox).then_some(now_ms + (DEFAULT_APPROVAL_TTL_SECS as i64) * 1000);
+
+        let mut record = TaskRecord {
+            previous_attempt: None,
+            host_restarted_stale: false,
+            dependency_override: false,
+            pending_events: Vec::new(),
+            direction: TaskDirection::MuseToAgent,
+            from: Some(TaskEndpoint::Muse {
+                token_id: principal.token_id.clone(),
+                label: principal.display_label(),
+            }),
+            to: Some(TaskEndpoint::agent(None)),
+            messages: Vec::new(),
+            last_change_seq: 0,
+            muse_ack_note: None,
+            muse_acked_at: None,
+            inherited_from_task_id: None,
+            task_id: task_id.clone(),
+            space_id,
+            token_id: principal.token_id.clone(),
+            token_label: principal.display_label(),
+            spec,
+            spec_hash,
+            status: initial_status,
+            workspace_mode,
+            source_cwd: source_cwd.clone(),
+            effective_cwd: source_cwd,
+            managed_worktree: None,
+            worker: None,
+            revision: 1,
+            event_seq: 0,
+            approval_expires_at_ms,
+            approved_by: direct_inbox.then(|| "inbox:notify_direct".to_owned()),
+            plan: None,
+            clarifications: Vec::new(),
+            revisions: Vec::new(),
+            latest_result: None,
+            terminal_reason,
+            archived: false,
+            archived_at: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+
+        self.push_event(
+            &mut record,
+            "submitted",
+            &format!("muse:{}", principal.display_label()),
+            Some(initial_status),
+            Some(if direct_inbox {
+                "submitted to local MCP inbox (notify_direct)".to_owned()
+            } else {
+                "awaiting local or remote approval".to_owned()
+            }),
+        );
+
+        self.record_initial_block(&mut record);
+        st.idempotency.insert(
+            idem_key,
+            IdempotencyEntry {
+                task_id: task_id.clone(),
+                created_at: now,
+            },
+        );
+        st.pending.index = true;
+
+        let approval_view = (initial_status == AgentTaskStatus::AwaitingApproval)
+            .then(|| approval_view_of(&record, now_ms));
+        let task_title = record.spec.title.clone();
+        st.tasks.insert(task_id.clone(), record);
+        let status_view = self.finish_view(st, &task_id)?;
+
+        self.audit_event(
+            client_ip,
+            Some(principal),
+            "POST",
+            "/agent/v1/agent-tasks",
+            Some(&task_id),
+            202,
+            Some(&task_title),
+        );
+
+        if let Some(ref approval) = approval_view
+            && let Some(cb) = self.on_approval_created.get()
+        {
+            cb(approval);
+        }
+
+        Ok((202, status_view))
+    }
+
+    pub fn get_status_for(
+        &self,
+        token_id: &str,
+        task_id: &str,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let st = self.current_state();
+        let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+        if !record.visible_for(token_id) {
+            return Err(TaskError::NotFound);
+        }
+        Ok(status_view_of(
+            record,
+            &st.tasks,
+            chrono::Utc::now().timestamp_millis(),
+        ))
+    }
+
+    pub fn wait_for_change(
+        &self,
+        token_id: Option<&str>,
+        task_id: &str,
+        since_event: u64,
+        wait_ms: u64,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let capped = wait_ms.min(MAX_TASK_WAIT_MS);
+        let deadline = Instant::now() + Duration::from_millis(capped);
+        let mut st = self.current_state();
+        loop {
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            if let Some(tid) = token_id
+                && !record.visible_for(tid)
+            {
+                return Err(TaskError::NotFound);
+            }
+            if token_id.is_none() && !st.mcp_visible(record) {
+                return Err(TaskError::NotFound);
+            }
+            if record.event_seq > since_event || record.status.is_terminal() || capped == 0 {
+                let mut view =
+                    status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+                if since_event > 0 {
+                    view.messages.retain(|m| m.seq > since_event);
+                }
+                return Ok(view);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let mut view =
+                    status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+                if since_event > 0 {
+                    view.messages.retain(|m| m.seq > since_event);
+                }
+                return Ok(view);
+            }
+            let remaining = deadline - now;
+            st = self.wait_state(st, remaining);
+        }
+    }
+
+    pub fn get_result_for(&self, token_id: &str, task_id: &str) -> Result<TaskResult, TaskError> {
+        let st = self.current_state();
+        let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+        if !record.visible_for(token_id) {
+            return Err(TaskError::NotFound);
+        }
+        record
+            .latest_result
+            .clone()
+            .ok_or_else(|| TaskError::Conflict("task result is not available yet".to_owned()))
+    }
+
+    pub fn reply_task(
+        &self,
+        token_id: Option<&str>,
+        actor_label: &str,
+        task_id: &str,
+        req: AgentTaskReplyRequest,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let mut st = self.current_state();
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        if let Some(tid) = token_id
+            && !record.visible_for(tid)
+        {
+            return Err(TaskError::NotFound);
+        }
+        if record.status.is_terminal()
+            && !(req.action == AgentTaskReplyAction::Requeue
+                && matches!(
+                    record.status,
+                    AgentTaskStatus::TimedOut
+                        | AgentTaskStatus::Failed
+                        | AgentTaskStatus::EscalatedToUser
+                ))
+        {
+            return Err(TaskError::Conflict(
+                "task is already in a terminal state".to_owned(),
+            ));
+        }
+
+        let now = now_iso();
+        let message = req
+            .message
+            .as_deref()
+            .map(|m| sanitize_multiline(m, 4000))
+            .filter(|m| !m.is_empty());
+
+        match req.action {
+            AgentTaskReplyAction::Requeue => {
+                return self.release_to_queue(
+                    task_id,
+                    st,
+                    None,
+                    actor_label,
+                    req.message
+                        .as_deref()
+                        .unwrap_or("claim reclaimed by controller"),
+                    None,
+                );
+            }
+            AgentTaskReplyAction::Comment => {
+                if record.status == AgentTaskStatus::AwaitingApproval {
+                    return Err(TaskError::Conflict("task is awaiting approval".into()));
+                }
+                let role = if token_id.is_some() {
+                    MessageSenderRole::Muse
+                } else {
+                    MessageSenderRole::User
+                };
+                self.message(
+                    record,
+                    role,
+                    actor_label,
+                    TaskMessageKind::Steer,
+                    message.unwrap_or_default(),
+                )?;
+            }
+            AgentTaskReplyAction::Answer => {
+                if record.status != AgentTaskStatus::NeedsInput {
+                    return Err(TaskError::Conflict(
+                        "task is not waiting for clarification".to_owned(),
+                    ));
+                }
+                let answer = message.ok_or_else(|| {
+                    TaskError::Invalid("message is required for answer action".to_owned())
+                })?;
+                if let Some(q) = record
+                    .clarifications
+                    .iter_mut()
+                    .rev()
+                    .find(|q| q.answer.is_none())
+                {
+                    q.answer = Some(answer.clone());
+                    q.answered_by = Some(actor_label.to_owned());
+                    q.answered_at = Some(now.clone());
+                }
+                record.status = AgentTaskStatus::Running;
+                record.updated_at = now;
+                self.push_event(
+                    record,
+                    "clarification_answered",
+                    actor_label,
+                    Some(AgentTaskStatus::Running),
+                    Some(answer),
+                );
+            }
+            AgentTaskReplyAction::ApprovePlan => {
+                if record.status != AgentTaskStatus::AwaitingPlanReview {
+                    return Err(TaskError::Conflict(
+                        "task is not waiting for plan review".to_owned(),
+                    ));
+                }
+                if let Some(plan) = record.plan.as_mut() {
+                    plan.approved = Some(true);
+                    plan.reviewed_at = Some(now.clone());
+                    plan.reviewed_by = Some(actor_label.to_owned());
+                    plan.review_note = message.clone();
+                }
+                record.status = AgentTaskStatus::Running;
+                record.updated_at = now;
+                self.push_event(
+                    record,
+                    "plan_approved",
+                    actor_label,
+                    Some(AgentTaskStatus::Running),
+                    message,
+                );
+            }
+            AgentTaskReplyAction::RejectPlan => {
+                if record.status != AgentTaskStatus::AwaitingPlanReview {
+                    return Err(TaskError::Conflict(
+                        "task is not waiting for plan review".to_owned(),
+                    ));
+                }
+                let reason = message.ok_or_else(|| {
+                    TaskError::Invalid("message is required when rejecting a plan".to_owned())
+                })?;
+                if let Some(plan) = record.plan.as_mut() {
+                    plan.approved = Some(false);
+                    plan.reviewed_at = Some(now.clone());
+                    plan.reviewed_by = Some(actor_label.to_owned());
+                    plan.review_note = Some(reason.clone());
+                }
+                record.status = AgentTaskStatus::Planning;
+                record.updated_at = now;
+                self.push_event(
+                    record,
+                    "plan_rejected",
+                    actor_label,
+                    Some(AgentTaskStatus::Planning),
+                    Some(reason),
+                );
+            }
+            AgentTaskReplyAction::Accept => {
+                if record.status != AgentTaskStatus::AwaitingReview {
+                    return Err(TaskError::Conflict(
+                        "task is not awaiting review".to_owned(),
+                    ));
+                }
+                record.status = AgentTaskStatus::Completed;
+                if let Some(res) = record.latest_result.as_mut() {
+                    res.status = AgentTaskStatus::Completed;
+                }
+                record.updated_at = now;
+                self.push_event(
+                    record,
+                    "accepted",
+                    actor_label,
+                    Some(AgentTaskStatus::Completed),
+                    message,
+                );
+            }
+            AgentTaskReplyAction::RequestRevision => {
+                if record.status != AgentTaskStatus::AwaitingReview {
+                    return Err(TaskError::Conflict(
+                        "task is not awaiting review".to_owned(),
+                    ));
+                }
+                let feedback = message.ok_or_else(|| {
+                    TaskError::Invalid("message is required when requesting revision".to_owned())
+                })?;
+                let failed_criteria: Vec<String> = req
+                    .failed_criteria
+                    .into_iter()
+                    .map(|c| sanitize_single_line(&c, 200))
+                    .filter(|c| !c.is_empty())
+                    .take(12)
+                    .collect();
+
+                if record.revision >= record.spec.max_revisions {
+                    record.status = AgentTaskStatus::EscalatedToUser;
+                    record.terminal_reason = Some(format!(
+                        "max revisions ({}) reached; escalated to user",
+                        record.spec.max_revisions
+                    ));
+                    record.revisions.push(RevisionFeedback {
+                        revision: record.revision,
+                        feedback: feedback.clone(),
+                        failed_criteria,
+                        actor: actor_label.to_owned(),
+                        created_at: now.clone(),
+                    });
+                    if let Some(res) = record.latest_result.as_mut() {
+                        res.status = AgentTaskStatus::EscalatedToUser;
+                    }
+                    record.updated_at = now;
+                    self.push_event(
+                        record,
+                        "escalated_to_user",
+                        actor_label,
+                        Some(AgentTaskStatus::EscalatedToUser),
+                        Some(feedback),
+                    );
+                } else {
+                    record.revision += 1;
+                    record.revisions.push(RevisionFeedback {
+                        revision: record.revision,
+                        feedback: feedback.clone(),
+                        failed_criteria,
+                        actor: actor_label.to_owned(),
+                        created_at: now.clone(),
+                    });
+                    record.status = AgentTaskStatus::Running;
+                    record.updated_at = now;
+                    self.push_event(
+                        record,
+                        "revision_requested",
+                        actor_label,
+                        Some(AgentTaskStatus::Running),
+                        Some(feedback),
+                    );
+                }
+            }
+        }
+
+        self.finish_view(st, task_id)
+    }
+
+    pub fn cancel_task(
+        &self,
+        token_id: Option<&str>,
+        actor_label: &str,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let mut st = self.current_state();
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        if let Some(tid) = token_id
+            && !record.visible_for(tid)
+        {
+            return Err(TaskError::NotFound);
+        }
+        if record.status.is_terminal() {
+            return Ok(status_view_of(
+                &st.tasks[task_id],
+                &st.tasks,
+                chrono::Utc::now().timestamp_millis(),
+            ));
+        }
+        record.status = AgentTaskStatus::Cancelled;
+        let reason_str = reason
+            .map(|r| sanitize_single_line(r, 200))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "cancelled".to_owned());
+        record.terminal_reason = Some(reason_str.clone());
+        record.updated_at = now_iso();
+        self.push_event(
+            record,
+            "cancelled",
+            actor_label,
+            Some(AgentTaskStatus::Cancelled),
+            Some(reason_str),
+        );
+        self.finish_view(st, task_id)
+    }
+
+    // ---------- Approval Decisions (Desktop / Remote /approval) ----------
+
+    pub fn decide_approval(
+        &self,
+        task_id: &str,
+        approve: bool,
+        actor_label: &str,
+        reason: Option<&str>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let mut st = self.current_state();
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        if record.status != AgentTaskStatus::AwaitingApproval {
+            return Err(TaskError::Conflict(
+                "task is not awaiting approval".to_owned(),
+            ));
+        }
+        let now = now_iso();
+        if approve {
+            let deps = record.spec.depends_on.clone();
+            let token = record.token_id.clone();
+            let direction = record.direction;
+            let (status, reason) = st.gate(&deps, direction, &token);
+            let record = st.tasks.get_mut(task_id).unwrap();
+            record.status = status;
+            record.terminal_reason = reason;
+            record.approved_by = Some(actor_label.to_owned());
+            record.approval_expires_at_ms = None;
+            record.updated_at = now;
+            self.push_event(
+                record,
+                "approved",
+                actor_label,
+                Some(status),
+                Some(
+                    if direction == TaskDirection::AgentToMuse {
+                        "approved for delivery to Muse"
+                    } else {
+                        "released to local MCP inbox"
+                    }
+                    .to_owned(),
+                ),
+            );
+            self.record_initial_block(record);
+        } else {
+            let deny_reason = reason
+                .map(|r| sanitize_single_line(r, 200))
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "denied by user".to_owned());
+            record.status = AgentTaskStatus::Denied;
+            record.approval_expires_at_ms = None;
+            record.terminal_reason = Some(deny_reason.clone());
+            record.updated_at = now;
+            self.push_event(
+                record,
+                "denied",
+                actor_label,
+                Some(AgentTaskStatus::Denied),
+                Some(deny_reason),
+            );
+        }
+        self.finish_view(st, task_id)
+    }
+
+    /// 令牌紧急停用或轮换时原子撤销该令牌名下所有活跃任务。
+    pub fn revoke_token_tasks(&self, token_id: &str, reason: &str) -> usize {
+        self.revoke_matching(Some(token_id), reason)
+    }
+
+    pub fn revoke_all_tasks(&self, reason: &str) -> usize {
+        self.revoke_matching(None, reason)
+    }
+
+    fn revoke_matching(&self, token: Option<&str>, reason: &str) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let now = now_iso();
+        let (roots, children): (Vec<_>, Vec<_>) = st
+            .tasks
+            .values()
+            .filter(|t| token.is_none_or(|id| t.token_id == id) && t.status.is_active())
+            .map(|t| t.task_id.clone())
+            .partition(|id| {
+                st.tasks[id]
+                    .spec
+                    .depends_on
+                    .iter()
+                    .all(|p| st.tasks.get(p).is_none_or(|t| t.status.is_terminal()))
+            });
+        let count = roots.len() + children.len();
+        if count == 0 {
+            return 0;
+        }
+        // Capture the causal block in the audit timeline. Revocation still
+        // cancels every affected task atomically, including blocked children.
+        for ids in [roots, children] {
+            for id in ids {
+                let t = st.tasks.get_mut(&id).unwrap();
+                t.status = AgentTaskStatus::Cancelled;
+                t.approval_expires_at_ms = None;
+                t.terminal_reason = Some(reason.into());
+                t.updated_at = now.clone();
+                self.push_event(
+                    t,
+                    if token.is_some() {
+                        "revoked_by_token"
+                    } else {
+                        "revoked_all"
+                    },
+                    "system:token_revoke",
+                    Some(t.status),
+                    Some(reason.into()),
+                );
+            }
+            self.reconcile_dependents_locked(&mut st);
+        }
+        let _ = self.finish(st);
+        count
+    }
+
+    // ---------- Local MCP Worker Operations ----------
+
+    /// 列出对本地 MCP 可见的任务（严格排除未审批的 `AwaitingApproval`、已归档及已归档空间内的任务）。
+    pub fn list_tasks_for_mcp(
+        &self,
+        space_id: Option<&str>,
+        status_filter: Option<AgentTaskStatus>,
+    ) -> Vec<McpTaskSummary> {
+        let st = self.current_state();
+        let mut list: Vec<McpTaskSummary> = st
+            .tasks
+            .values()
+            .filter(|t| st.mcp_visible(t))
+            .filter(|t| space_id.is_none_or(|s| t.space_id == s))
+            .filter(|t| match status_filter {
+                Some(s) => t.status == s,
+                None => t.status.is_active(),
+            })
+            .map(|t| {
+                let goal = if t.spec.goal.chars().count() > 240 {
+                    let prefix: String = t.spec.goal.chars().take(240).collect();
+                    format!("{prefix}…")
+                } else {
+                    t.spec.goal.clone()
+                };
+                McpTaskSummary {
+                    task_id: t.task_id.clone(),
+                    space_id: t.space_id.clone(),
+                    title: t.spec.title.clone(),
+                    goal,
+                    root: t.spec.root.clone(),
+                    cwd: t.spec.cwd.clone(),
+                    status: t.status,
+                    workspace_mode: t.workspace_mode,
+                    require_plan_review: t.spec.require_plan_review,
+                    revision: t.revision,
+                    max_revisions: t.spec.max_revisions,
+                    claimed_by: t.worker.as_ref().map(|w| {
+                        w.worker_name
+                            .clone()
+                            .unwrap_or_else(|| w.worker_kind.clone())
+                    }),
+                    created_at: t.created_at.clone(),
+                    updated_at: t.updated_at.clone(),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        list
+    }
+
+    /// CAS 原子认领任务：防止多客户端/Orca 多 Bot 抢单；按需创建隔离 Worktree 并拍摄 Git 基线。
+    pub fn claim_task(
+        &self,
+        task_id: &str,
+        mut worker: WorkerIdentity,
+        external_worktree_path: Option<&str>,
+    ) -> Result<McpClaimPayload, TaskError> {
+        worker.validate().map_err(TaskError::Invalid)?;
+
+        // Phase 1: CAS check under lock to avoid holding mutex during git worktree creation.
+        let (
+            source_cwd,
+            requested_mode,
+            require_plan,
+            dep_count,
+            upstreams,
+            existing_wt,
+            original_baseline,
+        ) = {
+            let mut st = self.current_state();
+            if st.preparing.contains(task_id) {
+                return Err(TaskError::Conflict(
+                    "workspace is still being prepared; retry".into(),
+                ));
+            }
+            let archived_spaces: std::collections::HashSet<String> = st
+                .spaces
+                .iter()
+                .filter(|s| s.archived)
+                .map(|s| s.space_id.clone())
+                .collect();
+            let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+            if record.archived || archived_spaces.contains(&record.space_id) {
+                return Err(TaskError::Conflict(
+                    "archived task cannot be claimed".to_owned(),
+                ));
+            }
+            if record.status == AgentTaskStatus::WaitingDependencies {
+                return Err(TaskError::Conflict(
+                    "task is waiting for upstream dependencies".into(),
+                ));
+            }
+            if record.status == AgentTaskStatus::BlockedByDependency {
+                return Err(TaskError::Conflict(
+                    "task is blocked by failed upstream dependency".into(),
+                ));
+            }
+            if record.direction == TaskDirection::AgentToMuse
+                || record.status != AgentTaskStatus::Queued
+            {
+                return Err(TaskError::Conflict(format!(
+                    "task cannot be claimed in status {:?}",
+                    record.status
+                )));
+            }
+            let deps = record.spec.depends_on.clone();
+            let owner = record.token_id.clone();
+            let upstreams: Vec<_> = deps
+                .iter()
+                .filter_map(|id| st.tasks.get(id))
+                .filter(|t| {
+                    t.token_id == owner
+                        && t.status.visible_to_mcp()
+                        && (t.status != AgentTaskStatus::Cancelled || t.approved_by.is_some())
+                })
+                .cloned()
+                .collect();
+            let record = st.tasks.get_mut(task_id).unwrap();
+            record.status = AgentTaskStatus::Claimed;
+            record.worker = Some(worker.clone());
+            record.to = Some(TaskEndpoint::agent(Some(&worker)));
+            record.updated_at = now_iso();
+            self.push_event(
+                record,
+                "claim_started",
+                &format!("worker:{}", worker.worker_id),
+                Some(AgentTaskStatus::Claimed),
+                None,
+            );
+            let snapshot = (
+                record.source_cwd.clone(),
+                record.workspace_mode,
+                record.spec.require_plan_review,
+                deps.len(),
+                upstreams,
+                record
+                    .managed_worktree
+                    .as_ref()
+                    .filter(|wt| !wt.cleaned)
+                    .cloned(),
+                st.baselines.get(task_id).cloned(),
+            );
+            st.preparing.insert(task_id.to_owned());
+            if let Err(error) = self.finish(st) {
+                self.rollback_claim(task_id);
+                return Err(error);
+            }
+            snapshot
+        };
+
+        // Phase 2: Prepare workspace (worktree or inplace), handoff dir & capture baseline outside lock.
+        let handoff_dir = self
+            .store
+            .ensure_handoff_dir(task_id)
+            .unwrap_or_else(|_| self.store.handoff_dir(task_id));
+        let upstream_contexts: Vec<_> = upstreams
+            .iter()
+            .map(|t| {
+                let result = t.latest_result.as_ref();
+                UpstreamTaskContext {
+                    task_id: t.task_id.clone(),
+                    title: t.spec.title.clone(),
+                    status: t.status,
+                    summary: result.map(|r| r.summary.clone()),
+                    handoff_dir: self
+                        .store
+                        .handoff_dir(&t.task_id)
+                        .to_string_lossy()
+                        .into_owned(),
+                    handoff_files: result.map(|r| r.handoff_files.clone()).unwrap_or_default(),
+                    worktree_branch: t.managed_worktree.as_ref().map(|w| w.branch.clone()),
+                    head_commit: result.and_then(|r| r.git_evidence.head_commit.clone()),
+                    diff_stat: result
+                        .map(|r| r.git_evidence.diff_stat.clone())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+        let mut inheritance = None;
+        let mut fallback = None;
+        let reused = existing_wt.is_some() && requested_mode == WorkspaceMode::ManagedWorktree;
+        let (final_mode, effective_cwd, managed_wt, baseline) = match requested_mode {
+            WorkspaceMode::ManagedWorktree if existing_wt.is_some() => {
+                let wt = existing_wt.unwrap();
+                if wt.worktree_dir != self.store.worktree_path_for(task_id)
+                    || !wt.effective_cwd.starts_with(&wt.worktree_dir)
+                    || super::super::access::reject_reparse_ancestors(&wt.effective_cwd).is_err()
+                    || !wt.worktree_dir.is_dir()
+                    || !wt.effective_cwd.is_dir()
+                {
+                    self.rollback_claim(task_id);
+                    return Err(TaskError::Conflict(
+                        "preserved worktree is unavailable".into(),
+                    ));
+                }
+                let baseline = original_baseline
+                    .unwrap_or_else(|| git_ops::capture_baseline(&wt.effective_cwd));
+                (
+                    WorkspaceMode::ManagedWorktree,
+                    wt.effective_cwd.clone(),
+                    Some(wt),
+                    baseline,
+                )
+            }
+            WorkspaceMode::ManagedWorktree => {
+                let wt_dir = self.store.worktree_path_for(task_id);
+                let branch = format!("muselink/{task_id}");
+                let inherited = match (dep_count, upstreams.as_slice()) {
+                    (0, _) => None,
+                    (1, [parent]) if parent.status == AgentTaskStatus::Completed => {
+                        let head = parent
+                            .managed_worktree
+                            .as_ref()
+                            .ok_or("no upstream managed worktree")
+                            .and_then(|wt| {
+                                git_ops::verified_upstream_head(
+                                    &source_cwd,
+                                    wt,
+                                    upstream_contexts[0].head_commit.as_deref(),
+                                )
+                            });
+                        match head.and_then(|hash| {
+                            git_ops::create_managed_worktree_from_ref(
+                                &source_cwd,
+                                &wt_dir,
+                                &branch,
+                                Some(&hash),
+                            )
+                            .map_err(|_| "upstream commit unavailable")
+                        }) {
+                            Ok(wt) => {
+                                inheritance = Some(parent.task_id.clone());
+                                Some(wt)
+                            }
+                            Err(reason) => {
+                                fallback = Some(reason);
+                                None
+                            }
+                        }
+                    }
+                    (1, _) => {
+                        fallback = Some("no completed upstream managed worktree");
+                        None
+                    }
+                    _ => {
+                        fallback = Some("multiple upstream dependencies");
+                        None
+                    }
+                };
+                match inherited.map(Ok).unwrap_or_else(|| {
+                    git_ops::create_managed_worktree(&source_cwd, &wt_dir, &branch)
+                }) {
+                    Ok(wt_state) => {
+                        let base = git_ops::capture_baseline(&wt_state.effective_cwd);
+                        let eff = wt_state.effective_cwd.clone();
+                        (WorkspaceMode::ManagedWorktree, eff, Some(wt_state), base)
+                    }
+                    Err(_) => {
+                        // Non-git repository or no initial commit: gracefully fall back to inplace.
+                        let base = git_ops::capture_baseline(&source_cwd);
+                        (WorkspaceMode::Inplace, source_cwd.clone(), None, base)
+                    }
+                }
+            }
+            WorkspaceMode::ExternalWorktree => {
+                let eff = if let Some(ext_path) =
+                    external_worktree_path.filter(|p| !p.trim().is_empty())
+                {
+                    let candidate = PathBuf::from(ext_path.trim());
+                    if !candidate.is_dir() {
+                        self.rollback_claim(task_id);
+                        return Err(TaskError::Invalid(
+                            "external_worktree_path does not exist or is not a directory"
+                                .to_owned(),
+                        ));
+                    }
+                    candidate
+                } else {
+                    source_cwd.clone()
+                };
+                let base = git_ops::capture_baseline(&eff);
+                (WorkspaceMode::ExternalWorktree, eff, None, base)
+            }
+            WorkspaceMode::Inplace => {
+                let base = git_ops::capture_baseline(&source_cwd);
+                (WorkspaceMode::Inplace, source_cwd.clone(), None, base)
+            }
+        };
+
+        // Phase 3: Commit claim state & baseline under lock.
+        let mut st = self.current_state();
+        st.preparing.remove(task_id);
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        if record.status != AgentTaskStatus::Claimed {
+            // A controller may requeue while Git is creating the first checkout.
+            // Finish attaching that workspace without reviving the old claim.
+            if !reused && record.status == AgentTaskStatus::Queued && managed_wt.is_some() {
+                record.effective_cwd = effective_cwd;
+                record.managed_worktree = managed_wt;
+                record.inherited_from_task_id = inheritance;
+                if let Some(prev) = record.previous_attempt.as_mut() {
+                    prev.worktree_preserved = true;
+                }
+                record.updated_at = now_iso();
+                self.push_event(record, "worktree_preserved", "system", None, None);
+                st.baselines.insert(task_id.into(), baseline);
+                self.finish(st)?;
+            } else {
+                drop(st);
+                if !reused && let Some(ref wt) = managed_wt {
+                    let _ = git_ops::discard_managed_worktree(wt);
+                }
+            }
+            return Err(TaskError::Conflict(
+                "task changed while claiming".to_owned(),
+            ));
+        }
+
+        let plan_already_approved = record
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.approved == Some(true));
+        let next_status = if require_plan && !plan_already_approved {
+            AgentTaskStatus::Planning
+        } else {
+            AgentTaskStatus::Running
+        };
+        record.status = next_status;
+        record.workspace_mode = final_mode;
+        record.effective_cwd = effective_cwd.clone();
+        record.managed_worktree = managed_wt;
+        if !reused {
+            record.inherited_from_task_id = inheritance.clone();
+        }
+        let previous_attempt = record.previous_attempt.clone();
+        record.updated_at = now_iso();
+        let actor = format!(
+            "worker:{}:{}",
+            worker.worker_kind,
+            worker.worker_name.as_deref().unwrap_or(&worker.worker_id)
+        );
+        self.push_event(
+            record,
+            "claimed",
+            &actor,
+            Some(next_status),
+            Some(format!("workspace_mode={final_mode:?}")),
+        );
+
+        let record_task_id = record.task_id.clone();
+        let record_space_id = record.space_id.clone();
+        let record_status = record.status;
+        let record_revision = record.revision;
+        let record_max_revisions = record.spec.max_revisions;
+        let record_wt_branch = record.managed_worktree.as_ref().map(|w| w.branch.clone());
+        let record_spec = record.spec.clone();
+        let record_latest_feedback = record.revisions.last().cloned();
+        let record_messages = record.messages.clone();
+        let record_plan = record.plan.clone();
+        let record_clarifications = record.clarifications.clone();
+        let record_prev_result_summary = record
+            .latest_result
+            .as_ref()
+            .map(|r| r.summary.clone())
+            .filter(|s| !s.trim().is_empty());
+        let existing_handoff_files = self.store.scan_handoff_files(&record_task_id);
+
+        let space_context = st
+            .spaces
+            .iter()
+            .find(|s| s.space_id == record_space_id)
+            .and_then(|s| s.description.clone());
+        let mut notice = build_boundary_notice(&effective_cwd, &handoff_dir, &record_spec);
+
+        for context in &upstream_contexts {
+            notice.push_str(&format!(
+                "\nUpstream {} ({:?}): {}. Handoff: {}",
+                context.task_id,
+                context.status,
+                sanitize_single_line(context.summary.as_deref().unwrap_or(&context.title), 320),
+                context.handoff_dir
+            ));
+        }
+        if let Some(id) = inheritance {
+            notice.push_str(&format!(
+                "\nWorktree based on reviewed upstream commit from {id}."
+            ));
+        }
+        if let Some(reason) = fallback {
+            notice.push_str(&format!("\nUsing source HEAD: {reason}."));
+        }
+        if let Some(prev) = &previous_attempt {
+            notice.push_str(&format!(
+                "\nPrevious attempt: {}. {}",
+                prev.reason,
+                prev.progress_summary.as_deref().unwrap_or_default()
+            ));
+        }
+        if reused {
+            notice.push_str("\nReusing the previous worker's managed worktree. Inspect existing changes before continuing.");
+        }
+        if !record_messages.is_empty() || record_plan.is_some() || !record_clarifications.is_empty()
+        {
+            notice.push_str("\nReview bundled messages, prior plan, and answered clarifications in this claim payload before making changes.");
+        }
+        let payload = McpClaimPayload {
+            previous_attempt,
+            upstream_contexts,
+            task_id: record_task_id,
+            space_id: record_space_id,
+            status: record_status,
+            revision: record_revision,
+            max_revisions: record_max_revisions,
+            effective_cwd: effective_cwd.to_string_lossy().into_owned(),
+            handoff_dir: handoff_dir.to_string_lossy().into_owned(),
+            workspace_mode: final_mode,
+            worktree_branch: record_wt_branch,
+            space_context,
+            spec: record_spec,
+            boundary_notice: notice,
+            latest_revision_feedback: record_latest_feedback,
+            messages: record_messages,
+            plan: record_plan,
+            clarifications: record_clarifications,
+            existing_handoff_files,
+            previous_result_summary: record_prev_result_summary,
+        };
+
+        st.baselines.insert(task_id.to_owned(), baseline);
+        self.finish(st)?;
+        Ok(payload)
+    }
+
+    pub fn submit_plan(
+        &self,
+        task_id: &str,
+        worker_id: &str,
+        input: PlanSubmitInput,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let summary = sanitize_multiline(&input.summary, 4000);
+        if summary.is_empty() {
+            return Err(TaskError::Invalid("plan summary is required".to_owned()));
+        }
+        let files_to_touch: Vec<String> = input
+            .files_to_touch
+            .into_iter()
+            .map(|f| sanitize_single_line(&f, 260).replace('\\', "/"))
+            .filter(|f| !f.is_empty())
+            .take(MAX_PLAN_FILES)
+            .collect();
+        let risks: Vec<String> = input
+            .risks
+            .into_iter()
+            .map(|r| sanitize_single_line(&r, 300))
+            .filter(|r| !r.is_empty())
+            .take(12)
+            .collect();
+
+        let mut st = self.current_state();
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        ensure_worker_owner(record, worker_id)?;
+        if !matches!(
+            record.status,
+            AgentTaskStatus::Planning | AgentTaskStatus::Running
+        ) {
+            return Err(TaskError::Conflict(format!(
+                "cannot submit plan in status {:?}",
+                record.status
+            )));
+        }
+
+        let now = now_iso();
+        let plan = TaskPlan {
+            revision: record.revision,
+            summary,
+            files_to_touch,
+            risks,
+            submitted_at: now.clone(),
+            reviewed_at: None,
+            reviewed_by: None,
+            approved: None,
+            review_note: None,
+        };
+        record.plan = Some(plan);
+        record.status = AgentTaskStatus::AwaitingPlanReview;
+        record.host_restarted_stale = false;
+        record.updated_at = now;
+        self.push_event(
+            record,
+            "plan_submitted",
+            &format!("worker:{worker_id}"),
+            Some(AgentTaskStatus::AwaitingPlanReview),
+            None,
+        );
+        self.finish_view(st, task_id)
+    }
+
+    pub fn ask_clarification(
+        &self,
+        task_id: &str,
+        worker_id: &str,
+        question: &str,
+        options: Vec<String>,
+        recommended_index: Option<usize>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let clean_q = sanitize_multiline(question, 2000);
+        if clean_q.is_empty() {
+            return Err(TaskError::Invalid("question is required".to_owned()));
+        }
+        let mut clean_indexed: Vec<(usize, String)> = options
+            .into_iter()
+            .enumerate()
+            .map(|(idx, o)| (idx, sanitize_single_line(&o, 200)))
+            .filter(|(_, o)| !o.is_empty())
+            .collect();
+        let mut normalized_recommended = None;
+        if let Some(target_idx) = recommended_index
+            && let Some(pos) = clean_indexed
+                .iter()
+                .position(|(orig, _)| *orig == target_idx)
+        {
+            let rec_item = clean_indexed.remove(pos);
+            clean_indexed.insert(0, rec_item);
+            normalized_recommended = Some(0);
+        }
+        let clean_opts: Vec<String> = clean_indexed
+            .into_iter()
+            .take(MAX_QUESTION_OPTIONS)
+            .map(|(_, o)| o)
+            .collect();
+
+        let mut st = self.current_state();
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        ensure_worker_owner(record, worker_id)?;
+        if !matches!(
+            record.status,
+            AgentTaskStatus::Planning | AgentTaskStatus::Running
+        ) {
+            return Err(TaskError::Conflict(format!(
+                "cannot ask clarification in status {:?}",
+                record.status
+            )));
+        }
+
+        let now = now_iso();
+        record.clarifications.push(ClarificationQuestion {
+            id: format!("q_{}", short_id()),
+            question: clean_q.clone(),
+            options: clean_opts,
+            recommended_index: normalized_recommended,
+            asked_at: now.clone(),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+        });
+        record.status = AgentTaskStatus::NeedsInput;
+        record.host_restarted_stale = false;
+        record.updated_at = now;
+        self.push_event(
+            record,
+            "clarification_asked",
+            &format!("worker:{worker_id}"),
+            Some(AgentTaskStatus::NeedsInput),
+            Some(clean_q),
+        );
+        self.finish_view(st, task_id)
+    }
+
+    pub fn submit_result(
+        &self,
+        task_id: &str,
+        worker_id: &str,
+        input: ResultSubmitInput,
+    ) -> Result<TaskResult, TaskError> {
+        let (effective_cwd, workspace_mode, baseline, scope_paths, out_of_scope, revision, version) = {
+            let st = self.current_state();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            ensure_worker_owner(record, worker_id)?;
+            if !matches!(
+                record.status,
+                AgentTaskStatus::Running | AgentTaskStatus::Planning
+            ) {
+                return Err(TaskError::Conflict(format!(
+                    "cannot submit result in status {:?}",
+                    record.status
+                )));
+            }
+            let baseline = st.baselines.get(task_id).cloned().unwrap_or_default();
+            (
+                record.effective_cwd.clone(),
+                record.workspace_mode,
+                baseline,
+                record.spec.scope_paths.clone(),
+                record.spec.out_of_scope.clone(),
+                record.revision,
+                record.last_change_seq,
+            )
+        };
+
+        // Independently inspect git changes and handoff files outside the state mutex.
+        let git_evidence = git_ops::collect_git_evidence(
+            &effective_cwd,
+            workspace_mode,
+            &baseline,
+            &scope_paths,
+            &out_of_scope,
+        );
+        let handoff_files = self.store.scan_handoff_files(task_id);
+
+        let (summary, summary_truncated) =
+            truncate_utf8_bytes(input.summary.trim(), MAX_SUMMARY_BYTES);
+        if summary.is_empty() {
+            return Err(TaskError::Invalid("result summary is required".to_owned()));
+        }
+
+        let mut st = self.current_state();
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        ensure_worker_owner(record, worker_id)?;
+        if record.last_change_seq != version
+            || record.revision != revision
+            || !matches!(
+                record.status,
+                AgentTaskStatus::Running | AgentTaskStatus::Planning
+            )
+        {
+            return Err(TaskError::Conflict(
+                "task changed before result submission".to_owned(),
+            ));
+        }
+
+        if let Some(ext) = input.external_ref
+            && let Ok(encoded) = serde_json::to_vec(&ext)
+            && encoded.len() <= super::model::MAX_EXTERNAL_REF_BYTES
+            && let Some(w) = record.worker.as_mut()
+        {
+            w.external_ref = Some(ext);
+        }
+
+        let now = now_iso();
+        let result = TaskResult {
+            task_id: record.task_id.clone(),
+            status: AgentTaskStatus::AwaitingReview,
+            revision: record.revision,
+            worker: record.worker.clone(),
+            git_evidence,
+            handoff_files,
+            verification_runs: input.verification_runs.into_iter().take(24).collect(),
+            checklist: input.checklist.into_iter().take(24).collect(),
+            summary,
+            summary_truncated,
+            full_log_rel_path: Some(self.store.full_log_rel_path(task_id)),
+            self_reported_usage: input.self_reported_usage,
+            submitted_at: now.clone(),
+        };
+
+        record.latest_result = Some(result.clone());
+        record.status = AgentTaskStatus::AwaitingReview;
+        record.host_restarted_stale = false;
+        record.updated_at = now;
+        let drift_note = if result.git_evidence.drift_warnings.is_empty() {
+            None
+        } else {
+            Some(result.git_evidence.drift_warnings.join(" | "))
+        };
+        self.push_event(
+            record,
+            "result_submitted",
+            &format!("worker:{worker_id}"),
+            Some(AgentTaskStatus::AwaitingReview),
+            drift_note,
+        );
+        self.finish(st)?;
+        Ok(result)
+    }
+
+    // ---------- Managed Worktree Actions (Desktop UI) ----------
+
+    pub fn merge_worktree(&self, task_id: &str) -> Result<String, TaskError> {
+        let (wt, title) = {
+            let st = self.state.lock().unwrap();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            let wt = record.managed_worktree.clone().ok_or_else(|| {
+                TaskError::Conflict("task does not have a managed worktree".to_owned())
+            })?;
+            (wt, record.spec.title.clone())
+        };
+        let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
+            .map_err(TaskError::Conflict)?;
+        let mut st = self.state.lock().unwrap();
+        if let Some(record) = st.tasks.get_mut(task_id) {
+            if let Some(mwt) = record.managed_worktree.as_mut() {
+                mwt.merged = true;
+            }
+            record.updated_at = now_iso();
+            self.push_event(
+                record,
+                "worktree_merged",
+                "desktop:local",
+                None,
+                Some(wt.branch),
+            );
+            self.finish(st)?;
+        }
+        Ok(output)
+    }
+
+    pub fn discard_worktree(&self, task_id: &str) -> Result<(), TaskError> {
+        let wt = {
+            let st = self.state.lock().unwrap();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            record.managed_worktree.clone().ok_or_else(|| {
+                TaskError::Conflict("task does not have a managed worktree".to_owned())
+            })?
+        };
+        git_ops::discard_managed_worktree(&wt).map_err(TaskError::Internal)?;
+        let mut st = self.state.lock().unwrap();
+        if let Some(record) = st.tasks.get_mut(task_id) {
+            if let Some(mwt) = record.managed_worktree.as_mut() {
+                mwt.cleaned = true;
+            }
+            record.updated_at = now_iso();
+            self.push_event(
+                record,
+                "worktree_discarded",
+                "desktop:local",
+                None,
+                Some(wt.branch),
+            );
+            self.finish(st)?;
+        }
+        Ok(())
+    }
+
+    // ---------- Handoff Files & Archive / Trash Lifecycle ----------
+
+    pub fn handoff_dir_for_task(&self, task_id: &str) -> Result<PathBuf, TaskError> {
+        let st = self.state.lock().unwrap();
+        if !st.tasks.contains_key(task_id) {
+            return Err(TaskError::NotFound);
+        }
+        drop(st);
+        self.store
+            .ensure_handoff_dir(task_id)
+            .map_err(TaskError::Internal)
+    }
+
+    pub fn get_task_file_diffs(&self, task_id: &str) -> Result<Vec<TaskFileDiff>, TaskError> {
+        let (cwd, base_commit, changed_files) = {
+            let st = self.state.lock().unwrap();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            let Some(ref res) = record.latest_result else {
+                return Ok(Vec::new());
+            };
+            if !res.git_evidence.git_available || res.git_evidence.task_changed_files.is_empty() {
+                return Ok(Vec::new());
+            }
+            (
+                record.effective_cwd.clone(),
+                res.git_evidence.base_commit.clone(),
+                res.git_evidence.task_changed_files.clone(),
+            )
+        };
+        Ok(git_ops::collect_task_file_diffs(
+            &cwd,
+            base_commit.as_deref(),
+            &changed_files,
+        ))
+    }
+
+    pub fn preview_handoff_file(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Result<HandoffFilePreview, TaskError> {
+        {
+            let st = self.state.lock().unwrap();
+            if !st.tasks.contains_key(task_id) {
+                return Err(TaskError::NotFound);
+            }
+        }
+        let lower = rel_path.to_ascii_lowercase();
+        let image_mime = if lower.ends_with(".png") {
+            Some("image/png")
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            Some("image/jpeg")
+        } else if lower.ends_with(".webp") {
+            Some("image/webp")
+        } else if lower.ends_with(".gif") {
+            Some("image/gif")
+        } else {
+            None
+        };
+        const MAX_IMAGE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
+        let read_cap = if image_mime.is_some() {
+            MAX_IMAGE_PREVIEW_BYTES
+        } else {
+            MAX_TEXT_PREVIEW_BYTES
+        };
+        let (bytes, size_bytes, read_truncated) = self
+            .store
+            .read_handoff_file_bounded(task_id, rel_path, read_cap)
+            .map_err(|msg| {
+                if msg == "path changed; retry" {
+                    TaskError::Conflict(msg)
+                } else if msg.contains("not found") {
+                    TaskError::NotFound
+                } else {
+                    TaskError::Invalid(msg)
+                }
+            })?;
+        if let Some(mime) = image_mime {
+            if !read_truncated {
+                use base64::Engine as _;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                return Ok(HandoffFilePreview {
+                    rel_path: rel_path.to_owned(),
+                    kind: "image".to_owned(),
+                    size_bytes,
+                    mime: mime.to_owned(),
+                    text: None,
+                    data_url: Some(format!("data:{mime};base64,{encoded}")),
+                    truncated: false,
+                });
+            }
+            return Ok(HandoffFilePreview {
+                rel_path: rel_path.to_owned(),
+                kind: "binary".to_owned(),
+                size_bytes,
+                mime: mime.to_owned(),
+                text: None,
+                data_url: None,
+                truncated: true,
+            });
+        }
+        let sample_len = bytes.len().min(8192);
+        if bytes[..sample_len].contains(&0) {
+            return Ok(HandoffFilePreview {
+                rel_path: rel_path.to_owned(),
+                kind: "binary".to_owned(),
+                size_bytes,
+                mime: "application/octet-stream".to_owned(),
+                text: None,
+                data_url: None,
+                truncated: false,
+            });
+        }
+        let lossy = String::from_utf8_lossy(&bytes);
+        let (text, text_truncated) = truncate_utf8_bytes(&lossy, MAX_TEXT_PREVIEW_BYTES);
+        let is_md = lower.ends_with(".md") || lower.ends_with(".markdown");
+        Ok(HandoffFilePreview {
+            rel_path: rel_path.to_owned(),
+            kind: if is_md { "markdown" } else { "text" }.to_owned(),
+            size_bytes,
+            mime: if is_md { "text/markdown" } else { "text/plain" }.to_owned(),
+            text: Some(text),
+            data_url: None,
+            truncated: read_truncated || text_truncated,
+        })
+    }
+
+    pub fn read_handoff_file_for(
+        &self,
+        token_id: &str,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Result<(Vec<u8>, String), TaskError> {
+        {
+            let st = self.state.lock().unwrap();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            if !record.visible_for(token_id) {
+                return Err(TaskError::NotFound);
+            }
+        }
+        self.store
+            .read_handoff_file(task_id, rel_path)
+            .map_err(|msg| {
+                if msg == "path changed; retry" {
+                    TaskError::Conflict(msg)
+                } else if msg.contains("not found") {
+                    TaskError::NotFound
+                } else {
+                    TaskError::Invalid(msg)
+                }
+            })
+    }
+
+    pub fn set_task_archived(
+        &self,
+        task_id: &str,
+        archived: bool,
+    ) -> Result<TaskDetailView, TaskError> {
+        let mut st = self.current_state();
+        let now = now_iso();
+        let space_id = {
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            if archived
+                && !record.status.is_terminal()
+                && !matches!(
+                    record.status,
+                    AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                )
+            {
+                return Err(TaskError::Conflict(
+                    "only finished, cancelled, or unclaimed tasks can be archived".to_owned(),
+                ));
+            }
+            record.space_id.clone()
+        };
+
+        // Restoring a single task from an archived space auto-restores its parent space
+        // while keeping sibling space-archived tasks archived so only the chosen task returns.
+        if !archived {
+            let space_was_archived = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == space_id)
+                .is_some_and(|s| s.archived);
+            if space_was_archived {
+                if let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) {
+                    space.archived = false;
+                    space.updated_at = now.clone();
+                }
+                let sibling_ids: Vec<String> = st
+                    .tasks
+                    .values()
+                    .filter(|t| t.space_id == space_id && t.task_id != task_id && !t.archived)
+                    .map(|t| t.task_id.clone())
+                    .collect();
+                for sid in sibling_ids {
+                    if let Some(sib) = st.tasks.get_mut(&sid) {
+                        sib.archived = true;
+                        sib.archived_at = Some(now.clone());
+                        sib.updated_at = now.clone();
+                        self.push_event(sib, "archived", "desktop:local", None, None);
+                    }
+                }
+                st.pending.spaces = true;
+            }
+        }
+
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        record.archived = archived;
+        record.archived_at = archived.then(|| now.clone());
+        record.updated_at = now;
+        self.push_event(
+            record,
+            if archived { "archived" } else { "restored" },
+            "desktop:local",
+            None,
+            None,
+        );
+        self.bump_locked(&mut st);
+        let snapshot = st.tasks[task_id].clone();
+        self.flush(st)?;
+        Ok(self.detail_view_of(&snapshot))
+    }
+
+    pub fn set_space_archived(
+        &self,
+        space_id: &str,
+        archived: bool,
+    ) -> Result<TaskSpace, TaskError> {
+        if space_id == DEFAULT_SPACE_ID {
+            return Err(TaskError::Conflict(
+                "default task space cannot be archived".to_owned(),
+            ));
+        }
+        let mut st = self.current_state();
+        if !st.spaces.iter().any(|s| s.space_id == space_id) {
+            return Err(TaskError::NotFound);
+        }
+        if archived
+            && st.tasks.values().any(|t| {
+                t.space_id == space_id
+                    && !t.archived
+                    && !t.status.is_terminal()
+                    && !matches!(
+                        t.status,
+                        AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                    )
+            })
+        {
+            return Err(TaskError::Conflict(
+                "space still contains active tasks; finish or cancel them first".to_owned(),
+            ));
+        }
+        let now = now_iso();
+        let (updated, restored) = {
+            let space = st
+                .spaces
+                .iter_mut()
+                .find(|s| s.space_id == space_id)
+                .ok_or(TaskError::NotFound)?;
+            let restored = space.archived && !archived;
+            space.archived = archived;
+            space.updated_at = now;
+            (space.clone(), restored)
+        };
+        if restored {
+            self.space_restored(&mut st, space_id);
+        }
+        st.pending.spaces = true;
+        self.finish(st)?;
+        Ok(updated)
+    }
+
+    /// 将已结束的任务目录（含 `handoff/` 交接文件）移入系统回收站；
+    /// 若为托管隔离副本（`managed_worktree`）且允许清理，清理前自动导出未合并改动补丁 `unmerged-changes.patch` 一并送入系统回收站，
+    /// 绝不触碰用户原目录（`inplace`）或外部编排器工作区（`external_worktree`）。
+    pub fn delete_task_to_trash(
+        &self,
+        task_id: &str,
+        include_worktree: bool,
+        force_unmerged_worktree: bool,
+    ) -> Result<TaskDeleteOutcome, TaskError> {
+        let (title, managed_wt, usage) =
+            {
+                let st = self.current_state();
+                let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+                let space_archived = st
+                    .spaces
+                    .iter()
+                    .find(|s| s.space_id == record.space_id)
+                    .is_some_and(|s| s.archived);
+                let can_delete_unclaimed = (record.archived || space_archived)
+                    && matches!(
+                        record.status,
+                        AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                    );
+                if !record.status.is_terminal() && !can_delete_unclaimed {
+                    return Err(TaskError::Conflict(
+                        "cancel the active task before deleting it".to_owned(),
+                    ));
+                }
+                if st.tasks.values().any(|t| {
+                    t.status.is_active() && t.spec.depends_on.iter().any(|id| id == task_id)
+                }) {
+                    return Err(TaskError::Conflict("task has active dependents".into()));
+                }
+                let wt = record.managed_worktree.clone();
+                let wt_dir = wt
+                    .as_ref()
+                    .filter(|w| !w.cleaned)
+                    .map(|w| w.worktree_dir.as_path());
+                let title = record.spec.title.clone();
+                drop(st);
+                let usage = self.store.compute_task_disk_usage(task_id, wt_dir);
+                (title, wt, usage)
+            };
+
+        let mut worktree_cleaned = false;
+        let mut patch_saved = false;
+        let mut freed_bytes = usage.record_bytes.saturating_add(usage.handoff_bytes);
+
+        if include_worktree
+            && let Some(ref wt) = managed_wt
+            && !wt.cleaned
+        {
+            let has_unmerged = git_ops::worktree_has_unmerged_changes(wt);
+            if has_unmerged && !force_unmerged_worktree {
+                return Err(TaskError::Conflict(
+                    "managed worktree has unmerged changes; confirm deletion to export patch and clean up"
+                        .to_owned(),
+                ));
+            }
+            if has_unmerged
+                && let Some(patch) = git_ops::export_unmerged_patch(wt)
+                && self.store.write_unmerged_patch(task_id, &patch).is_ok()
+            {
+                patch_saved = true;
+            }
+            git_ops::discard_managed_worktree(wt).map_err(TaskError::Internal)?;
+            worktree_cleaned = true;
+            freed_bytes = freed_bytes.saturating_add(usage.worktree_bytes);
+        }
+
+        let task_dir = self.store.task_dir(task_id);
+        let recycled_name = trash::move_task_dir_to_trash(&task_dir, &title, task_id)
+            .map_err(TaskError::Internal)?;
+
+        let mut st = self.state.lock().unwrap();
+        st.tasks.remove(task_id);
+        st.baselines.remove(task_id);
+        st.idempotency.retain(|_, v| v.task_id != task_id);
+        st.pending.index = true;
+        self.finish(st)?;
+
+        Ok(TaskDeleteOutcome {
+            task_id: task_id.to_owned(),
+            recycled_name,
+            worktree_cleaned,
+            patch_saved,
+            freed_bytes,
+        })
+    }
+
+    pub fn purge_archived_tasks(
+        &self,
+        space_id: Option<&str>,
+        include_unmerged_worktrees: bool,
+    ) -> PurgeArchivedOutcome {
+        let targets: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            let archived_spaces: std::collections::HashSet<&str> = st
+                .spaces
+                .iter()
+                .filter(|s| s.archived)
+                .map(|s| s.space_id.as_str())
+                .collect();
+            st.tasks
+                .values()
+                .filter(|t| t.archived || archived_spaces.contains(t.space_id.as_str()))
+                .filter(|t| {
+                    t.status.is_terminal()
+                        || matches!(
+                            t.status,
+                            AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                        )
+                })
+                .filter(|t| space_id.is_none_or(|sid| t.space_id == sid))
+                .map(|t| t.task_id.clone())
+                .collect()
+        };
+        let mut deleted_count = 0usize;
+        let mut skipped_unmerged = 0usize;
+        let mut freed_bytes = 0u64;
+        let mut errors = Vec::new();
+        for tid in targets {
+            match self.delete_task_to_trash(&tid, true, include_unmerged_worktrees) {
+                Ok(out) => {
+                    deleted_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(out.freed_bytes);
+                }
+                Err(TaskError::Conflict(msg)) if msg.contains("unmerged changes") => {
+                    skipped_unmerged += 1;
+                }
+                Err(err) => errors.push(format!("{tid}: {}", err.message())),
+            }
+        }
+        // Clean up any archived custom spaces that are now completely empty.
+        {
+            let mut st = self.state.lock().unwrap();
+            let before = st.spaces.len();
+            let remaining_space_ids: std::collections::HashSet<String> =
+                st.tasks.values().map(|t| t.space_id.clone()).collect();
+            st.spaces.retain(|s| {
+                if !s.archived || s.space_id == DEFAULT_SPACE_ID {
+                    return true;
+                }
+                if space_id.is_some_and(|sid| s.space_id != sid) {
+                    return true;
+                }
+                remaining_space_ids.contains(&s.space_id)
+            });
+            if st.spaces.len() != before {
+                st.pending.spaces = true;
+                let _ = self.finish(st);
+            }
+        }
+        PurgeArchivedOutcome {
+            deleted_count,
+            skipped_unmerged,
+            freed_bytes,
+            errors,
+        }
+    }
+
+    pub fn delete_archived_space_to_trash(
+        &self,
+        space_id: &str,
+        include_unmerged_worktrees: bool,
+    ) -> Result<PurgeArchivedOutcome, TaskError> {
+        if space_id == DEFAULT_SPACE_ID {
+            return Err(TaskError::Conflict(
+                "default task space cannot be deleted".to_owned(),
+            ));
+        }
+        {
+            let st = self.state.lock().unwrap();
+            let space = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == space_id)
+                .ok_or(TaskError::NotFound)?;
+            if !space.archived {
+                return Err(TaskError::Conflict(
+                    "archive the space before moving it to trash".to_owned(),
+                ));
+            }
+        }
+        Ok(self.purge_archived_tasks(Some(space_id), include_unmerged_worktrees))
+    }
+
+    pub fn delete_space(&self, space_id: &str) -> Result<(), TaskError> {
+        if space_id == DEFAULT_SPACE_ID {
+            return Err(TaskError::Conflict(
+                "default task space cannot be deleted".to_owned(),
+            ));
+        }
+        let mut st = self.state.lock().unwrap();
+        if !st.spaces.iter().any(|s| s.space_id == space_id) {
+            return Err(TaskError::NotFound);
+        }
+        if st
+            .tasks
+            .values()
+            .any(|t| t.space_id == space_id && t.status.is_active())
+        {
+            return Err(TaskError::Conflict(
+                "space still contains active tasks; finish or cancel them first".to_owned(),
+            ));
+        }
+        // Reassign any remaining historical tasks in this space to default space so nothing is lost silently.
+        let now = now_iso();
+        let ids: Vec<String> = st
+            .tasks
+            .values()
+            .filter(|t| t.space_id == space_id)
+            .map(|t| t.task_id.clone())
+            .collect();
+        for id in ids {
+            if let Some(t) = st.tasks.get_mut(&id) {
+                t.space_id = DEFAULT_SPACE_ID.to_owned();
+                t.updated_at = now.clone();
+                self.push_event(t, "moved", "desktop:local", None, None);
+            }
+        }
+        st.spaces.retain(|s| s.space_id != space_id);
+        st.pending.spaces = true;
+        self.finish(st)?;
+        Ok(())
+    }
+
+    // ---------- Internal Helpers ----------
+
+    fn resolve_task_cwd(
+        &self,
+        principal: &AgentPrincipal,
+        root: &str,
+        cwd: &str,
+    ) -> Result<PathBuf, TaskError> {
+        let resolved = self
+            .access
+            .resolve_agent_file_for(principal, Operation::Read, root, cwd)
+            .map_err(|err| match err {
+                ERR_NOT_AUTHORIZED
+                | ERR_PROTECTED
+                | super::super::access::ERR_REPARSE
+                | super::super::path_guard::ERR_UNKNOWN_ROOT => {
+                    TaskError::Forbidden(err.to_owned())
+                }
+                _ => TaskError::Invalid(err.to_owned()),
+            })?;
+        if super::super::access::is_network_path(&resolved.root)
+            || super::super::access::is_network_path(&resolved.path)
+        {
+            return Err(TaskError::Forbidden(
+                "agent tasks are not supported on network folders".to_owned(),
+            ));
+        }
+        if !resolved.path.is_dir() {
+            return Err(TaskError::Invalid(
+                "cwd must be an existing directory".to_owned(),
+            ));
+        }
+        if super::super::access::is_drive_root(&resolved.path) {
+            return Err(TaskError::Forbidden(
+                "agent tasks cannot target a drive or filesystem root; specify a project subfolder in cwd"
+                    .to_owned(),
+            ));
+        }
+        if self.access.is_write_protected_path(&resolved.path) {
+            return Err(TaskError::Forbidden(ERR_PROTECTED.to_owned()));
+        }
+        if let Err(err) = self
+            .access
+            .resolve_agent_file_for(principal, Operation::Write, root, cwd)
+        {
+            return Err(TaskError::Forbidden(err.to_owned()));
+        }
+        Ok(resolved.path)
+    }
+
+    fn resolve_or_create_space_locked(
+        &self,
+        st: &mut RuntimeState,
+        spec: &super::model::TaskSpec,
+    ) -> String {
+        if let Some(ref requested) = spec.space {
+            if let Some(found) = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == *requested || s.name.eq_ignore_ascii_case(requested))
+            {
+                return found.space_id.clone();
+            }
+            let now = now_iso();
+            let space = TaskSpace {
+                space_id: format!("spc_{}", short_id()),
+                name: requested.clone(),
+                description: None,
+                default_root: Some(spec.root.clone()),
+                default_cwd_rel: (!spec.cwd.is_empty()).then(|| spec.cwd.clone()),
+                archived: false,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            let id = space.space_id.clone();
+            st.spaces.push(space);
+            st.pending.spaces = true;
+            return id;
+        }
+        // Match existing non-archived space by root + cwd if any.
+        let cwd_opt = (!spec.cwd.is_empty()).then(|| spec.cwd.clone());
+        if let Some(found) = st.spaces.iter().find(|s| {
+            !s.archived
+                && s.default_root.as_deref() == Some(spec.root.as_str())
+                && s.default_cwd_rel == cwd_opt
+        }) {
+            return found.space_id.clone();
+        }
+        DEFAULT_SPACE_ID.to_owned()
+    }
+
+    fn rollback_claim(&self, task_id: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.preparing.remove(task_id);
+        if let Some(record) = st.tasks.get_mut(task_id)
+            && record.status == AgentTaskStatus::Claimed
+        {
+            record.status = AgentTaskStatus::Queued;
+            record.worker = None;
+            record.to = Some(TaskEndpoint::agent(None));
+            self.push_event(
+                record,
+                "claim_rolled_back",
+                "system",
+                Some(record.status),
+                None,
+            );
+            record.updated_at = now_iso();
+            let _ = self.finish(st);
+        }
+    }
+
+    fn current_state(&self) -> MutexGuard<'_, RuntimeState> {
+        self.expire_if_needed(self.state.lock().unwrap())
+    }
+
+    fn wait_state<'a>(
+        &'a self,
+        st: MutexGuard<'a, RuntimeState>,
+        remaining: Duration,
+    ) -> MutexGuard<'a, RuntimeState> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let until_expiry = st
+            .tasks
+            .values()
+            .filter_map(TaskRecord::expires_at_ms)
+            .min()
+            .map(|ms| Duration::from_millis(ms.saturating_sub(now).max(0) as u64));
+        let (guard, _) = self
+            .changed
+            .wait_timeout(st, remaining.min(until_expiry.unwrap_or(remaining)))
+            .unwrap();
+        self.expire_if_needed(guard)
+    }
+
+    fn expire_if_needed<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, RuntimeState>,
+    ) -> MutexGuard<'a, RuntimeState> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut changed = false;
+        for record in st
+            .tasks
+            .values_mut()
+            .filter(|t| t.expires_at_ms().is_some_and(|ms| ms <= now_ms))
+        {
+            let (status, event, reason) = if record.status == AgentTaskStatus::AwaitingApproval {
+                (AgentTaskStatus::Expired, "expired", "approval timed out")
+            } else {
+                (
+                    AgentTaskStatus::TimedOut,
+                    "timed_out",
+                    "task timed out without worker activity",
+                )
+            };
+            record.status = status;
+            record.approval_expires_at_ms = None;
+            record.terminal_reason = Some(reason.into());
+            record.updated_at = now_iso();
+            self.push_event(
+                record,
+                event,
+                "system:timer",
+                Some(status),
+                Some(reason.into()),
+            );
+            changed = true;
+        }
+        if changed {
+            let _ = self.finish(st);
+            return self.state.lock().unwrap();
+        }
+        st
+    }
+
+    fn space_restored(&self, st: &mut RuntimeState, id: &str) {
+        for t in st
+            .tasks
+            .values_mut()
+            .filter(|t| t.space_id == id && !t.archived)
+        {
+            t.updated_at = now_iso();
+            self.push_event(t, "space_restored", "desktop:local", None, None);
+        }
+    }
+
+    fn record_initial_block(&self, t: &mut TaskRecord) {
+        if t.status == AgentTaskStatus::BlockedByDependency {
+            self.push_event(
+                t,
+                "blocked_by_dependency",
+                "system:dependencies",
+                Some(t.status),
+                t.terminal_reason.clone(),
+            );
+        }
+    }
+
+    fn push_event(
+        &self,
+        record: &mut TaskRecord,
+        kind: &str,
+        actor: &str,
+        status: Option<AgentTaskStatus>,
+        detail: Option<String>,
+    ) {
+        record.event_seq += 1;
+        let event = TaskEvent {
+            seq: record.event_seq,
+            ts: now_iso(),
+            kind: kind.to_owned(),
+            actor: actor.to_owned(),
+            status,
+            detail,
+        };
+        record.pending_events.push(event);
+    }
+
+    fn bump_locked(&self, st: &mut RuntimeState) {
+        self.reconcile_dependents_locked(st);
+        let previous = st.change_seq;
+        st.pending.previous_cursor = previous;
+        for task in st
+            .tasks
+            .values_mut()
+            .filter(|t| !t.pending_events.is_empty())
+        {
+            if task.status.is_terminal() {
+                task.host_restarted_stale = false;
+            }
+            if task.direction == TaskDirection::AgentToMuse
+                && let Some(result) = task.latest_result.as_mut()
+            {
+                result.status = task.status;
+            }
+            st.change_seq += 1;
+            task.last_change_seq = st.change_seq;
+            let events = std::mem::take(&mut task.pending_events);
+            let baseline = events
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "claimed" | "worktree_preserved"))
+                .then(|| st.baselines.get(&task.task_id).cloned())
+                .flatten();
+            st.pending.tasks.push((task.clone(), events, baseline));
+        }
+        if previous == st.change_seq {
+            st.change_seq += 1;
+        }
+        self.events_tx.send_replace(st.change_seq);
+        self.changed.notify_all();
+    }
+
+    fn finish_view(
+        &self,
+        mut st: MutexGuard<'_, RuntimeState>,
+        id: &str,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        self.bump_locked(&mut st);
+        let view = status_view_of(
+            &st.tasks[id],
+            &st.tasks,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        self.flush(st)?;
+        Ok(view)
+    }
+
+    fn finish(&self, mut st: MutexGuard<'_, RuntimeState>) -> Result<(), TaskError> {
+        self.bump_locked(&mut st);
+        self.flush(st)
+    }
+
+    // Take exactly this commit's snapshots. Wait for earlier writers only after
+    // releasing state, so callers get their own I/O errors and writes cannot overtake.
+    fn flush(&self, mut st: MutexGuard<'_, RuntimeState>) -> Result<(), TaskError> {
+        let writes = std::mem::take(&mut st.pending);
+        let spaces = writes.spaces.then(|| st.spaces.clone());
+        let index = writes.index.then(|| st.idempotency.clone());
+        let cursor = st.change_seq;
+        drop(st);
+        let result = {
+            let mut writer = self
+                .write_turn
+                .wait_while(self.writer.lock().unwrap(), |last| {
+                    *last != writes.previous_cursor
+                })
+                .unwrap();
+            let mut result = self.store.save_cursor(cursor);
+            for (task, events, baseline) in writes.tasks {
+                let id = &task.task_id;
+                if let Some(base) = baseline {
+                    result = result.and(self.store.save_baseline(id, &base));
+                }
+                if let Some(plan) = &task.plan
+                    && events.iter().any(|e| e.kind.starts_with("plan_"))
+                {
+                    result = result.and(self.store.save_plan(id, plan));
+                }
+                if let Some(res) = &task.latest_result
+                    && events.iter().any(|e| e.status.is_some())
+                {
+                    result = result.and(self.store.save_result(id, res));
+                }
+                result = result.and(self.store.save_task_meta(&task));
+                for event in events {
+                    result = result.and(self.store.append_event(id, &event));
+                }
+            }
+            if let Some(spaces) = spaces {
+                result = result.and(self.store.save_spaces(&spaces));
+            }
+            if let Some(index) = index {
+                result = result.and(self.store.save_idempotency(&index));
+            }
+            *writer = cursor;
+            self.write_turn.notify_all();
+            result
+        };
+        if let Some(cb) = self.on_change.get() {
+            cb();
+        }
+        result.map_err(TaskError::Internal)
+    }
+
+    fn detail_view_of(&self, record: &TaskRecord) -> TaskDetailView {
+        let handoff_dir = self.store.handoff_dir(&record.task_id);
+        let handoff_files = self.store.scan_handoff_files(&record.task_id);
+        let wt_unmerged = record
+            .managed_worktree
+            .as_ref()
+            .is_some_and(git_ops::worktree_has_unmerged_changes);
+        let wt_dir = record
+            .managed_worktree
+            .as_ref()
+            .filter(|w| !w.cleaned)
+            .map(|w| w.worktree_dir.as_path());
+        let disk_usage = self.store.compute_task_disk_usage(&record.task_id, wt_dir);
+        TaskDetailView {
+            task_id: record.task_id.clone(),
+            previous_attempt: record.previous_attempt.clone(),
+            host_restarted_stale: record.host_restarted_stale,
+            direction: record.direction,
+            from: record.effective_from(),
+            to: record.effective_to(),
+            messages: record.messages.clone(),
+            last_change_seq: record.last_change_seq,
+            muse_ack_note: record.muse_ack_note.clone(),
+            muse_acked_at: record.muse_acked_at.clone(),
+            inherited_from_task_id: record.inherited_from_task_id.clone(),
+            space_id: record.space_id.clone(),
+            token_id: record.token_id.clone(),
+            token_label: record.token_label.clone(),
+            spec: record.spec.clone(),
+            spec_hash: record.spec_hash.clone(),
+            status: record.status,
+            workspace_mode: record.workspace_mode,
+            source_cwd: clean_display_path(&record.source_cwd),
+            effective_cwd: clean_display_path(&record.effective_cwd),
+            handoff_dir: clean_display_path(&handoff_dir),
+            handoff_files,
+            worktree_branch: record.managed_worktree.as_ref().map(|w| w.branch.clone()),
+            worktree_merged: record.managed_worktree.as_ref().is_some_and(|w| w.merged),
+            worktree_cleaned: record.managed_worktree.as_ref().is_some_and(|w| w.cleaned),
+            worktree_has_unmerged: wt_unmerged,
+            archived: record.archived,
+            archived_at: record.archived_at.clone(),
+            disk_usage,
+            worker: record.worker.clone(),
+            revision: record.revision,
+            event_seq: record.event_seq,
+            approved_by: record.approved_by.clone(),
+            plan: record.plan.clone(),
+            clarifications: record.clarifications.clone(),
+            revisions: record.revisions.clone(),
+            latest_result: record.latest_result.clone(),
+            terminal_reason: record.terminal_reason.clone(),
+            events: self.store.read_events(&record.task_id),
+            created_at: record.created_at.clone(),
+            updated_at: record.updated_at.clone(),
+        }
+    }
+
+    fn audit_event(
+        &self,
+        client_ip: &str,
+        principal: Option<&AgentPrincipal>,
+        method: &str,
+        endpoint: &str,
+        path: Option<&str>,
+        code: u16,
+        detail: Option<&str>,
+    ) {
+        if let Some(sink) = self.audit.get() {
+            sink.record_task_audit(AuditEntry {
+                ts: now_iso(),
+                client: client_ip.to_owned(),
+                method: method.to_owned(),
+                endpoint: Some(endpoint.to_owned()),
+                authed: principal.is_some(),
+                root: None,
+                path: path.map(str::to_owned),
+                code,
+                bytes: None,
+                search_backend: None,
+                search_ms: None,
+                token_id: principal.map(|p| p.token_id.clone()),
+                token_name: principal.map(|p| p.display_label()),
+                actor: principal.map(|p| format!("muse:{}", p.display_label())),
+                error: (code >= 400).then(|| detail.unwrap_or("error").to_owned()),
+            });
+        }
+    }
+}
+
+fn ensure_worker_owner(record: &TaskRecord, worker_id: &str) -> Result<(), TaskError> {
+    let Some(owner) = record.worker.as_ref() else {
+        return Err(TaskError::Conflict("task has not been claimed".to_owned()));
+    };
+    if owner.worker_id != worker_id {
+        return Err(TaskError::Forbidden(
+            "task is claimed by a different worker".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn approval_view_of(record: &TaskRecord, now_ms: i64) -> TaskApprovalView {
+    let expires_in_sec = record
+        .approval_expires_at_ms
+        .map(|exp| ((exp - now_ms).max(0) / 1000) as u64)
+        .unwrap_or(0);
+    TaskApprovalView {
+        direction: record.direction,
+        from: record.effective_from(),
+        to: record.effective_to(),
+        task_id: record.task_id.clone(),
+        space_id: record.space_id.clone(),
+        title: record.spec.title.clone(),
+        goal: record.spec.goal.clone(),
+        root: record.spec.root.clone(),
+        cwd: record.spec.cwd.clone(),
+        token_id: record.token_id.clone(),
+        token_label: record.token_label.clone(),
+        spec_hash: record.spec_hash.clone(),
+        acceptance_count: record.spec.acceptance_criteria.len(),
+        out_of_scope_count: record.spec.out_of_scope.len(),
+        workspace_mode: record.workspace_mode,
+        require_plan_review: record.spec.require_plan_review,
+        created_at: record.created_at.clone(),
+        expires_in_sec,
+    }
+}
+
+fn status_view_of(
+    record: &TaskRecord,
+    tasks: &HashMap<String, TaskRecord>,
+    now_ms: i64,
+) -> AgentTaskStatusView {
+    let approval_hint = (record.status == AgentTaskStatus::AwaitingApproval).then(|| {
+        let expires_in_sec = record
+            .approval_expires_at_ms
+            .map(|exp| ((exp - now_ms).max(0) / 1000) as u64)
+            .unwrap_or(0);
+        TaskApprovalHint {
+            task_id: record.task_id.clone(),
+            spec_hash: record.spec_hash.clone(),
+            expires_in_sec,
+        }
+    });
+    let pending_question = record
+        .clarifications
+        .iter()
+        .rev()
+        .find(|q| q.answer.is_none())
+        .cloned();
+    let drift_warnings = record
+        .latest_result
+        .as_ref()
+        .map(|r| r.git_evidence.drift_warnings.clone())
+        .unwrap_or_default();
+    let depends_on = record
+        .spec
+        .depends_on
+        .iter()
+        .filter(|id| {
+            tasks
+                .get(*id)
+                .is_some_and(|t| t.visible_for(&record.token_id))
+        })
+        .cloned()
+        .collect();
+    AgentTaskStatusView {
+        task_id: record.task_id.clone(),
+        previous_attempt: record.previous_attempt.clone(),
+        host_restarted_stale: record.host_restarted_stale,
+        direction: record.direction,
+        from: record.effective_from(),
+        to: record.effective_to(),
+        messages: record.messages.clone(),
+        last_change_seq: record.last_change_seq,
+        muse_ack_note: record.muse_ack_note.clone(),
+        muse_acked_at: record.muse_acked_at.clone(),
+        inherited_from_task_id: record.inherited_from_task_id.clone(),
+        depends_on,
+        space_id: record.space_id.clone(),
+        status: record.status,
+        spec_hash: record.spec_hash.clone(),
+        workspace_mode: record.workspace_mode,
+        revision: record.revision,
+        max_revisions: record.spec.max_revisions,
+        event_seq: record.event_seq,
+        worker: record.worker.clone(),
+        approval_hint,
+        submitted_plan: record.plan.clone(),
+        pending_question,
+        latest_revision_feedback: record.revisions.last().cloned(),
+        drift_warnings,
+        terminal_reason: record.terminal_reason.clone(),
+        updated_at: record.updated_at.clone(),
+    }
+}
+
+fn is_ephemeral_probe_client(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "probe"
+            | "ping"
+            | "check"
+            | "healthcheck"
+            | "health-check"
+            | "smoke"
+            | "curl"
+            | "wget"
+            | "python"
+            | "python-requests"
+            | "node"
+            | "test"
+            | "test-client"
+    ) || lower.ends_with("-probe")
+        || lower.ends_with("_probe")
+        || lower.ends_with("-check")
+        || lower.ends_with("_check")
+        || lower.ends_with("-healthcheck")
+        || lower.contains("config-check")
+}
+
+fn build_boundary_notice(
+    effective_cwd: &Path,
+    handoff_dir: &Path,
+    spec: &super::model::TaskSpec,
+) -> String {
+    let mut lines = vec![
+        format!(
+            "REMOTE TASK BOUNDARY: Make code changes strictly inside `{}`.",
+            effective_cwd.display()
+        ),
+        format!(
+            "HANDOFF ARTIFACTS: Write non-code deliverables (reports, screenshots, logs, summaries) into `{}` so the code repository stays clean.",
+            handoff_dir.display()
+        ),
+        "Do NOT read or modify user credentials (~/.ssh, ~/.muse-bridge, browser profiles) or .git/hooks / .git/config.".to_owned(),
+    ];
+    if !spec.scope_paths.is_empty() {
+        lines.push(format!(
+            "Allowed scope_paths: {}",
+            spec.scope_paths.join(", ")
+        ));
+    }
+    if !spec.out_of_scope.is_empty() {
+        lines.push(format!("Out of scope: {}", spec.out_of_scope.join("; ")));
+    }
+    if spec.require_plan_review {
+        lines.push(
+            "PLAN-FIRST GATE: Inspect code only, then call muselink_submit_plan and wait for approval before editing files."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
+fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_owned();
+    }
+    raw.into_owned()
+}
+
+fn short_id() -> String {
+    token::generate().chars().take(12).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::process::Command;
+
+    use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+    use crate::core::agent_tokens::AgentTokenScopes;
+    use crate::profile::{ProfileKind, RuntimeProfile};
+
+    fn run_git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn setup_test_env(
+        inbox_mode: AgentTaskInboxMode,
+    ) -> (PathBuf, PathBuf, Arc<AgentTaskRuntime>, AgentPrincipal) {
+        let base = std::env::temp_dir().join(format!("muselink-at-test-{}", token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let project_dir = root_dir.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        run_git(&project_dir, &["init"]);
+        run_git(
+            &project_dir,
+            &["config", "user.email", "test@muselink.local"],
+        );
+        run_git(&project_dir, &["config", "user.name", "MuseLink Test"]);
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(project_dir.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(project_dir.join("README.md"), "# Demo\n").unwrap();
+        run_git(&project_dir, &["add", "."]);
+        run_git(&project_dir, &["commit", "-m", "initial commit"]);
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none(), "access open failed: {err:?}");
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::ManagedWorktree,
+            inbox_mode,
+            access,
+        );
+        let principal = AgentPrincipal {
+            token_id: "tok_test_1".to_owned(),
+            muse_name: Some("Landou".to_owned()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_test…1234".to_owned(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: inbox_mode,
+            roots: None,
+        };
+        (base, project_dir, rt, principal)
+    }
+
+    fn sample_req(idem: &str, mode: Option<WorkspaceMode>) -> AgentTaskSubmitRequest {
+        AgentTaskSubmitRequest {
+            title: "Add helper function".to_owned(),
+            goal: "Implement greeting helper in src/app.rs".to_owned(),
+            root: "work".to_owned(),
+            cwd: "repo".to_owned(),
+            acceptance_criteria: vec!["src/app.rs contains greet()".to_owned()],
+            out_of_scope: vec!["Do not touch README.md".to_owned()],
+            scope_paths: vec!["src".to_owned()],
+            context_refs: vec!["src/app.rs".to_owned()],
+            instructions: Some("Keep changes minimal".to_owned()),
+            require_plan_review: true,
+            workspace_mode: mode,
+            space: Some("Submachine".to_owned()),
+            parent_task_id: None,
+            depends_on: Vec::new(),
+            timeout_sec: Some(600),
+            max_revisions: Some(2),
+            idempotency_key: idem.to_owned(),
+        }
+    }
+
+    #[test]
+    fn full_lifecycle_worktree_plan_clarify_drift_and_revision_escalation() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+
+        // 1. Submit task -> awaits approval & invisible to MCP.
+        let (code, view) = rt
+            .submit_task(&principal, sample_req("idem-1", None), "127.0.0.1")
+            .unwrap();
+        assert_eq!(code, 202);
+        assert_eq!(view.status, AgentTaskStatus::AwaitingApproval);
+        assert!(rt.list_tasks_for_mcp(None, None).is_empty());
+
+        // Idempotent duplicate returns same task_id.
+        let (_, dup) = rt
+            .submit_task(&principal, sample_req("idem-1", None), "127.0.0.1")
+            .unwrap();
+        assert_eq!(dup.task_id, view.task_id);
+
+        // 2. Approve -> visible in MCP inbox.
+        let approved = rt
+            .decide_approval(&view.task_id, true, "desktop:local", None)
+            .unwrap();
+        assert_eq!(approved.status, AgentTaskStatus::Queued);
+        assert_eq!(rt.list_tasks_for_mcp(None, None).len(), 1);
+
+        // 3. CAS claim: first succeeds, second conflicts.
+        let w1 = WorkerIdentity {
+            worker_kind: "antigravity".to_owned(),
+            worker_id: "agy-1".to_owned(),
+            worker_name: Some("Antigravity".to_owned()),
+            worker_session_id: Some("conv-1".to_owned()),
+            external_ref: None,
+            identity_verified: true,
+            identity_source: "spoofed".to_owned(),
+        };
+        let snap_queued = rt.snapshot();
+        assert_eq!(snap_queued.queued_count, 1);
+        assert_eq!(rt.attention_counts(), (1, 0));
+        let claimed = rt.claim_task(&view.task_id, w1, None).unwrap();
+        assert_eq!(claimed.status, AgentTaskStatus::Planning);
+        let claimed_detail = rt.get_task_detail(&view.task_id).unwrap();
+        let claimed_worker = claimed_detail.worker.unwrap();
+        assert!(!claimed_worker.identity_verified);
+        assert_eq!(claimed_worker.identity_source, "self_reported");
+        assert_eq!(claimed.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert_ne!(PathBuf::from(&claimed.effective_cwd), project_dir);
+        assert!(
+            PathBuf::from(&claimed.effective_cwd)
+                .join("src/app.rs")
+                .exists()
+        );
+
+        let w2 = WorkerIdentity {
+            worker_kind: "orca".to_owned(),
+            worker_id: "orca-bot-2".to_owned(),
+            worker_name: None,
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".to_owned(),
+        };
+        assert!(matches!(
+            rt.claim_task(&view.task_id, w2, None),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // 4. Plan-first submit & approve.
+        let plan_view = rt
+            .submit_plan(
+                &view.task_id,
+                "agy-1",
+                PlanSubmitInput {
+                    summary: "Add greet() to src/app.rs".to_owned(),
+                    files_to_touch: vec!["src/app.rs".to_owned()],
+                    risks: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(plan_view.status, AgentTaskStatus::AwaitingPlanReview);
+
+        let running_view = rt
+            .reply_task(
+                Some(&principal.token_id),
+                "muse:Landou",
+                &view.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::ApprovePlan,
+                    message: Some("LGTM".to_owned()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(running_view.status, AgentTaskStatus::Running);
+
+        // 5. Clarification pause & answer (verify recommended_index promotes option to index 0).
+        let asked = rt
+            .ask_clarification(
+                &view.task_id,
+                "agy-1",
+                "Should greet return String?",
+                vec!["No".to_owned(), "   ".to_owned(), "Yes".to_owned()],
+                Some(2),
+            )
+            .unwrap();
+        assert_eq!(asked.status, AgentTaskStatus::NeedsInput);
+        let pq = asked
+            .pending_question
+            .as_ref()
+            .expect("pending question should exist");
+        assert_eq!(pq.options, vec!["Yes".to_owned(), "No".to_owned()]);
+        assert_eq!(pq.recommended_index, Some(0));
+
+        let answered = rt
+            .reply_task(
+                Some(&principal.token_id),
+                "muse:Landou",
+                &view.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Answer,
+                    message: Some("Yes, return String".to_owned()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(answered.status, AgentTaskStatus::Running);
+
+        // 6. Modify files inside isolated worktree (including an out-of-scope & sensitive path to test drift detection).
+        let wt_cwd = PathBuf::from(&claimed.effective_cwd);
+        std::fs::write(
+            wt_cwd.join("src/app.rs"),
+            "fn main() {}\npub fn greet() -> String { \"hi\".into() }\n",
+        )
+        .unwrap();
+        std::fs::write(wt_cwd.join("README.md"), "# Touched out of scope\n").unwrap();
+        std::fs::create_dir_all(wt_cwd.join(".github")).unwrap();
+        std::fs::write(wt_cwd.join(".github/ci.yml"), "name: test\n").unwrap();
+
+        let result = rt
+            .submit_result(
+                &view.task_id,
+                "agy-1",
+                ResultSubmitInput {
+                    summary: "Implemented greet()".to_owned(),
+                    checklist: vec![ChecklistItem {
+                        criterion: "src/app.rs contains greet()".to_owned(),
+                        status: super::super::model::ChecklistStatus::Passed,
+                        evidence: "Added pub fn greet()".to_owned(),
+                    }],
+                    verification_runs: vec![VerificationRun {
+                        command: "cargo test".to_owned(),
+                        exit_code: 0,
+                        summary: "ok".to_owned(),
+                    }],
+                    external_ref: None,
+                    self_reported_usage: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(result.status, AgentTaskStatus::AwaitingReview);
+        assert!(result.git_evidence.git_available);
+        assert!(
+            result
+                .git_evidence
+                .task_changed_files
+                .iter()
+                .any(|f| f == "src/app.rs")
+        );
+        assert!(
+            result
+                .git_evidence
+                .out_of_scope_paths_touched
+                .iter()
+                .any(|f| f == "README.md")
+        );
+        assert!(
+            result
+                .git_evidence
+                .sensitive_paths_touched
+                .iter()
+                .any(|f| f == ".github/ci.yml")
+        );
+        assert!(!result.git_evidence.drift_warnings.is_empty());
+
+        // Primary repo stayed untouched!
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("README.md")).unwrap(),
+            "# Demo\n"
+        );
+
+        // 7. Request revisions until max_revisions (2) triggers escalation.
+        let rev2 = rt
+            .reply_task(
+                Some(&principal.token_id),
+                "muse:Landou",
+                &view.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("Revert README.md".to_owned()),
+                    failed_criteria: vec!["Do not touch README.md".to_owned()],
+                },
+            )
+            .unwrap();
+        assert_eq!(rev2.status, AgentTaskStatus::Running);
+        assert_eq!(rev2.revision, 2);
+
+        rt.submit_result(
+            &view.task_id,
+            "agy-1",
+            ResultSubmitInput {
+                summary: "Second attempt".to_owned(),
+                checklist: vec![],
+                verification_runs: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+
+        let escalated = rt
+            .reply_task(
+                Some(&principal.token_id),
+                "muse:Landou",
+                &view.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("Still failing".to_owned()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(escalated.status, AgentTaskStatus::EscalatedToUser);
+
+        // 8. Discard worktree cleans up directory and branch.
+        rt.discard_worktree(&view.task_id).unwrap();
+        assert!(!wt_cwd.exists());
+
+        // 9. Uncommitted worktree changes auto-commit safely on merge_worktree.
+        let mut req2 = sample_req("auto-commit-merge-1", Some(WorkspaceMode::ManagedWorktree));
+        req2.require_plan_review = false;
+        let (_, view2) = rt.submit_task(&principal, req2, "127.0.0.1").unwrap();
+        rt.decide_approval(&view2.task_id, true, "desktop:local", None)
+            .unwrap();
+        let w_merge = worker();
+        let w_merge_id = w_merge.worker_id.clone();
+        let claimed2 = rt.claim_task(&view2.task_id, w_merge, None).unwrap();
+        let wt2_cwd = PathBuf::from(&claimed2.effective_cwd);
+        std::fs::write(wt2_cwd.join("hello.txt"), "hello auto-merge\n").unwrap();
+        rt.submit_result(
+            &view2.task_id,
+            &w_merge_id,
+            ResultSubmitInput {
+                summary: "Added hello.txt without committing".to_owned(),
+                checklist: vec![],
+                verification_runs: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            Some(&principal.token_id),
+            "muse:Landou",
+            &view2.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        rt.merge_worktree(&view2.task_id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("hello.txt"))
+                .unwrap()
+                .trim(),
+            "hello auto-merge"
+        );
+        rt.discard_worktree(&view2.task_id).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn token_revoke_cancels_active_tasks_and_notify_direct_queues_immediately() {
+        let (base, _, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        let (_, view) = rt
+            .submit_task(
+                &principal,
+                sample_req("idem-direct", Some(WorkspaceMode::Inplace)),
+                "127.0.0.1",
+            )
+            .unwrap();
+        assert_eq!(view.status, AgentTaskStatus::Queued);
+        assert_eq!(rt.list_tasks_for_mcp(None, None).len(), 1);
+
+        let cancelled = rt.revoke_token_tasks(&principal.token_id, "emergency disable");
+        assert_eq!(cancelled, 1);
+
+        let after = rt
+            .get_status_for(&principal.token_id, &view.task_id)
+            .unwrap();
+        assert_eq!(after.status, AgentTaskStatus::Cancelled);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handoff_files_archive_restore_and_unmerged_guard_work() {
+        let (base, _, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        let (_, view) = rt
+            .submit_task(&principal, sample_req("idem-handoff", None), "127.0.0.1")
+            .unwrap();
+        let worker = WorkerIdentity {
+            worker_kind: "antigravity".to_owned(),
+            worker_id: "agy-h1".to_owned(),
+            worker_name: Some("Antigravity".to_owned()),
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".to_owned(),
+        };
+        let claimed = rt.claim_task(&view.task_id, worker, None).unwrap();
+        // Active task cannot be archived or deleted.
+        assert!(matches!(
+            rt.set_task_archived(&view.task_id, true),
+            Err(TaskError::Conflict(_))
+        ));
+        assert!(matches!(
+            rt.delete_task_to_trash(&view.task_id, true, true),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // Write handoff deliverable and an unmerged code edit in the isolated worktree.
+        let handoff_dir = PathBuf::from(&claimed.handoff_dir);
+        std::fs::write(handoff_dir.join("report.md"), "# QA Report\nAll passed.\n").unwrap();
+        std::fs::write(
+            PathBuf::from(&claimed.effective_cwd).join("src/app.rs"),
+            "fn main() { println!(\"changed\"); }\n",
+        )
+        .unwrap();
+
+        let res = rt
+            .submit_result(
+                &view.task_id,
+                "agy-h1",
+                ResultSubmitInput {
+                    summary: "Done with report".to_owned(),
+                    checklist: vec![],
+                    verification_runs: vec![],
+                    external_ref: None,
+                    self_reported_usage: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(res.handoff_files.len(), 1);
+        assert_eq!(res.handoff_files[0].rel_path, "report.md");
+
+        // Muse token can read handoff file; path traversal is rejected.
+        let (bytes, digest) = rt
+            .read_handoff_file_for(&principal.token_id, &view.task_id, "report.md")
+            .unwrap();
+        assert_eq!(bytes, b"# QA Report\nAll passed.\n");
+        assert!(digest.starts_with("sha256-"));
+        assert!(
+            rt.read_handoff_file_for(&principal.token_id, &view.task_id, "../meta.json")
+                .is_err()
+        );
+
+        // Verify inline handoff preview and per-file diff collection.
+        let preview = rt.preview_handoff_file(&view.task_id, "report.md").unwrap();
+        assert_eq!(preview.kind, "markdown");
+        assert_eq!(preview.text.as_deref(), Some("# QA Report\nAll passed.\n"));
+        let diffs = rt.get_task_file_diffs(&view.task_id).unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "src/app.rs");
+        assert!(diffs[0].additions >= 1);
+        assert!(diffs[0].patch.contains("println!"));
+
+        // Update space context and verify persistence.
+        let updated_space = rt
+            .update_space(&view.space_id, None, Some("Always run cargo test"))
+            .unwrap();
+        assert_eq!(
+            updated_space.description.as_deref(),
+            Some("Always run cargo test")
+        );
+
+        // Accept -> terminal -> archive & restore.
+        rt.reply_task(
+            Some(&principal.token_id),
+            "muse:Landou",
+            &view.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        let archived = rt.set_task_archived(&view.task_id, true).unwrap();
+        assert!(archived.archived);
+        assert!(archived.worktree_has_unmerged);
+
+        // Deleting without forcing unmerged worktree is blocked fail-safe.
+        assert!(matches!(
+            rt.delete_task_to_trash(&view.task_id, true, false),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // Verify unmerged patch export captures the diff cleanly.
+        let wt_state = {
+            let st = rt.state.lock().unwrap();
+            st.tasks
+                .get(&view.task_id)
+                .unwrap()
+                .managed_worktree
+                .clone()
+                .unwrap()
+        };
+        let patch = git_ops::export_unmerged_patch(&wt_state).unwrap();
+        assert!(patch.contains("println!"));
+
+        let restored = rt.set_task_archived(&view.task_id, false).unwrap();
+        assert!(!restored.archived);
+
+        rt.discard_worktree(&view.task_id).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn space_archive_pending_task_archive_and_single_task_restore_work() {
+        let (base, _, rt, principal) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+
+        let custom = rt.create_space("Release", Some("v0.7 context")).unwrap();
+        let mut req1 = sample_req("idem-sp-1", Some(WorkspaceMode::Inplace));
+        req1.space = Some(custom.space_id.clone());
+        let mut req2 = sample_req("idem-sp-2", Some(WorkspaceMode::Inplace));
+        req2.space = Some(custom.space_id.clone());
+
+        let (_, t1) = rt.submit_task(&principal, req1, "127.0.0.1").unwrap();
+        let (_, t2) = rt.submit_task(&principal, req2, "127.0.0.1").unwrap();
+        assert_eq!(t1.status, AgentTaskStatus::AwaitingApproval);
+
+        // Hover-archiving an AwaitingApproval task succeeds and can be undone cleanly.
+        let t1_arch = rt.set_task_archived(&t1.task_id, true).unwrap();
+        assert!(t1_arch.archived);
+        assert_eq!(rt.snapshot().archived_tasks_count, 1);
+        let t1_restored = rt.set_task_archived(&t1.task_id, false).unwrap();
+        assert!(!t1_restored.archived);
+        assert_eq!(rt.snapshot().archived_tasks_count, 0);
+
+        // Archiving default space is rejected.
+        assert!(matches!(
+            rt.set_space_archived(DEFAULT_SPACE_ID, true),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // Archiving custom space hides both tasks from active counts and reports archived stats.
+        let archived_sp = rt.set_space_archived(&custom.space_id, true).unwrap();
+        assert!(archived_sp.archived);
+        let snap = rt.snapshot();
+        assert_eq!(snap.archived_spaces_count, 1);
+        assert_eq!(snap.archived_tasks_count, 2);
+        assert_eq!(snap.active_count, 0);
+
+        // Restoring a single task from an archived space auto-unarchives the space
+        // while keeping sibling space-archived tasks individually archived.
+        let single_restored = rt.set_task_archived(&t1.task_id, false).unwrap();
+        assert!(!single_restored.archived);
+        let snap_after = rt.snapshot();
+        assert_eq!(snap_after.archived_spaces_count, 0);
+        assert_eq!(snap_after.archived_tasks_count, 1);
+        let t2_after = rt.get_task_detail(&t2.task_id).unwrap();
+        assert!(t2_after.archived);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn worker() -> WorkerIdentity {
+        WorkerIdentity {
+            worker_id: "worker-1".into(),
+            worker_kind: "test".into(),
+            worker_name: Some("Worker".into()),
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: true,
+            identity_source: "spoof".into(),
+        }
+    }
+    fn post(
+        rt: &AgentTaskRuntime,
+        p: &AgentPrincipal,
+        key: &str,
+        deps: &[&str],
+    ) -> AgentTaskStatusView {
+        let mut req = sample_req(key, Some(WorkspaceMode::ManagedWorktree));
+        req.require_plan_review = false;
+        req.max_revisions = Some(1);
+        req.depends_on = deps.iter().map(|s| s.to_string()).collect();
+        rt.submit_task(p, req, "local").unwrap().1
+    }
+    fn result_input() -> ResultSubmitInput {
+        ResultSubmitInput {
+            summary: "Reviewed output".into(),
+            checklist: vec![],
+            verification_runs: vec![],
+            external_ref: None,
+            self_reported_usage: None,
+        }
+    }
+    fn reply(action: AgentTaskReplyAction) -> AgentTaskReplyRequest {
+        AgentTaskReplyRequest {
+            action,
+            message: Some("Review note".into()),
+            failed_criteria: vec![],
+        }
+    }
+
+    #[test]
+    fn legacy_record_infers_endpoints_and_restart_preserves_cursor() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let v = post(&rt, &p, "legacy", &[]);
+        let mut data = serde_json::to_value(&rt.state.lock().unwrap().tasks[&v.task_id]).unwrap();
+        for key in [
+            "direction",
+            "from",
+            "to",
+            "messages",
+            "last_change_seq",
+            "previous_attempt",
+            "host_restarted_stale",
+            "muse_ack_note",
+            "muse_acked_at",
+            "inherited_from_task_id",
+        ] {
+            data.as_object_mut().unwrap().remove(key);
+        }
+        let mut old: TaskRecord = serde_json::from_value(data).unwrap();
+        assert_eq!(old.direction, TaskDirection::MuseToAgent);
+        assert!(old.messages.is_empty());
+        assert_eq!(old.last_change_seq, 0);
+        assert!(old.previous_attempt.is_none());
+        assert!(!old.host_restarted_stale);
+        assert!(
+            matches!(old.effective_from(),TaskEndpoint::Muse{token_id,label} if token_id==p.token_id && label==p.display_label())
+        );
+        assert!(matches!(
+            old.effective_to(),
+            TaskEndpoint::Agent {
+                worker_id: None,
+                ..
+            }
+        ));
+        old.worker = Some(worker());
+        assert!(
+            matches!(old.effective_to(),TaskEndpoint::Agent{worker_id:Some(id),..} if id=="worker-1")
+        );
+        let rt2 = AgentTaskRuntime::new(
+            &base.join("home"),
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            rt.access.clone(),
+        );
+        assert_eq!(
+            rt2.get_status_for(&p.token_id, &v.task_id)
+                .unwrap()
+                .last_change_seq,
+            v.last_change_seq
+        );
+        let next = post(&rt2, &p, "next", &[]);
+        assert!(next.last_change_seq > v.last_change_seq);
+        let page = rt2
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(page["next_since_seq"], v.last_change_seq);
+        assert_eq!(page["cursor"], next.last_change_seq);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn dependency_cycles_and_cross_token_edges_are_invalid() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "a", &[]);
+        let b = post(&rt, &p, "b", &[&a.task_id]);
+        let mut other = p.clone();
+        other.token_id = "other".into();
+        let mut req = sample_req("other", None);
+        req.depends_on = vec![a.task_id.clone()];
+        assert!(
+            matches!(rt.submit_task(&other,req,"local"),Err(TaskError::Invalid(s)) if s=="unknown dependency")
+        );
+        let st = rt.state.lock().unwrap();
+        for dep in [&a.task_id, &b.task_id] {
+            assert!(
+                matches!(st.validate_dependencies(&a.task_id,&p.token_id,std::slice::from_ref(dep)),Err(TaskError::Invalid(s)) if s=="dependency cycle detected")
+            );
+        }
+        drop(st);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn managed_child_inherits_reviewed_commit_and_dirty_parent_falls_back() {
+        use AgentTaskStatus::*;
+        let (base, project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "a", &[]);
+        let b = post(&rt, &p, "b", &[&a.task_id]);
+        assert_eq!(b.status, WaitingDependencies);
+        assert!(
+            matches!(rt.claim_task(&b.task_id,worker(),None),Err(TaskError::Conflict(s)) if s=="task is waiting for upstream dependencies")
+        );
+        let claim = rt.claim_task(&a.task_id, worker(), None).unwrap();
+        let wt = Path::new(&claim.effective_cwd);
+        assert_eq!(claim.workspace_mode, WorkspaceMode::ManagedWorktree);
+        std::fs::write(wt.join("src/upstream.rs"), "pub const VALUE:u8=7;").unwrap();
+        run_git(wt, &["add", "src/upstream.rs"]);
+        run_git(wt, &["commit", "-m", "upstream fixture"]);
+        std::fs::write(
+            Path::new(&claim.handoff_dir).join("notes.md"),
+            "upstream notes",
+        )
+        .unwrap();
+        rt.submit_result(&a.task_id, "worker-1", result_input())
+            .unwrap();
+        rt.reply_task(
+            Some(&p.token_id),
+            "muse",
+            &a.task_id,
+            reply(AgentTaskReplyAction::Accept),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_status_for(&p.token_id, &b.task_id).unwrap().status,
+            Queued
+        );
+        let child = rt.claim_task(&b.task_id, worker(), None).unwrap();
+        assert_eq!(child.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert_eq!(child.upstream_contexts.len(), 1);
+        assert_eq!(
+            child.upstream_contexts[0].handoff_files[0].rel_path,
+            "notes.md"
+        );
+        assert!(child.boundary_notice.contains("Reviewed output"));
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&child.effective_cwd).join("src/upstream.rs"))
+                .unwrap(),
+            "pub const VALUE:u8=7;"
+        );
+        assert!(!project.join("src/upstream.rs").exists());
+        let view = rt.get_task_detail(&b.task_id).unwrap();
+        assert_eq!(view.inherited_from_task_id.as_ref(), Some(&a.task_id));
+        assert!(
+            view.events
+                .iter()
+                .any(|e| e.kind == "dependencies_satisfied")
+        );
+        std::fs::write(wt.join("uncommitted"), "dirty").unwrap();
+        let c = post(&rt, &p, "c", &[&a.task_id]);
+        let fallback = rt.claim_task(&c.task_id, worker(), None).unwrap();
+        assert!(fallback.boundary_notice.contains("uncommitted"));
+        assert_eq!(fallback.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert!(
+            !Path::new(&fallback.effective_cwd)
+                .join("src/upstream.rs")
+                .exists()
+        );
+        assert!(
+            rt.get_task_detail(&c.task_id)
+                .unwrap()
+                .inherited_from_task_id
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn dependency_failures_cascade_through_approval_and_manual_unblock() {
+        use AgentTaskStatus::*;
+        for cause in [
+            Denied,
+            Cancelled,
+            EscalatedToUser,
+            Expired,
+            Failed,
+            TimedOut,
+        ] {
+            let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+            let a = post(&rt, &p, "a", &[]);
+            assert!(matches!(
+                rt.reply_task(
+                    None,
+                    "local",
+                    &a.task_id,
+                    reply(AgentTaskReplyAction::Comment)
+                ),
+                Err(TaskError::Conflict(_))
+            ));
+            assert!(matches!(
+                rt.get_task_for_mcp(&a.task_id),
+                Err(TaskError::NotFound)
+            ));
+            assert!(matches!(
+                rt.wait_for_change(None, &a.task_id, 0, 0),
+                Err(TaskError::NotFound)
+            ));
+            let b = post(&rt, &p, "b", &[&a.task_id]);
+            assert_eq!(b.depends_on, vec![a.task_id.clone()]);
+            assert_eq!(
+                rt.get_status_for(&p.token_id, &b.task_id)
+                    .unwrap()
+                    .depends_on,
+                vec![a.task_id.clone()]
+            );
+            let c = post(&rt, &p, "c", &[&b.task_id]);
+            for id in [&b.task_id, &c.task_id] {
+                assert_eq!(
+                    rt.decide_approval(id, true, "desktop", None)
+                        .unwrap()
+                        .status,
+                    WaitingDependencies
+                );
+            }
+            match cause {
+                Denied => {
+                    rt.decide_approval(&a.task_id, false, "desktop", None)
+                        .unwrap();
+                }
+                Cancelled => {
+                    rt.cancel_task(None, "desktop", &a.task_id, None).unwrap();
+                }
+                EscalatedToUser => {
+                    rt.decide_approval(&a.task_id, true, "desktop", None)
+                        .unwrap();
+                    rt.claim_task(&a.task_id, worker(), None).unwrap();
+                    rt.submit_result(&a.task_id, "worker-1", result_input())
+                        .unwrap();
+                    rt.reply_task(
+                        None,
+                        "desktop",
+                        &a.task_id,
+                        reply(AgentTaskReplyAction::RequestRevision),
+                    )
+                    .unwrap();
+                }
+                Expired => {
+                    rt.state
+                        .lock()
+                        .unwrap()
+                        .tasks
+                        .get_mut(&a.task_id)
+                        .unwrap()
+                        .approval_expires_at_ms = Some(0);
+                }
+                Failed | TimedOut => {
+                    let mut st = rt.state.lock().unwrap();
+                    let task = st.tasks.get_mut(&a.task_id).unwrap();
+                    task.status = cause;
+                    rt.push_event(task, "failure", "test", Some(cause), None);
+                    rt.finish(st).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                rt.get_status_for(&p.token_id, &a.task_id).unwrap().status,
+                cause
+            );
+            for id in [&b.task_id, &c.task_id] {
+                let detail = rt.get_task_detail(id).unwrap();
+                assert_eq!(detail.status, BlockedByDependency);
+                assert!(
+                    detail
+                        .events
+                        .iter()
+                        .any(|e| e.kind == "blocked_by_dependency")
+                );
+                assert!(
+                    matches!(rt.claim_task(id,worker(),None),Err(TaskError::Conflict(s)) if s=="task is blocked by failed upstream dependency")
+                );
+            }
+            let unblocked = rt.unblock_task(&b.task_id, "desktop").unwrap();
+            assert_eq!(unblocked.status, Queued);
+            assert!(
+                unblocked
+                    .events
+                    .iter()
+                    .any(|e| e.kind == "dependency_unblocked")
+            );
+            assert_eq!(
+                rt.get_status_for(&p.token_id, &c.task_id).unwrap().status,
+                BlockedByDependency
+            );
+            assert!(rt.unblock_task(&b.task_id, "desktop").is_err());
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    #[test]
+    fn message_retention_roles_and_worker_ownership() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "a", &[]);
+        rt.claim_task(&a.task_id, worker(), None).unwrap();
+        assert!(matches!(
+            rt.post_worker_update(&a.task_id, "wrong", "test", TaskMessageKind::Note),
+            Err(TaskError::Forbidden(_))
+        ));
+        let first = rt
+            .reply_task(
+                None,
+                "desktop",
+                &a.task_id,
+                reply(AgentTaskReplyAction::Comment),
+            )
+            .unwrap();
+        assert_eq!(first.messages[0].sender_role, MessageSenderRole::User);
+        let mut t = rt.state.lock().unwrap().tasks[&a.task_id].clone();
+        for i in 0..101 {
+            rt.message(
+                &mut t,
+                MessageSenderRole::Agent,
+                "worker",
+                TaskMessageKind::Note,
+                i.to_string(),
+            )
+            .unwrap();
+        }
+        assert_eq!(t.messages.len(), 100);
+        assert_eq!(t.messages[0].body, "1");
+        let v = rt
+            .post_worker_update(
+                &a.task_id,
+                "worker-1",
+                &"测".repeat(4100),
+                TaskMessageKind::Note,
+            )
+            .unwrap();
+        assert_eq!(v.messages.last().unwrap().body.chars().count(), 4000);
+        assert_eq!(v.messages.last().unwrap().seq, v.event_seq);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn concurrent_messages_persist_in_event_order_and_revocation_cannot_be_unblocked() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let root = post(&rt, &p, "root", &[]);
+        let child = post(&rt, &p, "child", &[&root.task_id]);
+        let leaf = post(&rt, &p, "leaf", &[&child.task_id]);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    rt.reply_task(
+                        None,
+                        "desktop",
+                        &root.task_id,
+                        reply(AgentTaskReplyAction::Comment),
+                    )
+                    .unwrap()
+                });
+            }
+        });
+        let events = rt.store.read_events(&root.task_id);
+        assert_eq!(events.len(), 9);
+        assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
+        let (_, on_disk, _, _) = rt.store.load_all();
+        assert_eq!(on_disk[&root.task_id].messages.len(), 8);
+        assert_eq!(rt.revoke_token_tasks(&p.token_id, "disabled"), 3);
+        for id in [&child.task_id, &leaf.task_id] {
+            let view = rt.get_task_detail(id).unwrap();
+            assert_eq!(view.status, AgentTaskStatus::Cancelled);
+            assert!(
+                view.events
+                    .iter()
+                    .any(|e| e.kind == "blocked_by_dependency")
+            );
+            assert!(rt.unblock_task(id, "desktop").is_err());
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn archived_space_is_hidden_until_restoration_advances_feed() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "archive", &[]);
+        rt.set_space_archived(&a.space_id, true).unwrap();
+        assert!(rt.get_task_for_mcp(&a.task_id).is_err());
+        let q = TaskQuery::default();
+        let hidden = rt.inspect_tasks(&p.token_id, &q, true).unwrap();
+        assert_eq!(hidden["has_updates"], false);
+        let all = rt
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    include_archived: true,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(all["total"], 1);
+        rt.set_space_archived(&a.space_id, false).unwrap();
+        let page = rt
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    since_seq: hidden["cursor"].as_u64().unwrap(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(page["items"][0]["task_id"], a.task_id);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn running_task_timeout_cascades_and_never_expires_awaiting_muse_ack() {
+        use AgentTaskStatus::*;
+        use serde_json::json;
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let issued = rt
+            .access
+            .create_agent_token(
+                crate::core::agent_tokens::AgentTokenDraft {
+                    note: "Inbox".into(),
+                    scopes: AgentTokenScopes {
+                        agent_tasks: true,
+                        exec: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let request = || {
+            serde_json::from_value(
+                json!({"worker_kind":"test","worker_id":"local","title":"report",
+            "summary":"ready","target_token_id":issued.token.id}),
+            )
+            .unwrap()
+        };
+        let inbox = rt.handoff_to_muse(request()).unwrap();
+        let id = inbox["task_id"].as_str().unwrap();
+        let root = post(&rt, &p, "root", &[]);
+        let child = post(&rt, &p, "downstream", &[&root.task_id]);
+        rt.claim_task(&root.task_id, worker(), None).unwrap();
+        rt.set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+        let pending = rt.handoff_to_muse(request()).unwrap();
+        let pending_id = pending["task_id"].as_str().unwrap();
+        {
+            let mut st = rt.state.lock().unwrap();
+            let old = "2000-01-01T00:00:00Z";
+            for t in st.tasks.values_mut() {
+                t.updated_at = old.into();
+            }
+            st.tasks.get_mut(pending_id).unwrap().approval_expires_at_ms = Some(0);
+            let mut sample = st.tasks[&root.task_id].clone();
+            for state in [
+                Queued,
+                AwaitingMuseAck,
+                WaitingDependencies,
+                BlockedByDependency,
+                AwaitingPlanReview,
+                NeedsInput,
+                AwaitingReview,
+            ] {
+                sample.status = state;
+                assert!(sample.expires_at_ms().is_none(), "{state:?}");
+            }
+            for state in [Claimed, Planning, Running] {
+                sample.status = state;
+                assert!(sample.expires_at_ms().unwrap() < chrono::Utc::now().timestamp_millis());
+            }
+            sample.updated_at = "not RFC3339".into();
+            assert!(sample.expires_at_ms().is_none());
+        }
+        let timed = rt.get_task_detail(&root.task_id).unwrap();
+        assert_eq!(timed.status, TimedOut);
+        assert_eq!(
+            timed.terminal_reason.as_deref(),
+            Some("task timed out without worker activity")
+        );
+        assert!(timed.events.iter().any(|e| e.kind == "timed_out"));
+        assert_eq!(
+            rt.get_task_detail(&child.task_id).unwrap().status,
+            BlockedByDependency
+        );
+        assert_eq!(
+            rt.get_status_for(&issued.token.id, id).unwrap().status,
+            AwaitingMuseAck
+        );
+        assert_eq!(rt.get_task_detail(pending_id).unwrap().status, Expired);
+        assert!(matches!(
+            rt.get_result_for(&issued.token.id, pending_id),
+            Err(TaskError::NotFound)
+        ));
+        assert!(
+            rt.post_worker_update(&root.task_id, "worker-1", "late", TaskMessageKind::Progress)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn restart_marks_active_running_tasks_stale_and_clears_on_activity_or_requeue() {
+        use AgentTaskStatus::*;
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "active", &[]);
+        let claim = rt.claim_task(&a.task_id, worker(), None).unwrap();
+        let before = rt.get_status_for(&p.token_id, &a.task_id).unwrap();
+        let reload = || {
+            AgentTaskRuntime::new(
+                &base.join("home"),
+                true,
+                WorkspaceMode::ManagedWorktree,
+                AgentTaskInboxMode::NotifyDirect,
+                rt.access.clone(),
+            )
+        };
+        let resumed = reload();
+        let detail = resumed.get_task_detail(&a.task_id).unwrap();
+        assert_eq!(detail.status, Running);
+        assert!(detail.host_restarted_stale);
+        assert!(detail.last_change_seq > before.last_change_seq);
+        assert_eq!(detail.effective_cwd, claim.effective_cwd);
+        assert_eq!(
+            detail.events.last().unwrap().kind,
+            "host_restarted_while_active"
+        );
+        let snap_stale = resumed.snapshot();
+        assert_eq!(snap_stale.needs_attention_count, 1);
+        assert_eq!(snap_stale.stale_count, 1);
+        assert_eq!(snap_stale.queued_count, 0);
+        assert_eq!(snap_stale.in_progress_count, 0);
+        assert_eq!(resumed.attention_counts().1, 1);
+        let query = TaskQuery {
+            since_seq: before.last_change_seq,
+            needs_attention: true,
+            ..Default::default()
+        };
+        let feed = resumed.inspect_tasks(&p.token_id, &query, true).unwrap();
+        assert_eq!(feed["needs_attention_count"], 1);
+        assert_eq!(feed["items"][0]["host_restarted_stale"], true);
+        assert!(
+            feed["items"][0]["available_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "requeue")
+        );
+        assert_eq!(
+            reload().get_task_detail(&a.task_id).unwrap().event_seq,
+            detail.event_seq
+        );
+        let active = resumed
+            .post_worker_update(
+                &a.task_id,
+                "worker-1",
+                "connected",
+                TaskMessageKind::Progress,
+            )
+            .unwrap();
+        assert!(!active.host_restarted_stale);
+        let snap_running = resumed.snapshot();
+        assert_eq!(snap_running.needs_attention_count, 0);
+        assert_eq!(snap_running.stale_count, 0);
+        assert_eq!(snap_running.queued_count, 0);
+        assert_eq!(snap_running.in_progress_count, 1);
+        let restarted = reload();
+        assert!(
+            restarted
+                .get_status_for(&p.token_id, &a.task_id)
+                .unwrap()
+                .host_restarted_stale
+        );
+        let queued = restarted
+            .reply_task(
+                None,
+                "desktop:local",
+                &a.task_id,
+                reply(AgentTaskReplyAction::Requeue),
+            )
+            .unwrap();
+        assert!(!queued.host_restarted_stale);
+        assert_eq!(queued.status, Queued);
+        let snap_requeued = restarted.snapshot();
+        assert_eq!(snap_requeued.needs_attention_count, 0);
+        assert_eq!(snap_requeued.stale_count, 0);
+        assert_eq!(snap_requeued.queued_count, 1);
+        assert_eq!(snap_requeued.in_progress_count, 0);
+        let next = reload();
+        let mut second = worker();
+        second.worker_id = "second".into();
+        let reclaimed = next.claim_task(&a.task_id, second, None).unwrap();
+        assert_eq!(reclaimed.effective_cwd, claim.effective_cwd);
+        assert!(
+            reclaimed.messages.iter().any(|m| m.body == "connected"),
+            "reclaimed payload must carry prior task messages for context handoff"
+        );
+        assert!(
+            reclaimed
+                .boundary_notice
+                .contains("Review bundled messages")
+        );
+        assert_eq!(
+            reclaimed.previous_attempt.unwrap().released_by,
+            "desktop:local"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn scope_gate_display_path_and_mcp_telemetry_work() {
+        assert_eq!(
+            clean_display_path(Path::new(r"\\?\C:\Users\demo\repo")),
+            r"C:\Users\demo\repo"
+        );
+        assert_eq!(
+            clean_display_path(Path::new(r"\\?\UNC\server\share\proj")),
+            r"\\server\share\proj"
+        );
+
+        let (base, _, rt, mut principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        assert!(rt.available_for(&principal));
+        principal.scopes.agent_tasks = false;
+        assert!(!rt.available_for(&principal));
+
+        rt.record_mcp_auth_failure();
+        let snap_err = rt.snapshot();
+        assert!(snap_err.mcp_last_auth_error_at.is_some());
+        assert!(snap_err.mcp_last_seen_at.is_none());
+
+        rt.record_mcp_activity(Some("Codex CLI"));
+        let snap_ok = rt.snapshot();
+        assert_eq!(snap_ok.mcp_last_client.as_deref(), Some("Codex CLI"));
+        assert!(snap_ok.mcp_last_seen_at.is_some());
+        assert!(snap_ok.mcp_last_auth_error_at.is_none());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn timed_out_task_can_requeue_and_poll_filters_messages() {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "Timed out recovery", &[]);
+        let w1 = worker();
+        let w1_id = w1.worker_id.clone();
+        let first = rt.claim_task(&a.task_id, w1, None).unwrap();
+        rt.post_worker_update(&a.task_id, &w1_id, "msg-one", TaskMessageKind::Progress)
+            .unwrap();
+        let after_first = rt.get_status_for(&p.token_id, &a.task_id).unwrap();
+        let first_seq = after_first.event_seq;
+        rt.post_worker_update(&a.task_id, &w1_id, "msg-two", TaskMessageKind::Progress)
+            .unwrap();
+
+        // Incremental poll with since_event only returns newer messages.
+        let delta = rt
+            .wait_for_change(Some(&p.token_id), &a.task_id, first_seq, 0)
+            .unwrap();
+        assert_eq!(delta.messages.len(), 1);
+        assert_eq!(delta.messages[0].body, "msg-two");
+
+        // Force timeout, then verify requeue recovers the task cleanly.
+        {
+            let mut st = rt.state.lock().unwrap();
+            let rec = st.tasks.get_mut(&a.task_id).unwrap();
+            rec.status = AgentTaskStatus::TimedOut;
+            rec.terminal_reason = Some("task timed out without worker activity".into());
+        }
+        let requeued = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &a.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Requeue,
+                    message: Some("previous agent hit quota limit".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(requeued.status, AgentTaskStatus::Queued);
+        assert!(requeued.terminal_reason.is_none());
+        let mut second = worker();
+        second.worker_id = "w2".into();
+        let resumed = rt.claim_task(&a.task_id, second, None).unwrap();
+        assert_eq!(resumed.effective_cwd, first.effective_cwd);
+        assert_eq!(resumed.messages.len(), 2);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn upstream_requeue_and_completion_automatically_unblocks_dependents() {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "Upstream A", &[]);
+        let b = post(&rt, &p, "Downstream B", &[&a.task_id]);
+        let c = post(&rt, &p, "Downstream C", &[&b.task_id]);
+        assert_eq!(b.status, AgentTaskStatus::WaitingDependencies);
+        assert_eq!(c.status, AgentTaskStatus::WaitingDependencies);
+
+        let w1 = worker();
+        let _claim_a = rt.claim_task(&a.task_id, w1, None).unwrap();
+
+        // Force A to fail and reconcile so B and C cascade to BlockedByDependency.
+        {
+            let mut st = rt.state.lock().unwrap();
+            let rec = st.tasks.get_mut(&a.task_id).unwrap();
+            rec.status = AgentTaskStatus::Failed;
+            rec.terminal_reason = Some("worker crashed".into());
+            rt.push_event(
+                rec,
+                "failed",
+                "system:test",
+                Some(AgentTaskStatus::Failed),
+                None,
+            );
+            rt.reconcile_dependents_locked(&mut st);
+        }
+        assert_eq!(
+            rt.get_task_detail(&b.task_id).unwrap().status,
+            AgentTaskStatus::BlockedByDependency
+        );
+        assert_eq!(
+            rt.get_task_detail(&c.task_id).unwrap().status,
+            AgentTaskStatus::BlockedByDependency
+        );
+
+        // Requeue A for another agent -> B and C automatically recover to WaitingDependencies.
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &a.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("retry with another agent".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&b.task_id).unwrap().status,
+            AgentTaskStatus::WaitingDependencies
+        );
+        assert_eq!(
+            rt.get_task_detail(&c.task_id).unwrap().status,
+            AgentTaskStatus::WaitingDependencies
+        );
+
+        // Second agent completes A and user accepts -> B automatically unlocks to Queued.
+        let mut w2 = worker();
+        w2.worker_id = "worker-2".into();
+        let _claim_a2 = rt.claim_task(&a.task_id, w2, None).unwrap();
+        rt.submit_result(
+            &a.task_id,
+            "worker-2",
+            ResultSubmitInput {
+                summary: "fixed".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &a.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&b.task_id).unwrap().status,
+            AgentTaskStatus::Queued
+        );
+        assert_eq!(
+            rt.get_task_detail(&c.task_id).unwrap().status,
+            AgentTaskStatus::WaitingDependencies
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn requeued_approved_plan_resumes_running_escalated_grants_revision_and_closes_pending_question()
+     {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let req = AgentTaskSubmitRequest {
+            title: "Plan and revision handoff".into(),
+            goal: "Verify handoff preserves approved plan, clears stale questions, and grants revision on escalation recovery".into(),
+            root: "work".into(),
+            cwd: ".".into(),
+            acceptance_criteria: vec!["passes".into()],
+            out_of_scope: vec!["do not touch unrelated files".into()],
+            scope_paths: vec![],
+            context_refs: vec![],
+            instructions: None,
+            require_plan_review: true,
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            space: None,
+            parent_task_id: None,
+            depends_on: vec![],
+            timeout_sec: Some(600),
+            max_revisions: Some(1),
+            idempotency_key: "plan-handoff-1".into(),
+        };
+        let (_, submitted) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        let tid = submitted.task_id.clone();
+
+        // 1. Worker 1 claims -> Planning, submits plan, user approves -> Running.
+        let mut w1 = worker();
+        w1.worker_id = "worker-1".into();
+        let c1 = rt.claim_task(&tid, w1, None).unwrap();
+        assert_eq!(c1.status, AgentTaskStatus::Planning);
+        rt.submit_plan(
+            &tid,
+            "worker-1",
+            PlanSubmitInput {
+                summary: "Implement cleanly".into(),
+                files_to_touch: vec![],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &tid,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // 2. Worker 1 asks a clarification question -> NeedsInput, then user hands off via Requeue.
+        rt.ask_clarification(
+            &tid,
+            "worker-1",
+            "Which port should we bind?",
+            vec!["18796".to_owned(), "8080".to_owned()],
+            Some(99),
+        )
+        .unwrap();
+        let detail_with_oob_rec = rt.get_task_detail(&tid).unwrap();
+        assert_eq!(
+            detail_with_oob_rec.clarifications[0].options,
+            vec!["18796".to_owned(), "8080".to_owned()]
+        );
+        assert_eq!(
+            detail_with_oob_rec.clarifications[0].recommended_index,
+            None
+        );
+        let feed_before = rt
+            .inspect_tasks(&p.token_id, &TaskQuery::default(), false)
+            .unwrap();
+        assert!(feed_before["tasks"][0]["pending_question"].is_object());
+
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &tid,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("worker-1 ran out of quota".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // Stale pending_question is no longer exposed and unanswered clarification was closed.
+        let feed_after = rt
+            .inspect_tasks(&p.token_id, &TaskQuery::default(), false)
+            .unwrap();
+        assert!(feed_after["tasks"][0]["pending_question"].is_null());
+        let detail_after_requeue = rt.get_task_detail(&tid).unwrap();
+        assert_eq!(
+            detail_after_requeue.clarifications[0]
+                .answered_by
+                .as_deref(),
+            Some("system:handoff")
+        );
+
+        // 3. Worker 2 claims -> directly enters Running because plan was already approved.
+        let mut w2 = worker();
+        w2.worker_id = "worker-2".into();
+        let c2 = rt.claim_task(&tid, w2, None).unwrap();
+        assert_eq!(c2.status, AgentTaskStatus::Running);
+
+        // 4. Worker 2 submits result -> user requests revision -> hits max_revisions (1) -> EscalatedToUser.
+        rt.submit_result(
+            &tid,
+            "worker-2",
+            ResultSubmitInput {
+                summary: "first attempt".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        let esc = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &tid,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("needs polish".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(esc.status, AgentTaskStatus::EscalatedToUser);
+
+        // 5. User requeues from EscalatedToUser -> grants +1 revision allowance so Worker 3 gets a real revision round.
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &tid,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("try another agent after escalation".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        let mut w3 = worker();
+        w3.worker_id = "worker-3".into();
+        let c3 = rt.claim_task(&tid, w3, None).unwrap();
+        assert_eq!(c3.status, AgentTaskStatus::Running);
+        assert_eq!(c3.max_revisions, 2);
+
+        rt.submit_result(
+            &tid,
+            "worker-3",
+            ResultSubmitInput {
+                summary: "second attempt".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        let rev = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &tid,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("one more tweak".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(rev.status, AgentTaskStatus::Running);
+        assert_eq!(rev.revision, 2);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn handoff_to_muse_copies_binary_source_path_and_claim_bundles_previous_context() {
+        use super::handoff::HandoffRequest;
+        use crate::core::agent_tokens::AgentTokenDraft;
+        let (base, project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let issued = rt
+            .access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Landou".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+                    roots: None,
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let target_id = issued.token.id.clone();
+
+        // 1. Reverse handoff with a binary PNG file via `source_path` inside the authorized project dir.
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let src_png = project.join("screenshot.png");
+        std::fs::write(&src_png, &png_bytes).unwrap();
+
+        let req: HandoffRequest = serde_json::from_value(serde_json::json!({
+            "worker_kind": "codex",
+            "worker_id": "w-img",
+            "target_token_id": target_id,
+            "title": "Share screenshot with Muse",
+            "summary": "Attached preview PNG via local source_path",
+            "artifacts": [
+                { "rel_path": "preview.png", "source_path": src_png.to_string_lossy() }
+            ]
+        }))
+        .unwrap();
+        let receipt = rt.handoff_to_muse(req).unwrap();
+        let hid = receipt["task_id"].as_str().unwrap().to_owned();
+        let (read_bytes, _) = rt
+            .read_handoff_file_for(&target_id, &hid, "preview.png")
+            .unwrap();
+        assert_eq!(read_bytes, png_bytes);
+
+        // Reject relative source_path and conflicting content+source_path.
+        let bad_req: HandoffRequest = serde_json::from_value(serde_json::json!({
+            "worker_kind": "codex",
+            "worker_id": "w-img",
+            "target_token_id": target_id,
+            "title": "Bad source path",
+            "summary": "Should reject relative path",
+            "artifacts": [
+                { "rel_path": "a.png", "source_path": "relative/a.png" }
+            ]
+        }))
+        .unwrap();
+        assert!(rt.handoff_to_muse(bad_req).is_err());
+
+        let conflict_req: HandoffRequest = serde_json::from_value(serde_json::json!({
+            "worker_kind": "codex",
+            "worker_id": "w-img",
+            "target_token_id": target_id,
+            "title": "Conflicting artifact fields",
+            "summary": "Should reject both content and source_path",
+            "artifacts": [
+                { "rel_path": "a.txt", "content": "hi", "source_path": src_png.to_string_lossy() }
+            ]
+        }))
+        .unwrap();
+        assert!(rt.handoff_to_muse(conflict_req).is_err());
+
+        // 2. Claim payload after requeue includes existing_handoff_files and previous_result_summary.
+        let task = post(&rt, &p, "Carry handoff files across agents", &[]);
+        let mut w1 = worker();
+        w1.worker_id = "w-first".into();
+        let c1 = rt.claim_task(&task.task_id, w1, None).unwrap();
+        std::fs::write(
+            PathBuf::from(&c1.handoff_dir).join("notes.md"),
+            "prior notes",
+        )
+        .unwrap();
+        rt.submit_result(
+            &task.task_id,
+            "w-first",
+            ResultSubmitInput {
+                summary: "Completed phase 1, tests still pending".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.requeue_task_with_progress(
+            &task.task_id,
+            "desktop:local",
+            "switching to second agent",
+            Some("UI done, please finish unit tests"),
+        )
+        .unwrap();
+        let mut w2 = worker();
+        w2.worker_id = "w-second".into();
+        let c2 = rt.claim_task(&task.task_id, w2, None).unwrap();
+        assert_eq!(
+            c2.previous_attempt
+                .as_ref()
+                .and_then(|pa| pa.progress_summary.as_deref()),
+            Some("UI done, please finish unit tests")
+        );
+        assert_eq!(
+            c2.previous_result_summary.as_deref(),
+            Some("Completed phase 1, tests still pending")
+        );
+        assert!(
+            c2.existing_handoff_files
+                .iter()
+                .any(|f| f.rel_path == "notes.md")
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

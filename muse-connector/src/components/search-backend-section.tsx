@@ -440,7 +440,7 @@ export default function SearchBackendSection({
 
       <Dialog open={guideOpen} onOpenChange={setGuideOpen}>
         <DialogContent
-          className="gap-4 sm:max-w-[680px]"
+          className="max-w-2xl gap-4"
           onOpenAutoFocus={event => {
             event.preventDefault();
             closeGuideButton.current?.focus();

@@ -6,6 +6,7 @@ export interface ConnectorCapabilities {
   read: boolean;
   write: boolean;
   exec: boolean;
+  agent_tasks?: boolean;
 }
 
 export function formatTokenLabel(token: Pick<AgentTokenView, "muse_name" | "note" | "token_hint">) {
@@ -17,13 +18,34 @@ export function formatTokenLabel(token: Pick<AgentTokenView, "muse_name" | "note
   return token.token_hint;
 }
 
-export function tokenCapabilities(token: AgentTokenView): ConnectorCapabilities {
+export function tokenCapabilities(token: AgentTokenView, agentTasksEnabled = false): ConnectorCapabilities {
   return {
     search: token.effective_search,
     read: token.effective_read,
     write: token.effective_write,
     exec: token.effective_exec,
+    agent_tasks: Boolean(agentTasksEnabled && token.effective_agent_tasks),
   };
+}
+
+export function collabBriefSyncedKey(profile: string) {
+  return `muselink:collab-brief-synced:${profile}`;
+}
+
+export function markCollabBriefSynced(profile: string) {
+  try {
+    localStorage.setItem(collabBriefSyncedKey(profile), "1");
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+export function isCollabBriefSynced(profile: string): boolean {
+  try {
+    return localStorage.getItem(collabBriefSyncedKey(profile)) === "1";
+  } catch {
+    return false;
+  }
 }
 
 export const accessOperations = ["search", "read", "write"] as const;
@@ -241,6 +263,11 @@ export function connectorBrief(
     if (caps.exec) {
       lines.push(`- POST /agent/v1/exec는 허용된 프로젝트 하위 폴더 내에서 명령을 실행합니다(디스크나 시스템 루트 직하 실행 불가). 사용자가 구체적인 디렉터리를 지정하지 않았고 사용 가능한 별칭이 exec_cwd_required_roots(예: drive-c, root)뿐이라면 빈 cwd("")를 보내지 말고 먼저 GET /agent/v1/locations/desktop이나 GET /agent/v1/list로 구체적인 하위 폴더를 선택한 뒤 cwd에 전달하세요. {"root":"alias","cwd":"프로젝트 폴더 상대 경로","mode":"direct","program":"git","args":["status"],"reason":"실행 목적 요약"} 형식을 우선 사용하세요. direct 모드의 program에는 경로 구분자(/, \\, :)가 없는 프로그램 이름만 지정할 수 있으며, 경로가 포함된 실행 파일·셸 파이프라인·스크립트가 필요하면 mode를 ${shellModesHint} 중 하나로 지정하고 "command"를 전달하세요. 작업 시간 제한은 선택 필드 "timeout_sec"(기본 60초, 최대 300초)으로 조정할 수 있습니다. 명령은 기본적으로 ${osDisplayName} 쓰기 제한 샌드박스에서 실행되며, 일반 단일 프로세스 명령에 적합합니다. Playwright·Puppeteer·Electron 등 외부 드라이버나 하위 프로세스를 띄우는 멀티 프로세스 도구(또는 작업 공간 밖 쓰기가 필요한 작업)는 샌드박스에서 권한 거부로 차단될 수 있으므로, 샌드박스에서 반복 재시도하지 말고 "unsandboxed":true를 전달해 승인 후 비샌드박스 모드로 실행하세요. 빠르고 자동 허용되는 명령은 HTTP 200을 즉시 반환합니다. 시간이 오래 걸리거나 승인이 필요한 작업은 job_id, status("running" 또는 "awaiting_approval"), retry_after_ms와 함께 HTTP 202를 반환합니다. status가 "awaiting_approval" 또는 "running"인 동안에는 멈춰서 채팅 답변을 기다리지 마세요. 승인 요청은 대상 기기 또는 페어링된 원격 승인 콘솔에 자동으로 표시됩니다(180초 제한). status가 종료 상태("completed", "failed", "timed_out", "cancelled", "denied", "expired")가 될 때까지 GET /agent/v1/exec/<job_id>?wait_ms=20000을 즉시 반복 폴링하세요. 제가 승인/거부하거나 작업이 끝나면 엔드포인트가 즉시 응답합니다. status가 "expired" 또는 "denied"이면 자동 재시도하지 말고 그 사실을 명확히 보고하세요. 폴링은 "awaiting_approval" 최대 연속 12회, "running" 최대 연속 18회까지 시도하고, 그래도 끝나지 않으면 job_id와 현재 status를 보고한 뒤 POST /agent/v1/exec/<job_id>/cancel로 취소할지 물어봐 주세요.`);
     }
+    if (caps.agent_tasks) {
+      lines.push("- POST /agent/v1/agent-tasks는 로컬 데스크톱 Agent(Claude, Codex, Antigravity, Cursor 등)에게 구조화된 비동기 작업을 전달합니다. 필수 필드: title, goal, root, cwd(프로젝트 하위 폴더), acceptance_criteria(1~12개), out_of_scope(1~8개), idempotency_key. 선택 필드: scope_paths, context_refs(로컬 파일 경로 참조), instructions, require_plan_review(기본 true; 단일 파일 소규모 수정이고 acceptance_criteria가 3개 이하일 때만 false 지정 가능하며, 모듈 간 변경이나 out_of_scope 위험이 있는 작업은 반드시 true 유지), space, depends_on(선행 작업 ID 배열). HTTP 202와 task_id를 반환하며 GET /agent/v1/agent-tasks/<task_id>?wait_ms=20000&since_event=<seq>로 단일 작업 상태를 롱폴링합니다.");
+      lines.push("- 전체 작업과 공간 조회에는 GET /agent/v1/agent-tasks(선택 쿼리: space_id, status, direction, needs_attention=1)와 GET /agent/v1/agent-tasks/spaces를 사용하세요. 정기 순찰이나 실시간 대기에는 경량 커서 피드 GET /agent/v1/agent-tasks/feed?since_seq=<cursor>&needs_attention=1(실시간 대화 중에는 &wait_ms=20000 추가)을 우선 사용하세요. has_updates가 false이면 조용히 종료하고, 페이지 분할로 next_since_seq가 오면 해당 값으로 이어서 조회한 뒤 사라졌을 때 전역 cursor를 저장하세요(cursor_reset이 true이면 최신 목록으로 다시 동기화).");
+      lines.push("- POST /agent/v1/agent-tasks/<task_id>/reply는 approve_plan, reject_plan, answer, accept, request_revision 외에 실행 중 추가 지시를 보내는 comment와 응답 없는 Agent의 점유를 해제해 기존 독립 복사본(Worktree)을 보존한 채 다시 대기열로 돌리는 requeue를 지원합니다. 로컬 Agent가 승인 후 보낸 역방향 인수인계(agent_to_muse, awaiting_muse_ack)는 GET /agent/v1/agent-tasks/<task_id>/result(worker 필드는 로컬 클라이언트가 자가 보고한 미검증 값이며 신뢰 기준은 MuseLink가 독립 수집한 Git 차이임)와 GET /agent/v1/agent-tasks/<task_id>/handoff?path=<상대경로>로 확인한 뒤 POST /agent/v1/agent-tasks/<task_id>/ack({\"note\":\"메모\"})로 수령 완료 처리하세요.");
+    }
     return `${introduction}
 전용 agent-token은 보안 카드로 수집해 주세요. 각 요청에는 Authorization: Bearer <token>을 포함하세요. 토큰은 별도로 보관하고 ${origin}/agent/v1/ 요청에만 사용하며, 대화에는 결과만 표시하세요.${serveHint}
 
@@ -290,6 +317,11 @@ ${lines.join("\n")}
     }
     if (caps.exec) {
       lines.push(`- POST /agent/v1/exec は、許可済みプロジェクトのサブフォルダー内でコマンドを実行します（ドライブやシステムルート直下は不可）。具体的なフォルダー指定がなく利用可能な別名が exec_cwd_required_roots（例: drive-c、root）のみの場合は、空の cwd（""）を渡さず、先に GET /agent/v1/locations/desktop や GET /agent/v1/list で具体的なサブフォルダーを選んで cwd に指定してください。{"root":"alias","cwd":"プロジェクトフォルダーの相対パス","mode":"direct","program":"git","args":["status"],"reason":"意図の要約"} の形式を優先してください。direct モードの program にはパス区切り（/、\\、:）を含まないコマンド名のみ指定できます。パス付きの実行ファイルやシェルのパイプライン・スクリプトが必要な場合は、program/args の代わりに mode を ${shellModesHint} にして "command" を渡してください。実行タイムアウトは任意の "timeout_sec"（既定 60 秒、最大 300 秒）で指定できます。コマンドは既定で ${osDisplayName} の書き込み制限付きサンドボックス内で実行され、通常の単一プロセス向けです。Playwright・Puppeteer・Electron など外部ドライバーや子プロセスを起動するマルチプロセスツール（または作業ディレクトリ外への書き込みが必要な処理）はサンドボックスで拒否されることがあるため、サンドボックス内で繰り返し再試行せず、"unsandboxed":true を指定して承認後にサンドボックス外で実行してください。高速で自動許可されるコマンドは HTTP 200 を直接返します。長時間かかるジョブや承認が必要なジョブは、job_id、status（"running" または "awaiting_approval"）、retry_after_ms とともに HTTP 202 を返します。status が "awaiting_approval" または "running" の間は、止まってチャットでの私の返信を待たないでください。承認要求は対象端末またはペアリング済みのリモート承認コンソールへ自動で届きます（180 秒でタイムアウト）。status が終端状態（"completed"、"failed"、"timed_out"、"cancelled"、"denied"、"expired"）になるまで、GET /agent/v1/exec/<job_id>?wait_ms=20000 をすぐにポーリングし続けてください。私が承認または拒否するか、ジョブが終われば、エンドポイントは即座に返ります。status が "expired" または "denied" になった場合は、自動で再試行せず、その旨を明確に報告してください。ポーリングの上限は "awaiting_approval" で連続 12 回、"running" で連続 18 回までとし、それでも終わらない場合は job_id と現在の status を報告し、POST /agent/v1/exec/<job_id>/cancel で中止するか尋ねてください。`);
+    }
+    if (caps.agent_tasks) {
+      lines.push("- POST /agent/v1/agent-tasks は、ローカルのデスクトップ Agent（Claude、Codex、Antigravity、Cursor など）へ構造化された非同期タスクを依頼します。必須フィールド: title、goal、root、cwd（プロジェクトサブフォルダー）、acceptance_criteria（1〜12 件）、out_of_scope（1〜8 件）、idempotency_key。任意: scope_paths、context_refs（ローカル相対ファイルパス）、instructions、require_plan_review（既定 true。単一ファイルの小規模修正かつ acceptance_criteria が 3 件以下の場合のみ false を指定可、モジュール横断や out_of_scope リスクがある場合は必ず true を維持）、space、depends_on（先行タスク ID の配列）。HTTP 202 と task_id を返し、単一タスクの待機には GET /agent/v1/agent-tasks/<task_id>?wait_ms=20000&since_event=<seq> を使います。");
+      lines.push("- タスク一覧とスペース確認には GET /agent/v1/agent-tasks（任意クエリ: space_id、status、direction、needs_attention=1）と GET /agent/v1/agent-tasks/spaces を使います。定期巡回や待機には軽量カーソルフィード GET /agent/v1/agent-tasks/feed?since_seq=<cursor>&needs_attention=1（対話中は &wait_ms=20000 を併用）を優先してください。has_updates が false なら静かに終了し、next_since_seq が返った場合はそれで続きを読み、消えたら全体の cursor を保存します（cursor_reset が true の場合は最新状態で再同期してください）。");
+      lines.push("- POST /agent/v1/agent-tasks/<task_id>/reply は approve_plan、reject_plan、answer、accept、request_revision に加え、進行中の補足指示を送る comment と、応答のない Agent の占有を解除して独立コピー（Worktree）を保ったまま再取得待ちへ戻す requeue に対応しています。承認後にローカル Agent から届いた逆方向引き継ぎ（agent_to_muse、awaiting_muse_ack）は GET /agent/v1/agent-tasks/<task_id>/result（worker 情報はローカルクライアントの自己申告・未検証であり、検収の根拠は MuseLink が独立収集した Git 差分とします）および GET /agent/v1/agent-tasks/<task_id>/handoff?path=<相対パス> で確認し、POST /agent/v1/agent-tasks/<task_id>/ack（{\"note\":\"メモ\"}）で受領完了してください。");
     }
     return `${introduction}
 専用の agent-token はセキュリティカードで収集してください。各リクエストには Authorization: Bearer <token> を送ってください。トークンは別々に保管し、${origin}/agent/v1/ へのリクエストにだけ使ってください。会話には結果だけを表示してください。${serveHint}
@@ -341,6 +373,11 @@ This connector serves only “${deviceName}”. Ask me which device to use if I 
     if (caps.exec) {
       lines.push(`- POST /agent/v1/exec runs a command inside an authorized project subfolder (never a bare drive or filesystem root). If I did not name a specific folder and the authorized aliases are drive/system roots listed in exec_cwd_required_roots (e.g., drive-c or root), do NOT pass an empty cwd ("")—first pick a concrete subfolder via GET /agent/v1/locations/desktop or GET /agent/v1/list and pass that in cwd. Prefer {"root":"alias","cwd":"relative project folder","mode":"direct","program":"git","args":["status"],"reason":"brief intent"}. In direct mode, "program" accepts only a bare executable name (no /, \\, or : path separators); for path-qualified executables, shell pipelines, or scripts, set mode to ${shellModesHint} and pass "command" instead of program/args. Optional "timeout_sec" sets the per-job timeout (default 60s, max 300s). Commands run inside a ${osDisplayName} write-restricted sandbox by default, which suits ordinary single-process commands; multi-process runtimes that spawn external drivers/subprocesses (such as Playwright, Puppeteer, or Electron) or tasks needing writes outside the workspace may fail with access denied inside the sandbox—do not retry them repeatedly in sandbox mode; pass "unsandboxed":true to request approval for unsandboxed execution instead. Fast auto-allowed commands return HTTP 200 directly; long-running or approval-required jobs return HTTP 202 with job_id, status ("running" or "awaiting_approval"), and retry_after_ms. When status is "awaiting_approval" or "running", do NOT stop and wait for me to reply in chat—the approval prompt is delivered automatically to the target host or my paired remote approval console (180s timeout). Immediately keep polling GET /agent/v1/exec/<job_id>?wait_ms=20000 until status reaches a terminal state ("completed", "failed", "timed_out", "cancelled", "denied", or "expired"). The endpoint returns immediately once I approve/deny or the job finishes. If status becomes "expired" or "denied", report it clearly instead of retrying automatically. Cap polling at 12 consecutive calls for "awaiting_approval" and 18 consecutive calls for "running"; if still unfinished, report the job_id and current status and ask whether to cancel via POST /agent/v1/exec/<job_id>/cancel.`);
     }
+    if (caps.agent_tasks) {
+      lines.push("- POST /agent/v1/agent-tasks dispatches a structured async task to a local desktop Agent (Claude, Codex, Antigravity, Cursor, etc.) connected via local MCP. Required fields: title, goal, root, cwd (project subfolder), acceptance_criteria (1-12 items), out_of_scope (1-8 items), idempotency_key. Optional: scope_paths, context_refs (relative local file paths—pass paths rather than remembered code), instructions, require_plan_review (default true; set false only for small single-file edits with <= 3 acceptance criteria, and keep true for cross-module work or tasks with out_of_scope risk), space, depends_on (upstream task IDs). Returns HTTP 202 with task_id; long-poll a single task via GET /agent/v1/agent-tasks/<task_id>?wait_ms=20000&since_event=<seq>.");
+      lines.push("- Use GET /agent/v1/agent-tasks (optional query: space_id, status, direction, needs_attention=1) and GET /agent/v1/agent-tasks/spaces to inspect all tasks and spaces. For scheduled checks or live waiting, prefer the lightweight cursor feed GET /agent/v1/agent-tasks/feed?since_seq=<cursor>&needs_attention=1 (add &wait_ms=20000 during active chat). Exit silently when has_updates is false; if next_since_seq is returned for pagination, resume with it until omitted, then persist the global cursor (resync if cursor_reset is true).");
+      lines.push("- POST /agent/v1/agent-tasks/<task_id>/reply supports \"approve_plan\", \"reject_plan\", \"answer\", \"accept\", \"request_revision\", plus \"comment\" (mid-run steering without changing status) and \"requeue\" (release a stalled or rate-limited worker while preserving its isolated worktree for another Agent). For user-approved reverse handoffs from a local Agent (direction \"agent_to_muse\", status \"awaiting_muse_ack\"), inspect GET /agent/v1/agent-tasks/<task_id>/result (note: worker identity is self-reported and unverified; rely on MuseLink's independently collected Git diff as source of truth) and GET /agent/v1/agent-tasks/<task_id>/handoff?path=<rel>, then confirm receipt with POST /agent/v1/agent-tasks/<task_id>/ack ({\"note\":\"optional note\"}).");
+    }
     return `${introduction}
 Use a security card to collect the dedicated agent-token. Send Authorization: Bearer <token> on each request. Store it separately and use it only for requests to ${origin}/agent/v1/. Show only the results in the conversation.${serveHint}
 
@@ -389,6 +426,11 @@ Once setup is complete, first call POST /agent/v1/client/identity to sync your c
   }
   if (caps.exec) {
     lines.push(`- POST /agent/v1/exec 在已授权的具体项目子目录内执行命令（不可直接传磁盘或系统根目录）。若我未指定具体目录而可用别名仅为 exec_cwd_required_roots 中的磁盘或系统根（如 drive-c、root），切勿传空 cwd（""），请先通过 GET /agent/v1/locations/desktop 或 GET /agent/v1/list 选定一个具体子文件夹再填入 cwd。优先使用直调模式：{"root":"目录别名","cwd":"项目相对路径","mode":"direct","program":"git","args":["status"],"reason":"简要意图"}。直调模式的 program 仅接受裸程序名（不可含 /、\\、: 等路径符号）；若需调用带路径的可执行文件、管道或脚本，请把 mode 设为 ${shellModesHint} 并传 "command"。可通过可选字段 "timeout_sec" 设置单次作业超时（默认 60 秒，最高 300 秒）。命令默认运行在 ${osDisplayName} 写受限沙箱中，适合常规单进程命令；若需运行会拉起外部驱动/子进程的多进程工具（如 Playwright、Puppeteer、Electron 等）或需写入工作区外目录，沙箱可能返回权限拒绝，请勿在沙箱中反复重试，直接传 "unsandboxed":true 申请人工确认后以非沙箱模式执行。快速且免审批的命令会直接返回 HTTP 200 与完整输出；耗时或需人工审批的任务返回 HTTP 202（含 job_id、status 为 "running" 或 "awaiting_approval"、retry_after_ms）。若状态为 "awaiting_approval" 或 "running"，不要中断当前工作流或停下来等我在聊天里回复——审批请求会自动推送至本机弹窗或我已配对的远程审批控制台（统一 180 秒 / 3 分钟有效），请直接持续轮询 GET /agent/v1/exec/<job_id>?wait_ms=20000 直到进入终态（"completed"、"failed"、"timed_out"、"cancelled"、"denied"、"expired"）；我一旦点允许/拒绝或任务结束，该接口会立刻返回，无需我回聊天报备。若状态变为 "expired"（审批超时）或 "denied"（已拒绝），请直接告知我，不要自动重试。轮询请设上限："awaiting_approval" 最多连续 12 次，"running" 最多连续 18 次；达到上限仍未结束时，汇报 job_id 与当前状态，并询问是否通过 POST /agent/v1/exec/<job_id>/cancel 中止。`);
+  }
+  if (caps.agent_tasks) {
+    lines.push("- POST /agent/v1/agent-tasks 向已接入本机 MCP 的桌面 Agent（Claude、Codex、Antigravity、Cursor 等）派发结构化异步任务。必填字段：title、goal、root、cwd（项目子目录）、acceptance_criteria（1–12 条）、out_of_scope（1–8 条）、idempotency_key；可选字段：scope_paths、context_refs（只传本机相对文件路径，不要凭记忆贴旧代码）、instructions、require_plan_review（默认 true；仅限单文件小改且验收标准不超过 3 条时可显式传 false，跨模块或带 out_of_scope 风险的任务必须保持 true）、space、depends_on（前置任务 ID 列表）。返回 HTTP 202 与 task_id，单任务长轮询使用 GET /agent/v1/agent-tasks/<task_id>?wait_ms=20000&since_event=<seq>。");
+    lines.push("- 查看全部协作任务与空间请使用 GET /agent/v1/agent-tasks（可选参数：space_id、status、direction、needs_attention=1）与 GET /agent/v1/agent-tasks/spaces。定时巡检或在线跟进优先调用轻量游标动态接口 GET /agent/v1/agent-tasks/feed?since_seq=<cursor>&needs_attention=1（活跃对话期可加 &wait_ms=20000 长轮询）：若 has_updates 为 false 直接静默结束不打扰我；若分页返回 next_since_seq 请先用它续读，直至该字段消失后再保存全局 cursor（若返回 cursor_reset 为 true 请按最新列表重新同步）。");
+    lines.push("- POST /agent/v1/agent-tasks/<task_id>/reply 除支持 approve_plan、reject_plan、answer、accept、request_revision 外，还支持 comment（对进行中任务追加补充说明而不改主状态）和 requeue（在原 Agent 断联或触达限额时释放认领，保留独立副本供下一个 Agent 接手）。本机 Agent 经我批准后发起的反向交接（direction 为 agent_to_muse、状态为 awaiting_muse_ack）可通过 GET /agent/v1/agent-tasks/<task_id>/result（注意：worker 身份由本机客户端自报且未验证，复核请以 MuseLink 独立采集的 Git 差集为准）与 GET /agent/v1/agent-tasks/<task_id>/handoff?path=<相对路径> 查收，确认后调用 POST /agent/v1/agent-tasks/<task_id>/ack（{\"note\":\"签收备注\"}）完成签收。");
   }
   return `${introduction}
 请用安全卡片收集此连接专用的 agent-token，每次请求发送 Authorization: Bearer <令牌>。使用独立的凭证项，只在请求 ${origin}/agent/v1/ 下的接口时使用。对话中只显示调用结果。${serveHint}

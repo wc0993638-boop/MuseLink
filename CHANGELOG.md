@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+## [v0.7.1] - 2026-12-17
+
+### 合并
+- 合并上游 v0.7.0，并保留本 fork 的永久授权、可改本地端口与自有更新签名/更新源；版本号升为 v0.7.1。
+
+## [v0.7.0] - 2026-12-17
+
+### 新增功能与重构
+- **云端 Muse × 本机编程 Agent 双向协作工作台（Beta）**：Muse 现可通过受控待领箱与仅限本机回环的本地 MCP 指挥本机已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等）执行任务，内置多任务空间、交互式 DAG 依赖画布与级联熔断、独立 Git Worktree 副本与客观 Diff 审阅、方案确认/追问互动、中途换 Agent 接手、最高 10 MiB 图片/文件双向交接，以及本机 CLI 一键/自动托管执行与冲突恢复引导。
+  - 新增 `core/mcp_server.rs`、`core/cli_runner.rs` 与 `core/agent_tasks/`（`runtime.rs`、`git_ops.rs`、`handoff.rs`、`collaboration.rs`、`inspection.rs`、`store.rs`、`trash.rs`）：本地 MCP 仅监听 `127.0.0.1` 并采用独立 `mcp_` 令牌，实时追踪已连入客户端并自动过滤一次性探测连接、支持移除与清空历史记录及令牌轮换会话清理；按令牌 `scopes.agent_tasks` 强制隔离权限，明确标注 Worker 身份为客户端自报未验证并以 MuseLink 独立采集的 Git 差集为验收依据。
+  - 支持任务级联依赖熔断与单节点解除、重启中断（stale）状态识别与概览提示、换 Agent 接手时自动打包既有交接文件与前序摘要、反向交接（Agent → Muse）人工批准前对 Muse 严格不可见、放行任务自有工作树/交接目录作为本地只读交接源（排除 `.git`、凭证与 `record.json`），以及已验收受管工作树自动提交再合并与分类型冲突恢复引导。
+- **全新左栏工作台与 Windows 无边框暗色顶栏**（[#60](https://github.com/Aenvo/MuseLink/issues/60)）：桌面端重构为可折叠左侧导航轨与 44px 紧凑顶栏，Windows 端（安装版与便携版）全面切换无边框自绘暗色标题栏，解决暗色主题下浅色原生标题栏导致窗口控制按钮不可见的问题；并在「概览」前置互斥三口径协作计数（待我处理 / 等待本机接取 / 执行中）与本地 MCP 状态。
+  - 全局重构 `App.tsx`、`index.css`、`pages/overview.tsx`、`pages/tasks.tsx` 与 `components/tasks/*`：新增 `tauri.windows.conf.json` 无边框窗口配置与自定义窗口控制栏，画布右侧详情抽屉支持拖动调宽（`320px–680px` 持久化），同空间多待确认任务支持批量确认，追问选项按推荐排序并支持自然换行与一键回复，系统通知点击直达对应任务。
+- **跨设备远程审批独立解耦**：即使保持「远程命令执行」关闭，也可在「权限」独立开启 `/approval` 跨设备远程审批台，在手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接。
+
+### 优化与修复
+- **收紧后台托盘刷新与隐藏窗口事件推送**（[#55](https://github.com/Aenvo/MuseLink/issues/55)）：系统托盘在巡检周期内状态与文案未变化时不再重复调用平台托盘/菜单接口，主窗口未创建或隐藏至托盘期间不再向 WebView 持续推送 `bridge-log` 与 `bridge-snapshot` 事件，重新打开主窗口时立即补发最新快照并同步拉取增量日志。
+  - 在 `tray.rs` 中引入 `TrayRenderState` / `TrayRenderCache` 差量比对，托盘提示词、菜单项文案、可用态与菜单结构均未变化时直接在后台跳过 `run_on_main_thread` 调度与平台控件写入，并仅在对应项调用成功后提交缓存；在 `lib.rs` 中以原子状态 `MainWindowVisibility` 追踪主窗口显隐并在 `open_main` / 隐藏恢复聚焦时即时补发 `bridge-snapshot`，避免后台 Tokio 线程周期性跨线程查询窗口可见性或向隐藏/未创建的 WebView 持续投递事件。
+- **Tauri 2.13 运行时对齐与稳定性加固**：前后端依赖对齐至 Tauri `2.13`，退出应用时完整停止并回收本地 MCP 服务与托管子进程；修复文件夹授权模式下的反向交接授权校验、远程审批页双 PIN 输入刷新丢焦点与报错、以及四语时间线与状态文案。
+  - 在 `service.rs` `shutdown()` 中等待 `stop_local_mcp().await` 完成清理；修复 `remote_approval_assets/app.js` `renderPending()` 变量引用并补齐 Playwright 回归测试；将 `cli_runner.rs` 中 Codex CLI 参数对齐至 `exec --sandbox workspace-write --skip-git-repo-check -`；在 `access_runtime.rs` 中按 `Operation::Read` 与托管工作树只读源边界统一解析反向交接本地文件。
+
 ## [v0.6.10] - 2026-12-17
 
 ### 修复
@@ -16,7 +37,6 @@
 ### 修复
 - 永久授权（沙箱内免审批 / 完全放行）去掉二次输入确认，勾选风险确认后即可开启。
 - 新增永久授权选项，两个档位均可选择，不会自动到期。
-
 
 ## [v0.6.6] - 2026-12-15
 

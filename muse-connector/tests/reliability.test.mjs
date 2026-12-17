@@ -1043,3 +1043,64 @@ test("settings search backend switches between built-in and external command wit
   assert.deepEqual(clearCall.args.settings.external.args, []);
   assert.equal(await page.locator("#external-search-executable").count(), 0);
 });
+
+test("remote pending command and task approvals preserve PIN input and focus across polls", async t => {
+  const pendingCommand = {
+    id: "apr_cmd_1",
+    token_id: "A",
+    token_label: "A",
+    workspace_path: "E:\\qa\\repo",
+    command_preview: "git push --force",
+    tier: "always",
+    sandboxed: false,
+    allow_session: false,
+    risk_tags: ["remote_force_push"],
+    expires_at_ms: Date.now() + 180000,
+  };
+  const pendingTask = {
+    task_id: "tsk_pending_1",
+    title: "Add unit tests",
+    goal: "Cover remote approval PIN preservation",
+    direction: "muse_to_agent",
+    from_label: "A",
+    to_label: "Local Agent",
+    workspace_mode: "managed_worktree",
+    require_plan_review: true,
+    acceptance_count: 2,
+    out_of_scope_count: 1,
+    expires_at_ms: Date.now() + 180000,
+  };
+  const { page, update, calls } = await setup(t, true, {
+    has_pin: true,
+    pending_approvals: [pendingCommand],
+    pending_task_approvals: [pendingTask],
+  });
+
+  const cmdPin = page.locator('#pending-list input[data-approval-pin-id="apr_cmd_1"]');
+  const taskPin = page.locator('#task-pending-list input[data-task-pin-id="tsk_pending_1"]');
+  await cmdPin.waitFor();
+  await taskPin.waitFor();
+
+  await taskPin.fill("654321");
+  await cmdPin.fill("123456");
+  await cmdPin.focus();
+
+  await update({
+    seq: 11,
+    has_pin: true,
+    pending_approvals: [pendingCommand],
+    pending_task_approvals: [pendingTask],
+  });
+
+  assert.equal(await cmdPin.inputValue(), "123456");
+  assert.equal(await taskPin.inputValue(), "654321");
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.dataset?.approvalPinId ?? null),
+    "apr_cmd_1",
+  );
+
+  await page.locator("#pending-list .btn-primary").click();
+  const recorded = await calls();
+  assert.equal(recorded[0].args.pin, "123456");
+  assert.equal(recorded[0].args.decision, "allow_once");
+});

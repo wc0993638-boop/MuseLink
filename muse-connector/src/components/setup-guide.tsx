@@ -28,6 +28,7 @@ type GuideProps = {
   page: string;
   expanded: boolean;
   suspended: boolean;
+  hideCollapsedTrigger?: boolean;
   activation: number;
   onExpand: () => void;
   onCollapse: () => void;
@@ -40,7 +41,7 @@ type GuideProps = {
 };
 
 export default function SetupGuide({
-  snapshot, bridge, deviceName, storageKey, page, expanded, suspended, activation, onExpand, onCollapse, onDismiss,
+  snapshot, bridge, deviceName, storageKey, page, expanded, suspended, hideCollapsedTrigger = false, activation, onExpand, onCollapse, onDismiss,
   onNavigate, onHeightChange, onProgressChange, confirm, onTestPublicConnection,
 }: GuideProps) {
   const { language, t, diagnostic } = useLanguage();
@@ -114,7 +115,7 @@ export default function SetupGuide({
       address,
       trial.instruction,
       deviceName.saved,
-      primaryToken ? tokenCapabilities(primaryToken) : snapshot.exec_available,
+      primaryToken ? tokenCapabilities(primaryToken, Boolean(snapshot.agent_tasks?.enabled)) : snapshot.exec_available,
       primaryToken?.note ?? "",
       kind === "tailscale_serve",
       snapshot.platform,
@@ -574,7 +575,7 @@ export default function SetupGuide({
     action = <Button size="sm" disabled={busy || !address} onClick={() => next(true)}>{trial.confirm}</Button>;
   }
 
-  if (!expanded && finished) return null;
+  if (!expanded && (finished || hideCollapsedTrigger)) return null;
 
   return <aside ref={container} className={cn("setup-guide", expanded && "setup-guide-expanded")} aria-label={t("首次配置指引")} hidden={suspended}>
     {expanded ? <Card id="muse-setup-guide" className="setup-guide-panel gap-0 overflow-hidden py-0 max-[600px]:py-0">

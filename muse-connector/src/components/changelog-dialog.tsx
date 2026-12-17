@@ -334,7 +334,7 @@ export default function ChangelogDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         showCloseButton={false}
-        className="flex max-h-[82dvh] flex-col gap-4 overflow-hidden rounded-[14px] p-6 shadow-[0_12px_32px_rgba(0,0,0,0.55)] sm:max-w-[640px]"
+        className="flex max-h-[84dvh] max-w-2xl flex-col gap-4 overflow-hidden rounded-[14px] p-6 shadow-[0_12px_32px_rgba(0,0,0,0.55)]"
       >
         <DialogHeader className="shrink-0 gap-1">
           <div className="flex items-center justify-between gap-3">

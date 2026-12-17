@@ -1,0 +1,720 @@
+//! Git 基线公证、隔离 Worktree 生命周期与漂移护栏检测。
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::super::access::reject_reparse_ancestors;
+use super::super::audit::now_iso;
+use super::model::{
+    CommitInfo, GitBaseline, GitEvidence, ManagedWorktreeState, TaskFileDiff, WorkspaceMode,
+    truncate_utf8_bytes,
+};
+
+const SENSITIVE_PATH_PREFIXES: &[&str] =
+    &[".git/", ".github/", ".vscode/", ".ssh/", ".aws/", ".gnupg/"];
+
+const SENSITIVE_FILENAMES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.production",
+    "cargo.lock",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "remote-approval.json",
+    "agent-tokens.json",
+];
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(cwd).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+}
+
+fn git_stdout_trimmed(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = git_cmd(cwd, args).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
+    let text = String::from_utf8_lossy(output);
+    let mut files = BTreeSet::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let rest = &line[3..];
+        // Handle rename syntax: "old/path -> new/path"
+        let path_part = rest.rsplit(" -> ").next().unwrap_or(rest).trim();
+        let unquoted = path_part.trim_matches('"').replace('\\', "/");
+        if !unquoted.is_empty() {
+            files.insert(unquoted);
+        }
+    }
+    files
+}
+
+/// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
+pub fn capture_baseline(cwd: &Path) -> GitBaseline {
+    let captured_at = now_iso();
+    let Some(repo_root) = git_stdout_trimmed(cwd, &["rev-parse", "--show-toplevel"]) else {
+        return GitBaseline {
+            git_available: false,
+            captured_at,
+            ..Default::default()
+        };
+    };
+    let branch = git_stdout_trimmed(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let base_commit = git_stdout_trimmed(cwd, &["rev-parse", "--short=12", "HEAD"]);
+    let preexisting_dirty_files = git_cmd(cwd, &["status", "--porcelain=v1", "-uall"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_porcelain_paths(&o.stdout).into_iter().collect())
+        .unwrap_or_default();
+
+    GitBaseline {
+        git_available: true,
+        repo_root: Some(repo_root),
+        branch,
+        base_commit,
+        preexisting_dirty_files,
+        captured_at,
+    }
+}
+
+/// 在受控目录创建独立 Git Worktree；若原 `source_cwd` 是仓库子目录，则保持相同的子目录相对路径。
+pub fn create_managed_worktree(
+    source_cwd: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+) -> Result<ManagedWorktreeState, String> {
+    create_managed_worktree_from_ref(source_cwd, worktree_dir, branch_name, None)
+}
+
+pub(super) fn verified_upstream_head(
+    source: &Path,
+    wt: &ManagedWorktreeState,
+    evidence: Option<&str>,
+) -> Result<String, &'static str> {
+    if wt.cleaned || !wt.worktree_dir.is_dir() {
+        return Err("upstream worktree is unavailable");
+    }
+    let common = |path: &Path| {
+        git_stdout_trimmed(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .ok_or("cannot verify Git repository")
+    };
+    if common(source)? != common(&wt.worktree_dir)? {
+        return Err("different Git repositories");
+    }
+    let status = git_cmd(
+        &wt.worktree_dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "--ignore-submodules=none",
+        ],
+    )
+    .map_err(|_| "cannot verify upstream status")?;
+    if !status.status.success() || !status.stdout.is_empty() {
+        return Err("unverified or uncommitted upstream changes");
+    }
+    let head =
+        git_stdout_trimmed(&wt.worktree_dir, &["rev-parse", "HEAD"]).ok_or("no upstream HEAD")?;
+    if evidence.is_some_and(|hash| hash.len() < 12 || !head.starts_with(hash)) {
+        return Err("upstream HEAD changed after review");
+    }
+    Ok(head)
+}
+
+pub fn create_managed_worktree_from_ref(
+    source_cwd: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+    base_ref: Option<&str>,
+) -> Result<ManagedWorktreeState, String> {
+    let repo_root_str = git_stdout_trimmed(source_cwd, &["rev-parse", "--show-toplevel"])
+        .ok_or_else(|| "target directory is not a git repository".to_owned())?;
+    let base_commit = git_stdout_trimmed(
+        source_cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{}^{{commit}}", base_ref.unwrap_or("HEAD")),
+        ],
+    )
+    .ok_or_else(|| "git repository has no HEAD commit yet".to_owned())?;
+    let repo_root = PathBuf::from(&repo_root_str);
+
+    // Determine subfolder relative to repository root (if source_cwd is nested inside repo).
+    let rel_sub = match (
+        std::fs::canonicalize(&repo_root),
+        std::fs::canonicalize(source_cwd),
+    ) {
+        (Ok(can_repo), Ok(can_src)) => can_src
+            .strip_prefix(&can_repo)
+            .ok()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+        _ => PathBuf::new(),
+    };
+
+    if let Some(parent) = worktree_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to prepare worktree parent: {e}"))?;
+    }
+    if worktree_dir.exists() {
+        return Err("managed worktree directory already exists".to_owned());
+    }
+
+    let wt_str = worktree_dir
+        .to_str()
+        .ok_or_else(|| "non-utf8 worktree path".to_owned())?;
+    let out = git_cmd(
+        &repo_root,
+        &["worktree", "add", "-b", branch_name, wt_str, &base_commit],
+    )
+    .map_err(|e| format!("failed to invoke git worktree add: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("git worktree add failed: {stderr}"));
+    }
+
+    let effective_cwd = if rel_sub.as_os_str().is_empty() {
+        worktree_dir.to_path_buf()
+    } else {
+        worktree_dir.join(rel_sub)
+    };
+
+    Ok(ManagedWorktreeState {
+        repo_root,
+        worktree_dir: worktree_dir.to_path_buf(),
+        effective_cwd,
+        branch: branch_name.to_owned(),
+        base_commit,
+        merged: false,
+        cleaned: false,
+    })
+}
+
+/// 独立采集任务执行后的 Git 证据、基线差集、敏感路径与越界漂移警告。
+pub fn collect_git_evidence(
+    effective_cwd: &Path,
+    workspace_mode: WorkspaceMode,
+    baseline: &GitBaseline,
+    scope_paths: &[String],
+    out_of_scope: &[String],
+) -> GitEvidence {
+    if !baseline.git_available {
+        return GitEvidence {
+            git_available: false,
+            workspace_mode,
+            ..Default::default()
+        };
+    }
+
+    let Some(_) = git_stdout_trimmed(effective_cwd, &["rev-parse", "--show-toplevel"]) else {
+        return GitEvidence {
+            git_available: false,
+            workspace_mode,
+            ..Default::default()
+        };
+    };
+
+    let branch = git_stdout_trimmed(effective_cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head_commit = git_stdout_trimmed(effective_cwd, &["rev-parse", "--short=12", "HEAD"]);
+    let current_dirty = git_cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_porcelain_paths(&o.stdout))
+        .unwrap_or_default();
+
+    let preexisting_set: BTreeSet<String> =
+        baseline.preexisting_dirty_files.iter().cloned().collect();
+
+    let mut new_commits = Vec::new();
+    let mut committed_files = BTreeSet::new();
+    let mut diff_stat_parts = Vec::new();
+
+    if let Some(base) = baseline.base_commit.as_deref() {
+        let range = format!("{base}..HEAD");
+        if let Ok(log_out) = git_cmd(
+            effective_cwd,
+            &["log", "--format=%h%x09%s", "--max-count=32", &range],
+        ) && log_out.status.success()
+        {
+            for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+                if let Some((hash, subject)) = line.split_once('\t') {
+                    new_commits.push(CommitInfo {
+                        hash: hash.trim().to_owned(),
+                        subject: subject.trim().to_owned(),
+                    });
+                }
+            }
+        }
+        if let Ok(names_out) = git_cmd(effective_cwd, &["diff", "--name-only", &range])
+            && names_out.status.success()
+        {
+            for line in String::from_utf8_lossy(&names_out.stdout).lines() {
+                let p = line.trim().replace('\\', "/");
+                if !p.is_empty() {
+                    committed_files.insert(p);
+                }
+            }
+        }
+        if let Some(stat) = git_stdout_trimmed(effective_cwd, &["diff", "--stat", &range]) {
+            diff_stat_parts.push(stat);
+        }
+    }
+
+    if let Some(wt_stat) = git_stdout_trimmed(effective_cwd, &["diff", "--stat"]) {
+        diff_stat_parts.push(format!("(uncommitted)\n{wt_stat}"));
+    }
+
+    // Separate task changes from preexisting dirty files.
+    let mut task_changed_set = committed_files;
+    for path in &current_dirty {
+        if !preexisting_set.contains(path) {
+            task_changed_set.insert(path.clone());
+        }
+    }
+    let task_changed_files: Vec<String> = task_changed_set.into_iter().collect();
+
+    let mut sensitive_paths_touched = Vec::new();
+    let mut out_of_scope_paths_touched = Vec::new();
+    let mut drift_warnings = Vec::new();
+
+    for path in &task_changed_files {
+        if is_sensitive_repo_path(path) {
+            sensitive_paths_touched.push(path.clone());
+        }
+        if is_out_of_scope_path(path, scope_paths, out_of_scope) {
+            out_of_scope_paths_touched.push(path.clone());
+        }
+    }
+
+    if !sensitive_paths_touched.is_empty() {
+        drift_warnings.push(format!(
+            "Sensitive paths modified ({}): {}",
+            sensitive_paths_touched.len(),
+            sensitive_paths_touched.join(", ")
+        ));
+    }
+    if !out_of_scope_paths_touched.is_empty() {
+        drift_warnings.push(format!(
+            "Files outside declared scope modified ({}): {}",
+            out_of_scope_paths_touched.len(),
+            out_of_scope_paths_touched.join(", ")
+        ));
+    }
+
+    GitEvidence {
+        git_available: true,
+        workspace_mode,
+        branch,
+        base_commit: baseline.base_commit.clone(),
+        head_commit,
+        new_commits,
+        task_changed_files,
+        preexisting_dirty_files: baseline.preexisting_dirty_files.clone(),
+        sensitive_paths_touched,
+        out_of_scope_paths_touched,
+        diff_stat: diff_stat_parts.join("\n"),
+        drift_warnings,
+    }
+}
+
+/// 将受管 Worktree 的提交合并回原仓库当前分支。
+/// 若隔离副本内有已验收但尚未提交的改动（且不含敏感路径），会自动在副本内生成一笔任务提交后再合并；
+/// 仍严格要求原项目主目录工作区干净，绝不覆盖用户主目录未提交改动。
+pub fn merge_managed_worktree_with_title(
+    wt: &ManagedWorktreeState,
+    task_title: Option<&str>,
+) -> Result<String, String> {
+    if wt.cleaned {
+        return Err("managed worktree has already been cleaned up".to_owned());
+    }
+    // If worktree still has uncommitted changes from an accepted task, auto-commit them safely inside the worktree.
+    let wt_dirty = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1", "-uall"])
+        .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
+    if !wt_dirty.status.success() {
+        return Err("failed to inspect worktree status".to_owned());
+    }
+    if !String::from_utf8_lossy(&wt_dirty.stdout).trim().is_empty() {
+        let dirty_paths = parse_porcelain_paths(&wt_dirty.stdout);
+        let sensitive: Vec<String> = dirty_paths
+            .iter()
+            .filter(|p| is_sensitive_repo_path(p))
+            .cloned()
+            .collect();
+        if !sensitive.is_empty() {
+            return Err(format!(
+                "refusing to auto-commit sensitive paths in worktree: {}",
+                sensitive.join(", ")
+            ));
+        }
+
+        let add_out = git_cmd(&wt.worktree_dir, &["add", "-A"])
+            .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
+        if !add_out.status.success() {
+            let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
+            return Err(format!("failed to stage worktree changes: {stderr}"));
+        }
+
+        let clean_title = task_title
+            .map(|t| {
+                t.replace(['\r', '\n'], " ")
+                    .trim()
+                    .chars()
+                    .take(72)
+                    .collect::<String>()
+            })
+            .filter(|t| !t.is_empty());
+        let commit_msg = match clean_title {
+            Some(title) => format!("chore(muselink): {title}"),
+            None => "chore(muselink): commit accepted task changes".to_owned(),
+        };
+        let commit_out = git_cmd(
+            &wt.worktree_dir,
+            &[
+                "-c",
+                "user.name=MuseLink",
+                "-c",
+                "user.email=muselink@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-m",
+                &commit_msg,
+            ],
+        )
+        .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
+        if !commit_out.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_out.stderr)
+                .trim()
+                .to_owned();
+            let stdout = String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_owned();
+            return Err(
+                format!("failed to auto-commit worktree changes: {stderr} {stdout}")
+                    .trim()
+                    .to_owned(),
+            );
+        }
+    }
+
+    // Refuse merging into a dirty primary repository to avoid clobbering user's WIP.
+    let main_dirty = git_cmd(&wt.repo_root, &["status", "--porcelain=v1"])
+        .map_err(|e| format!("failed to inspect primary repo status: {e}"))?;
+    if !main_dirty.status.success() {
+        return Err("failed to inspect primary repo status".to_owned());
+    }
+    if !String::from_utf8_lossy(&main_dirty.stdout)
+        .trim()
+        .is_empty()
+    {
+        return Err(
+            "primary repository has uncommitted changes; commit or stash them before merging"
+                .to_owned(),
+        );
+    }
+
+    let out = git_cmd(&wt.repo_root, &["merge", "--no-edit", &wt.branch])
+        .map_err(|e| format!("failed to run git merge: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let _ = git_cmd(&wt.repo_root, &["merge", "--abort"]);
+        return Err(
+            format!("git merge failed and was aborted: {stderr} {stdout}")
+                .trim()
+                .to_owned(),
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// 丢弃并清理受管 Worktree 及临时任务分支。
+pub fn discard_managed_worktree(wt: &ManagedWorktreeState) -> Result<(), String> {
+    if let Some(wt_str) = wt.worktree_dir.to_str() {
+        let _ = git_cmd(&wt.repo_root, &["worktree", "remove", "--force", wt_str]);
+    }
+    if wt.worktree_dir.exists() {
+        let _ = std::fs::remove_dir_all(&wt.worktree_dir);
+    }
+    let _ = git_cmd(&wt.repo_root, &["worktree", "prune"]);
+    let _ = git_cmd(&wt.repo_root, &["branch", "-D", &wt.branch]);
+    Ok(())
+}
+
+/// 导出受管 Worktree 中尚未合并的提交与未提交变更补丁（供清理前随任务包移入系统回收站反悔）。
+pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
+    if wt.cleaned || !wt.worktree_dir.exists() {
+        return None;
+    }
+    let mut sections = Vec::new();
+
+    // 1. Commits on the task branch since base_commit.
+    let range = format!("{}..HEAD", wt.base_commit);
+    if let Ok(out) = git_cmd(&wt.worktree_dir, &["format-patch", "--stdout", &range])
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !text.trim().is_empty() {
+            sections.push(format!("# === Unmerged Commits ({range}) ===\n{text}"));
+        }
+    }
+
+    // 2. Uncommitted tracked changes in the worktree.
+    if let Ok(out) = git_cmd(&wt.worktree_dir, &["diff", "HEAD"])
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !text.trim().is_empty() {
+            sections.push(format!("# === Uncommitted Tracked Diff ===\n{text}"));
+        }
+    }
+
+    // 3. Note any untracked files (names only, to keep patch small).
+    if let Ok(out) = git_cmd(
+        &wt.worktree_dir,
+        &["ls-files", "--others", "--exclude-standard"],
+    ) && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !text.trim().is_empty() {
+            sections.push(format!("# === Untracked Files in Worktree ===\n{text}"));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+/// 检测受管 Worktree 是否包含未合并提交或未提交改动。
+pub fn worktree_has_unmerged_changes(wt: &ManagedWorktreeState) -> bool {
+    if wt.cleaned || wt.merged || !wt.worktree_dir.exists() {
+        return false;
+    }
+    let range = format!("{}..HEAD", wt.base_commit);
+    if let Ok(out) = git_cmd(&wt.worktree_dir, &["rev-list", "--count", &range])
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            > 0
+    {
+        return true;
+    }
+    if let Ok(out) = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
+        && out.status.success()
+        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    {
+        return true;
+    }
+    false
+}
+
+fn is_sensitive_repo_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if SENSITIVE_PATH_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) || lower.contains(&format!("/{prefix}")))
+    {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    SENSITIVE_FILENAMES.contains(&file_name)
+}
+
+fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[String]) -> bool {
+    let norm = path.trim_start_matches("./").replace('\\', "/");
+    if !scope_paths.is_empty() {
+        let inside_scope = scope_paths.iter().any(|allowed| {
+            let a = allowed.trim_matches('/');
+            norm == a || norm.starts_with(&format!("{a}/"))
+        });
+        if !inside_scope {
+            return true;
+        }
+    }
+    // Best-effort check if an out_of_scope item explicitly names a path-like prefix.
+    for item in out_of_scope {
+        let trimmed = item.trim().replace('\\', "/");
+        if trimmed.contains('/') && !trimmed.contains(' ') {
+            let prefix = trimmed.trim_matches('/');
+            if !prefix.is_empty() && (norm == prefix || norm.starts_with(&format!("{prefix}/"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const MAX_DIFF_FILES: usize = 40;
+const MAX_DIFF_FILE_BYTES: usize = 64 * 1024;
+
+/// 按文件采集结构化 Unified Diff（用于桌面端任务详情按文件折叠审阅）。
+pub fn collect_task_file_diffs(
+    cwd: &Path,
+    base_commit: Option<&str>,
+    changed_files: &[String],
+) -> Vec<TaskFileDiff> {
+    if !cwd.is_dir() || changed_files.is_empty() {
+        return Vec::new();
+    }
+    let repo_root = git_stdout_trimmed(cwd, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let mut out = Vec::new();
+    for raw_path in changed_files.iter().take(MAX_DIFF_FILES) {
+        let rel = raw_path.trim().trim_start_matches("./").replace('\\', "/");
+        if rel.is_empty()
+            || rel.contains('\0')
+            || rel.starts_with('/')
+            || rel.split('/').any(|s| s == "..")
+        {
+            continue;
+        }
+        let diff_out = if let Some(base) = base_commit.filter(|b| !b.is_empty()) {
+            git_cmd(
+                &repo_root,
+                &["diff", "--no-color", "--unified=3", base, "--", &rel],
+            )
+        } else {
+            git_cmd(
+                &repo_root,
+                &["diff", "--no-color", "--unified=3", "HEAD", "--", &rel],
+            )
+        };
+
+        let raw_patch = diff_out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+
+        if !raw_patch.trim().is_empty() {
+            let (patch, truncated) = truncate_utf8_bytes(&raw_patch, MAX_DIFF_FILE_BYTES);
+            let mut additions = 0usize;
+            let mut deletions = 0usize;
+            let mut is_new = false;
+            let mut is_deleted = false;
+            let mut is_binary = false;
+            for line in raw_patch.lines() {
+                if line.starts_with("new file mode") {
+                    is_new = true;
+                } else if line.starts_with("deleted file mode") {
+                    is_deleted = true;
+                } else if line.starts_with("Binary files ") {
+                    is_binary = true;
+                } else if line.starts_with('+') && !line.starts_with("+++ ") {
+                    additions += 1;
+                } else if line.starts_with('-') && !line.starts_with("--- ") {
+                    deletions += 1;
+                }
+            }
+            let status = if is_binary {
+                "binary"
+            } else if is_new {
+                "added"
+            } else if is_deleted {
+                "deleted"
+            } else {
+                "modified"
+            };
+            out.push(TaskFileDiff {
+                path: rel,
+                status: status.to_owned(),
+                additions,
+                deletions,
+                patch,
+                truncated,
+            });
+            continue;
+        }
+
+        // Untracked newly added file fallback: read bounded contents safely.
+        let candidate = repo_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if reject_reparse_ancestors(&candidate).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&candidate) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if std::io::Read::take(file, (MAX_DIFF_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        let read_exceeded = bytes.len() > MAX_DIFF_FILE_BYTES;
+        if read_exceeded {
+            bytes.truncate(MAX_DIFF_FILE_BYTES);
+        }
+        let sample_len = bytes.len().min(8192);
+        if bytes[..sample_len].contains(&0) {
+            out.push(TaskFileDiff {
+                path: rel,
+                status: "binary".to_owned(),
+                additions: 0,
+                deletions: 0,
+                patch: String::new(),
+                truncated: false,
+            });
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let additions = lines.len();
+        let mut synthetic = format!("--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{additions} @@\n");
+        for line in lines {
+            synthetic.push('+');
+            synthetic.push_str(line);
+            synthetic.push('\n');
+            if synthetic.len() > MAX_DIFF_FILE_BYTES + 256 {
+                break;
+            }
+        }
+        let (patch, patch_truncated) = truncate_utf8_bytes(&synthetic, MAX_DIFF_FILE_BYTES);
+        out.push(TaskFileDiff {
+            path: rel,
+            status: "added".to_owned(),
+            additions,
+            deletions: 0,
+            patch,
+            truncated: read_exceeded || patch_truncated,
+        });
+    }
+    out
+}

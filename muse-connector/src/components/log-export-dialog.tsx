@@ -602,7 +602,7 @@ function ExportSession({
 
   return (
     <Dialog open={open} onOpenChange={next => { if (!exporting) onOpenChange(next); }}>
-      <DialogContent className="flex max-h-[90dvh] flex-col gap-4 overflow-hidden rounded-2xl border-border bg-card p-6 sm:max-w-[520px]" showCloseButton={!exporting}>
+      <DialogContent className="flex max-h-[90dvh] max-w-xl flex-col gap-4 overflow-hidden rounded-2xl border-border bg-card p-6" showCloseButton={!exporting}>
         <DialogHeader className="gap-1.5">
           <DialogTitle className="text-[17px] leading-6 font-bold text-foreground">{t("导出日志")}</DialogTitle>
           <DialogDescription className="text-caption leading-[21px] text-muted-foreground">

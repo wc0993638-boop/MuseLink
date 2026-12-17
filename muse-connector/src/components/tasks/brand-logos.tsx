@@ -1,0 +1,428 @@
+import { useId } from "react";
+import { useLanguage } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
+
+export function MuseLogo({ className = "size-4" }: { className?: string }) {
+  const gradId = useId();
+  return (
+    <svg
+      viewBox="0 0 40 40"
+      fill="none"
+      aria-hidden="true"
+      className={cn("shrink-0", className)}
+    >
+      <path
+        d="M9.85028 6.44855C11.2946 6.44855 12.3275 7.57631 12.3275 9.34571C12.3274 11.1147 12.0422 12.7106 11.569 16.0986C11.2297 18.4725 10.648 22.0967 10.4053 23.6035C10.8713 22.7126 11.963 20.6303 12.1566 20.2393C14.4432 15.6244 16.8263 11.5017 17.513 10.4101C18.4238 8.95279 19.2248 8.36915 20.4639 8.36915C21.1074 8.36919 21.873 8.69427 22.2526 9.12759C22.7671 9.71579 22.8744 10.6641 22.8564 11.6976C22.8295 13.2829 22.624 15.8105 22.3421 18.6279C22.2166 19.8823 21.9746 22.4426 21.8115 24.1601C23.2753 21.5413 25.9844 16.7243 27.0768 15.0423C28.0291 13.5761 28.9864 12.6319 30.2734 12.6318C31.3838 12.6318 32.7524 13.4166 32.6709 15.5029C32.551 18.5822 32.1069 25.2893 31.9043 28.2991C33.2665 26.3165 35.0551 23.3817 35.7259 22.2786C36.4042 21.1632 37.1 20.2617 38.1559 20.2311C39.2395 20.1998 39.9652 20.9364 39.9984 22.0735C40.0312 23.2111 39.3534 24.4902 38.4538 25.9424C37.4775 27.5183 36.3848 29.2049 35.0553 30.7796C33.7259 32.3542 32.5042 33.5513 30.6396 33.5514C28.9697 33.5514 27.7948 32.4417 27.7132 30.4101C27.6707 29.3456 27.8722 27.0562 28.0241 25.2669C28.2 23.195 28.4126 21.1944 28.5612 19.8714C27.0935 22.5591 24.004 28.187 22.6139 30.3841C21.2537 32.5335 20.591 33.2907 19.1553 33.291C17.7191 33.291 17.089 32.2566 17.0687 30.6999C17.0457 29.0114 18.3141 18.8728 18.7435 15.4948C18.0473 16.9846 16.3356 20.6422 15.262 22.8174C14.2235 24.9222 12.4816 28.5591 11.2174 30.6543C10.3067 32.1637 9.28368 33.2909 7.76692 33.291C6.25008 33.291 5.39388 32.2713 5.39388 30.6315C5.39388 28.9917 5.86864 26.2597 6.3786 22.8711C6.63356 21.2312 6.92432 19.4453 7.2526 17.5504C7.49296 16.1792 7.91056 13.7667 8.16732 12.2851C7.0008 14.1015 4.90144 17.3711 4.26268 18.3561C3.55245 19.4516 2.91499 20.2504 1.85872 20.2506C0.69316 20.2506 0.00021316 19.3409 0 18.2845C0 17.2281 0.537292 16.4137 1.4095 14.9805C2.52961 13.1386 4.54312 10.628 5.64616 9.30987C6.94624 7.75647 8.24556 6.44875 9.85028 6.44855Z"
+        fill={`url(#${gradId})`}
+      />
+      <defs>
+        <linearGradient
+          id={gradId}
+          x1="53.298"
+          y1="43.6184"
+          x2="9.96812"
+          y2="-5.02261"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0.254808" stopColor="#0082FB" />
+          <stop offset="0.697115" stopColor="#0064E0" />
+          <stop offset="1" stopColor="#0040DC" />
+        </linearGradient>
+      </defs>
+    </svg>
+  );
+}
+
+export type AgentBrandKey =
+  | "claude"
+  | "openai"
+  | "antigravity"
+  | "cursor"
+  | "gemini"
+  | "opencode"
+  | "openclaw"
+  | "copilot"
+  | "deepseek"
+  | "kimi"
+  | "minimax"
+  | "grok"
+  | "qoder"
+  | "cline"
+  | "mcp";
+
+export function resolveAgentBrand(
+  workerKind?: string | null,
+  workerName?: string | null,
+): AgentBrandKey {
+  const raw = `${workerKind ?? ""} ${workerName ?? ""}`.trim().toLowerCase();
+  if (!raw) return "mcp";
+  if (raw.includes("claude") || raw.includes("anthropic")) return "claude";
+  if (raw.includes("codex") || raw.includes("openai") || raw.includes("gpt")) return "openai";
+  if (raw.includes("antigravity") || raw.includes("agy")) return "antigravity";
+  if (raw.includes("cursor")) return "cursor";
+  if (raw.includes("gemini")) return "gemini";
+  if (raw.includes("opencode")) return "opencode";
+  if (raw.includes("openclaw")) return "openclaw";
+  if (raw.includes("copilot")) return "copilot";
+  if (raw.includes("deepseek") || raw.includes("dsh")) return "deepseek";
+  if (raw.includes("kimi")) return "kimi";
+  if (raw.includes("minimax") || raw.includes("mcode")) return "minimax";
+  if (raw.includes("grok")) return "grok";
+  if (raw.includes("qoder")) return "qoder";
+  if (raw.includes("cline")) return "cline";
+  return "mcp";
+}
+
+function AntigravityMark({ className }: { className: string }) {
+  const uid = useId().replace(/:/g, "");
+  return (
+    <svg viewBox="0 0 48 48" fill="none" aria-hidden="true" className={className}>
+      <g clipPath={`url(#${uid}-clip)`}>
+        <mask
+          id={`${uid}-m`}
+          style={{ maskType: "luminance" }}
+          maskUnits="userSpaceOnUse"
+          x="4"
+          y="5"
+          width="40"
+          height="38"
+        >
+          <path
+            d="M40.2517 41.6783C42.485 43.3533 45.835 42.2367 42.765 39.165C33.55 30.2333 35.5067 5.66667 24.0617 5.66667C12.6167 5.66667 14.57 30.2333 5.35834 39.1667C2.00834 42.515 5.63667 43.3517 7.87 41.6767C16.5233 35.815 15.965 25.4867 24.0617 25.4867C32.1567 25.4867 31.5983 35.815 40.2517 41.6783Z"
+            fill="white"
+          />
+        </mask>
+        <g mask={`url(#${uid}-m)`}>
+          <g filter={`url(#${uid}-f0)`}>
+            <path
+              d="M2.30339 -2.65334C1.62339 3.33166 6.78005 8.82999 13.8201 9.62999C20.8617 10.43 27.1201 6.22499 27.7984 0.241659C28.4784 -5.74167 23.3217 -11.2417 16.2817 -12.0417C9.24005 -12.84 2.98172 -8.63667 2.30339 -2.65334Z"
+              fill="#FFE432"
+            />
+          </g>
+          <g filter={`url(#${uid}-f1)`}>
+            <path
+              d="M29.4484 16.9117C31.2117 24.5067 38.9334 29.2017 46.695 27.4C54.4567 25.5967 59.32 17.9783 57.555 10.3833C55.7917 2.79 48.07 -1.90667 40.3084 -0.103333C32.5467 1.7 27.6834 9.31833 29.4484 16.9133V16.9117Z"
+              fill="#FC413D"
+            />
+          </g>
+          <g filter={`url(#${uid}-f2)`}>
+            <path
+              d="M-16.7383 22.0067C-14.5083 29.845 -4.47164 33.8567 5.68336 30.97C15.8367 28.0817 22.2617 19.3867 20.0334 11.55C17.8034 3.71166 7.7667 -0.300007 -2.38831 2.58666C-12.5416 5.47333 -18.9666 14.1667 -16.7383 22.0067Z"
+              fill="#00B95C"
+            />
+          </g>
+          <g filter={`url(#${uid}-f3)`}>
+            <path
+              d="M-16.7383 22.0067C-14.5083 29.845 -4.47164 33.8567 5.68336 30.97C15.8367 28.0817 22.2617 19.3867 20.0334 11.55C17.8034 3.71166 7.7667 -0.300007 -2.38831 2.58666C-12.5416 5.47333 -18.9666 14.1667 -16.7383 22.0067Z"
+              fill="#00B95C"
+            />
+          </g>
+          <g filter={`url(#${uid}-f4)`}>
+            <path
+              d="M-8.67998 28.505C-3.09331 34.2117 6.53002 33.8517 12.8134 27.7C19.0967 21.55 19.66 11.935 14.0734 6.22833C8.48335 0.521667 -1.13831 0.881668 -7.42165 7.03333C-13.705 13.1833 -14.2683 22.7967 -8.67998 28.505Z"
+              fill="#00B95C"
+            />
+          </g>
+          <g filter={`url(#${uid}-f5)`}>
+            <path
+              d="M20.5533 50.0284C22.2867 57.4984 29.5267 62.2 36.72 60.5284C43.9133 58.8584 48.3383 51.4483 46.6033 43.9783C44.87 36.5067 37.63 31.805 30.4367 33.4767C23.2433 35.1467 18.8183 42.5567 20.5533 50.0267V50.0284Z"
+              fill="#3186FF"
+            />
+          </g>
+          <g filter={`url(#${uid}-f6)`}>
+            <path
+              d="M8.28668 -9.64167C4.65334 -1.54833 8.63001 8.12 17.1667 11.9517C25.7033 15.785 35.57 12.33 39.2033 4.235C42.8367 -3.85667 38.8617 -13.525 30.325 -17.3567C21.7883 -21.19 11.9217 -17.735 8.28834 -9.64L8.28668 -9.64167Z"
+              fill="#FBBC04"
+            />
+          </g>
+          <g filter={`url(#${uid}-f7)`}>
+            <path
+              d="M-1.44495 68.4767C-10.24 65.0233 4.79171 36.615 8.52838 27.0933C12.2667 17.5733 22.4284 12.6533 31.2217 16.1067C40.0184 19.5583 50.4434 38.5767 46.705 48.0983C42.9684 57.62 7.35005 71.9283 -1.44495 68.4767Z"
+              fill="#3186FF"
+            />
+          </g>
+          <g filter={`url(#${uid}-f8)`}>
+            <path
+              d="M51.85 33.1183C49.495 35.8667 43.35 34.465 38.1233 29.9883C32.8983 25.51 30.5717 19.6533 32.9267 16.905C35.28 14.1567 41.4267 15.5583 46.6517 20.035C51.8767 24.5117 54.205 30.3683 51.85 33.1183Z"
+              fill="#749BFF"
+            />
+          </g>
+          <g filter={`url(#${uid}-f9)`}>
+            <path
+              d="M34.2717 19.1283C43.955 25.6783 55.1083 26.1117 59.1817 20.09C63.2533 14.07 58.7033 3.87833 49.0183 -2.67333C39.335 -9.225 28.1817 -9.65667 24.1083 -3.635C20.0367 2.385 24.5867 12.5767 34.2717 19.1283Z"
+              fill="#FC413D"
+            />
+          </g>
+          <g filter={`url(#${uid}-f10)`}>
+            <path
+              d="M2.47504 8.47334C0.0750381 14.2617 0.858371 20.085 4.22504 21.48C7.5917 22.875 12.265 19.3133 14.665 13.5267C17.065 7.73833 16.2817 1.915 12.915 0.520001C9.54837 -0.874999 4.87504 2.68667 2.47504 8.47334Z"
+              fill="#FFEE48"
+            />
+          </g>
+        </g>
+      </g>
+      <defs>
+        <filter id={`${uid}-f0`} x="-2.22484" y="-16.6069" width="34.5514" height="30.8026" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="2.234" />
+        </filter>
+        <filter id={`${uid}-f1`} x="7.48655" y="-22.0888" width="72.0303" height="71.4737" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="10.8" />
+        </filter>
+        <filter id={`${uid}-f2`} x="-35.5438" y="-16.7136" width="74.3827" height="66.9839" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="9.182" />
+        </filter>
+        <filter id={`${uid}-f3`} x="-35.5438" y="-16.7136" width="74.3827" height="66.9839" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="9.182" />
+        </filter>
+        <filter id={`${uid}-f4`} x="-30.8929" y="-16.1908" width="67.1777" height="67.1149" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="9.182" />
+        </filter>
+        <filter id={`${uid}-f5`} x="2.72476" y="15.6872" width="61.7072" height="62.6306" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="8.726" />
+        </filter>
+        <filter id={`${uid}-f6`} x="-8.87514" y="-34.7368" width="65.2406" height="64.0686" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="7.908" />
+        </filter>
+        <filter id={`${uid}-f7`} x="-18.288" y="0.878869" width="79.8981" height="82.2478" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="7.062" />
+        </filter>
+        <filter id={`${uid}-f8`} x="19.3716" y="2.86217" width="46.0332" height="44.299" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="6.318" />
+        </filter>
+        <filter id={`${uid}-f9`} x="11.9406" y="-18.5596" width="59.4088" height="53.5737" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="5.338" />
+        </filter>
+        <filter id={`${uid}-f10`} x="-12.128" y="-12.9945" width="41.3961" height="47.9891" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="6.606" />
+        </filter>
+        <clipPath id={`${uid}-clip`}>
+          <rect width="40" height="40" fill="white" transform="translate(4 4)" />
+        </clipPath>
+      </defs>
+    </svg>
+  );
+}
+
+export function AgentBrandLogo({
+  brand,
+  workerKind,
+  workerName,
+  className = "size-4",
+}: {
+  brand?: AgentBrandKey;
+  workerKind?: string | null;
+  workerName?: string | null;
+  className?: string;
+}) {
+  const uid = useId();
+  const key = brand ?? resolveAgentBrand(workerKind, workerName);
+  const cls = cn("shrink-0", className);
+
+  switch (key) {
+    case "claude":
+      return (
+        <svg viewBox="0 0 24 24" aria-hidden="true" className={cls}>
+          <path
+            d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"
+            fill="#D97757"
+            fillRule="nonzero"
+          />
+        </svg>
+      );
+    case "openai":
+      return (
+        <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cls}>
+          <path d="M21.55 10.004a5.416 5.416 0 00-.478-4.501c-1.217-2.09-3.662-3.166-6.05-2.66A5.59 5.59 0 0010.831 1C8.39.995 6.224 2.546 5.473 4.838A5.553 5.553 0 001.76 7.496a5.487 5.487 0 00.691 6.5 5.416 5.416 0 00.477 4.502c1.217 2.09 3.662 3.165 6.05 2.66A5.586 5.586 0 0013.168 23c2.443.006 4.61-1.546 5.361-3.84a5.553 5.553 0 003.715-2.66 5.488 5.488 0 00-.693-6.497v.001zm-8.381 11.558a4.199 4.199 0 01-2.675-.954c.034-.018.093-.05.132-.074l4.44-2.53a.71.71 0 00.364-.623v-6.176l1.877 1.069c.02.01.033.029.036.05v5.115c-.003 2.274-1.87 4.118-4.174 4.123zM4.192 17.78a4.059 4.059 0 01-.498-2.763c.032.02.09.055.131.078l4.44 2.53c.225.13.504.13.73 0l5.42-3.088v2.138a.068.068 0 01-.027.057L9.9 19.288c-1.999 1.136-4.552.46-5.707-1.51h-.001zM3.023 8.216A4.15 4.15 0 015.198 6.41l-.002.151v5.06a.711.711 0 00.364.624l5.42 3.087-1.876 1.07a.067.067 0 01-.063.005l-4.489-2.559c-1.995-1.14-2.679-3.658-1.53-5.63h.001zm15.417 3.54l-5.42-3.088L14.896 7.6a.067.067 0 01.063-.006l4.489 2.557c1.998 1.14 2.683 3.662 1.529 5.633a4.163 4.163 0 01-2.174 1.807V12.38a.71.71 0 00-.363-.623zm1.867-2.773a6.04 6.04 0 00-.132-.078l-4.44-2.53a.731.731 0 00-.729 0l-5.42 3.088V7.325a.068.068 0 01.027-.057L14.1 4.713c2-1.137 4.555-.46 5.707 1.513.487.833.664 1.809.499 2.757h.001zm-11.741 3.81l-1.877-1.068a.065.065 0 01-.036-.051V6.559c.001-2.277 1.873-4.122 4.181-4.12.976 0 1.92.338 2.671.954-.034.018-.092.05-.131.073l-4.44 2.53a.71.71 0 00-.365.623l-.003 6.173v.002zm1.02-2.168L12 9.25l2.414 1.375v2.75L12 14.75l-2.415-1.375v-2.75z" />
+        </svg>
+      );
+    case "antigravity":
+      return <AntigravityMark className={cls} />;
+    case "cursor":
+      return (
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={cls}>
+          <path d="M7.95 16L14.9 12L7.95 8L1 12L7.95 16Z" fill="#737373" />
+          <path d="M14.8992 12V4L7.94922 0V8L14.8992 12Z" fill="#A3A3A3" />
+          <path d="M7.95 0L1 4V12L7.95 8V0Z" fill="#D4D4D4" />
+          <path d="M14.8992 4L7.94922 16V8L14.8992 4Z" fill="#FAFAFA" />
+          <path d="M14.9 4L7.95 8L1 4H14.9Z" fill="#E5E5E5" />
+        </svg>
+      );
+    case "gemini":
+      return (
+        <svg viewBox="0 0 24 24" aria-hidden="true" className={cls}>
+          <defs>
+            <linearGradient id={`${uid}-g`} x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#3186FF" />
+              <stop offset="45%" stopColor="#08B962" />
+              <stop offset="75%" stopColor="#FABC12" />
+              <stop offset="100%" stopColor="#F94543" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"
+            fill={`url(#${uid}-g)`}
+          />
+        </svg>
+      );
+    case "opencode":
+      return (
+        <svg viewBox="0 0 240 300" aria-hidden="true" className={cls}>
+          <path d="M180 240H60V120H180V240Z" fill="currentColor" opacity="0.55" />
+          <path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z" fill="currentColor" />
+        </svg>
+      );
+    case "openclaw":
+      return (
+        <svg viewBox="0 0 120 120" fill="none" aria-hidden="true" className={cls}>
+          <defs>
+            <linearGradient id={`${uid}-oc`} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#ff4d4d" />
+              <stop offset="100%" stopColor="#991b1b" />
+            </linearGradient>
+          </defs>
+          <path d="M60 10 C30 10 15 35 15 55 C15 75 30 95 45 100 L45 110 L55 110 L55 100 C55 100 60 102 65 100 L65 110 L75 110 L75 100 C90 95 105 75 105 55 C105 35 90 10 60 10Z" fill={`url(#${uid}-oc)`} />
+          <circle cx="45" cy="35" r="6" fill="#050810" />
+          <circle cx="75" cy="35" r="6" fill="#050810" />
+          <circle cx="46" cy="34" r="2.5" fill="#00e5cc" />
+          <circle cx="76" cy="34" r="2.5" fill="#00e5cc" />
+        </svg>
+      );
+    case "copilot":
+      return (
+        <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cls}>
+          <path d="M19.245 5.364c1.322 1.36 1.877 3.216 2.11 5.817.622 0 1.2.135 1.592.654l.73.964c.21.278.323.61.323.955v2.62c0 .339-.173.669-.453.868C20.239 19.602 16.157 21.5 12 21.5c-4.6 0-9.205-2.583-11.547-4.258-.28-.2-.452-.53-.453-.868v-2.62c0-.345.113-.679.321-.956l.73-.963c.392-.517.974-.654 1.593-.654l.029-.297c.25-2.446.81-4.213 2.082-5.52 2.461-2.54 5.71-2.851 7.146-2.864h.198c1.436.013 4.685.323 7.146 2.864zm-7.244 4.328c-.284 0-.613.016-.962.05-.123.447-.305.85-.57 1.108-1.05 1.023-2.316 1.18-2.994 1.18-.638 0-1.306-.13-1.851-.464-.516.165-1.012.403-1.044.996a65.882 65.882 0 00-.063 2.884l-.002.48c-.002.563-.005 1.126-.013 1.69.002.326.204.63.51.765 2.482 1.102 4.83 1.657 6.99 1.657 2.156 0 4.504-.555 6.985-1.657a.854.854 0 00.51-.766c.03-1.682.006-3.372-.076-5.053-.031-.596-.528-.83-1.046-.996-.546.333-1.212.464-1.85.464-.677 0-1.942-.157-2.993-1.18-.266-.258-.447-.661-.57-1.108-.32-.032-.64-.049-.96-.05zm-2.525 4.013c.539 0 .976.426.976.95v1.753c0 .525-.437.95-.976.95a.964.964 0 01-.976-.95v-1.752c0-.525.437-.951.976-.951zm5 0c.539 0 .976.426.976.95v1.753c0 .525-.437.95-.976.95a.964.964 0 01-.976-.95v-1.752c0-.525.437-.951.976-.951z" />
+        </svg>
+      );
+    case "deepseek":
+      return (
+        <svg viewBox="0 0 24 24" aria-hidden="true" className={cls}>
+          <path
+            d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588z"
+            fill="#4D6BFE"
+          />
+        </svg>
+      );
+    case "kimi":
+      return (
+        <svg viewBox="0 0 24 25" aria-hidden="true" className={cls}>
+          <path d="M21.7202 0.939941C22.9502 0.939941 23.9502 1.93994 23.9502 3.16994C23.9502 4.39994 22.9502 5.39994 21.7202 5.39994H19.7502C19.6002 5.39994 19.4902 5.27994 19.4902 5.13994V3.16994C19.4902 1.93994 20.4902 0.939941 21.7202 0.939941Z" fill="#1783FF" />
+          <path d="M9.39 13.9501L17.82 5.59012C17.98 5.43012 17.89 5.12012 17.68 5.12012H13.14C13.14 5.12012 13.04 5.14012 13 5.18012L3.92 14.1901C3.78 14.3301 3.57 14.2101 3.57 13.9801V5.39012C3.57 5.24012 3.47 5.12012 3.35 5.12012H0.219999C0.0999993 5.12012 0 5.24012 0 5.39012V23.9201C0 24.0701 0.0999993 24.1901 0.219999 24.1901H3.35C3.47 24.1901 3.57 24.0701 3.57 23.9201V20.1401C3.57 20.0601 3.6 19.9801 3.65 19.9301L6.47 17.1401C6.54 17.0701 6.63 17.0601 6.71 17.1101L14.24 22.6501C15.47 23.4801 16.85 23.9901 18.25 24.1401C18.37 24.1501 18.48 24.0301 18.48 23.8701V20.3101C18.48 20.1701 18.4 20.0601 18.29 20.0501C17.47 19.9201 16.66 19.6001 15.94 19.1101L9.42 14.3901C9.28 14.3001 9.27 14.0701 9.39 13.9501Z" fill="currentColor" />
+        </svg>
+      );
+    case "minimax":
+      return (
+        <svg viewBox="0 0 24 24" aria-hidden="true" className={cls}>
+          <defs>
+            <linearGradient id={`${uid}-mm`} x1="0%" x2="100%" y1="50%" y2="50%">
+              <stop offset="0%" stopColor="#E2167E" />
+              <stop offset="100%" stopColor="#FE603C" />
+            </linearGradient>
+          </defs>
+          <path d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z" fill={`url(#${uid}-mm)`} fillRule="nonzero" />
+        </svg>
+      );
+    case "grok":
+      return (
+        <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cls}>
+          <path d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815" />
+        </svg>
+      );
+    case "qoder":
+      return (
+        <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cls}>
+          <path d="M11.612.574L20.628 5.38c1.745.92 2.748 2.77 2.748 5.076v7.33a1.748 1.748 0 01-2.472 1.59l-1.98-.902a10.2 10.2 0 01-7.179 4.948L2.73 18.67C1.14 17.77 0 15.86 0 13.62V9.56C0 4.28 4.28 0 9.254 0c.84 0 1.63.2 2.358.574z" />
+        </svg>
+      );
+    case "cline":
+      return (
+        <svg viewBox="0 0 113 113" fill="currentColor" aria-hidden="true" className={cls}>
+          <path d="M56.5 9c6.5 0 12 5.3 12 11.7h16c8.2 0 14.9 6.7 14.9 14.9v14.2l11.4 13.9c1.5 1.7 1.5 4.3 0 6l-11.4 13.9v13.6c0 8.2-6.7 14.9-14.9 14.9h-56c-8.2 0-14.9-6.7-14.9-14.9V83.6L2.2 69.7c-1.5-1.7-1.5-4.3 0-6l11.4-13.9V35.6c0-8.2 6.7-14.9 14.9-14.9h16C44.5 14.3 50 9 56.5 9zm28 19.7h-56c-4.1 0-7.5 3.4-7.5 7.5v56c0 4.1 3.4 7.5 7.5 7.5h56c4.1 0 7.5-3.4 7.5-7.5v-56c0-4.1-3.4-7.5-7.5-7.5z" />
+          <rect x="66.1" y="49.8" width="9.6" height="28.8" rx="4.8" />
+          <rect x="37.3" y="49.8" width="9.6" height="28.8" rx="4.8" />
+        </svg>
+      );
+    case "mcp":
+    default:
+      return (
+        <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cls}>
+          <path d="M15.688 2.343a2.588 2.588 0 00-3.61 0l-9.626 9.44a.863.863 0 01-1.203 0 .823.823 0 010-1.18l9.626-9.44a4.313 4.313 0 016.016 0 4.116 4.116 0 011.204 3.54 4.3 4.3 0 013.609 1.18l.05.05a4.115 4.115 0 010 5.9l-8.706 8.537a.274.274 0 000 .393l1.788 1.754a.823.823 0 010 1.18.863.863 0 01-1.203 0l-1.788-1.753a1.92 1.92 0 010-2.754l8.706-8.538a2.47 2.47 0 000-3.54l-.05-.049a2.588 2.588 0 00-3.607-.003l-7.172 7.034-.002.002-.098.097a.863.863 0 01-1.204 0 .823.823 0 010-1.18l7.273-7.133a2.47 2.47 0 00-.003-3.537z" />
+          <path d="M14.485 4.703a.823.823 0 000-1.18.863.863 0 00-1.204 0l-7.119 6.982a4.115 4.115 0 000 5.9 4.314 4.314 0 006.016 0l7.12-6.982a.823.823 0 000-1.18.863.863 0 00-1.204 0l-7.119 6.982a2.588 2.588 0 01-3.61 0 2.47 2.47 0 010-3.54l7.12-6.982z" />
+        </svg>
+      );
+  }
+}
+
+/** 底部「连接 Agent」胶囊按钮：保留倾斜叠放的 OpenAI / Claude / Antigravity 品牌微卡片，并支持当前页选中态 */
+export function ConnectAgentButton({
+  onClick,
+  active,
+  statusTone,
+  className,
+}: {
+  onClick: () => void;
+  active?: boolean;
+  statusTone?: "connected" | "warning" | "idle" | "off";
+  className?: string;
+}) {
+  const { t } = useLanguage();
+  const dotClass =
+    statusTone === "connected"
+      ? "bg-status-success"
+      : statusTone === "warning"
+        ? "bg-status-warning"
+        : statusTone === "off"
+          ? "bg-muted-foreground/45"
+          : "bg-muted-foreground/75";
+  return (
+    <button
+      type="button"
+      aria-current={active ? "page" : undefined}
+      onClick={onClick}
+      className={cn(
+        "inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-full border px-3.5 py-2 text-[13px] leading-snug font-medium text-foreground transition-colors focus-visible:outline focus-visible:outline-ring",
+        active
+          ? "border-foreground/35 bg-muted"
+          : "border-border bg-card/70 hover:border-foreground/30 hover:bg-muted/65",
+        className,
+      )}
+    >
+      {statusTone ? (
+        <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} aria-hidden="true" />
+      ) : null}
+      <span className="truncate whitespace-nowrap">{t("连接 Agent")}</span>
+      <span className="relative h-5 w-[56px] shrink-0" aria-hidden="true">
+        <span className="absolute top-[1px] left-0 flex size-[18px] -rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
+          <AgentBrandLogo brand="openai" className="size-3.5 text-foreground/95" />
+        </span>
+        <span className="absolute top-[1px] left-[18px] flex size-[18px] rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
+          <AgentBrandLogo brand="claude" className="size-3.5" />
+        </span>
+        <span className="absolute top-[1px] left-[36px] flex size-[18px] -rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
+          <AgentBrandLogo brand="antigravity" className="size-3.5" />
+        </span>
+      </span>
+    </button>
+  );
+}

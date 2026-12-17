@@ -7,13 +7,13 @@ export function Notice({ title, children, error = false, tone }: { title: string
   const Icon = variant === "default" ? Info : TriangleAlert;
   return <Alert variant={variant}><Icon aria-hidden="true" /><AlertTitle>{title}</AlertTitle><AlertDescription>{children}</AlertDescription></Alert>;
 }
-export interface Confirmation { title: string; description: string; action: string; execute: () => Promise<boolean> }
+export interface Confirmation { title: string; description: string; action: string; variant?: "default" | "warning" | "danger"; execute: () => Promise<boolean> }
 export function ConfirmAction({ value, close, busy, error, restoreFocus }: { value: Confirmation | null; close: () => void; busy: boolean; error: string | null; restoreFocus: () => void }) {
   const { t, diagnostic } = useLanguage();
   return <AlertDialog open={value !== null} onOpenChange={open => { if (!open && !busy) close(); }}>
     <AlertDialogContent onCloseAutoFocus={event => { event.preventDefault(); restoreFocus(); }}><AlertDialogHeader><AlertDialogTitle>{value?.title}</AlertDialogTitle><AlertDialogDescription>{value?.description}</AlertDialogDescription></AlertDialogHeader>
       {error ? <Notice title={t("操作未完成")} error>{diagnostic(error)}</Notice> : null}
-      <AlertDialogFooter><AlertDialogCancel disabled={busy}>{t("取消")}</AlertDialogCancel><AlertDialogAction disabled={busy} onClick={async event => { event.preventDefault(); if (await value?.execute()) close(); }}>{busy ? t("正在处理…") : value?.action}</AlertDialogAction></AlertDialogFooter>
+      <AlertDialogFooter><AlertDialogCancel disabled={busy}>{t("取消")}</AlertDialogCancel><AlertDialogAction variant={value?.variant ?? "default"} disabled={busy} onClick={async event => { event.preventDefault(); if (await value?.execute()) close(); }}>{busy ? t("正在处理…") : value?.action}</AlertDialogAction></AlertDialogFooter>
     </AlertDialogContent>
   </AlertDialog>;
 }

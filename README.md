@@ -5,7 +5,7 @@
 <h1 align="center">MuseLink</h1>
 
 <p align="center">
-  MuseLink 让 Muse 能安全地连上你自己的 Windows、Linux 与 macOS 电脑，在你授权的范围内读写文件、运行受控命令。它通过 Muse 官方自定义连接器接入，不保存你的 Muse 账号、密码或登录会话，也不模拟登录或调用非官方接口。支持多设备与多 Muse 独立令牌、Tailnet 内网（Serve）或加密公网隧道、写受限沙箱，以及带外隔离的跨设备远程审批（独立 PIN）。
+  MuseLink 是 Muse 的能力扩展器：让 Muse 能指挥你本机上的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等）干活——派任务、等你批准、在隔离副本里执行、拿 Git 证据验收——也能在你授权的范围内读写文件、在写受限沙箱里运行真实命令，跨 Windows、Linux 与 macOS 多台电脑统一调度。它通过 Muse 官方自定义连接器与仅限本机回环的本地 MCP 接入，不保存你的 Muse 账号、密码或登录会话，也不模拟登录或调用非官方接口。所有高风险动作都经你批准，权限按令牌、文件夹和风险档分级。
 </p>
 
 <p align="center">
@@ -28,20 +28,22 @@
   <a href="https://github.com/Aenvo/MuseLink/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aenvo/MuseLink/total"></a>
 </p>
 
-![MuseLink 横幅：Muse on your computer. Your account, untouched. 支持简体中文、English、日本語、한국어，Windows、macOS 与 Linux](assets/muselink-banner.jpg)
+![MuseLink 横幅：Muse, extended. Your account, untouched. 支持简体中文、English、日本語、한국어，Windows、macOS 与 Linux](assets/muselink-banner.jpg)
 
-![MuseLink 概览页，显示连接状态、连接入口和文件访问趋势](assets/readme/zh-cn/overview.png)
+![MuseLink 概览页，显示本机 Agent 协作计数、连接状态、连接入口和文件访问趋势](assets/readme/zh-cn/overview.png)
 
 ## 安全边界
 
-MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题，但不以你的账号安全为代价。
+MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切经官方连接器通道，你批准，它才动手。
 
 - **不碰账号**：通过 Muse 官方自定义连接器接入；不保存你的 Muse 账号、密码或登录会话，不模拟登录，也不调用非官方接口。
-- **没有中间服务器**：完全运行在你自己的电脑上，没有作者运营的云端中转或遥测；你的文件与命令流量只经你选择的 Tailscale 或 Cloudflare 加密通道，在你的电脑与 Muse 之间传输。
-- **权限有界**：每个 Muse 独立专用令牌（磁盘只存哈希），按文件夹限定范围；命令执行默认关闭，开启后跑在写受限沙箱里，高风险操作需经你确认，限时免审批只存内存、到期自动失效。
+- **没有中间服务器**：完全运行在你自己的电脑上，没有作者运营的云端中转或遥测；你的文件与命令流量只经你选择的 Tailscale 或 Cloudflare 加密通道，在你的电脑与 Muse 之间传输，本地 Agent 协作 MCP 仅监听本机回环（`127.0.0.1`）。
+- **权限有界**：每个 Muse 独立专用令牌（磁盘只存哈希），按文件夹与功能开关限定范围；命令执行默认关闭，开启后跑在写受限沙箱里，高风险操作需经你确认，限时免审批只存内存、到期自动失效。
 - **开源可查**：MIT 协议，上述边界都可以对照源码核实。工程细节见[权限与连接边界](#权限与连接边界)，常见疑问见[常见问题](#常见问题)。
 
 ## 核心亮点
+
+- **本机 Agent 协作（Beta）**：Muse 通过本地受控待领箱与仅限本机回环的 MCP 把任务派给你电脑上已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等），桌面/IDE 里的 Agent 主动认领（或由本机 CLI 一键托管启动）并在隔离 Git Worktree 中执行；支持交互式 DAG 依赖画布与级联熔断、方案确认与追问互动、中途换 Agent 接手、最高 10 MiB 图片/文件双向交接；完成后以客观 Diff 与 Git 证据回交审查，反向交接在你批准前对 Muse 严格不可见。Worker 身份为客户端自报、未经验证，界面中明确标注。
 
 - **跨网远程直连，按暴露面选入口**：无需公网固定 IP 或端口映射，提供三种加密 HTTPS 入口——Tailscale Funnel（默认，公网可达，靠令牌鉴权）、Tailscale Serve（仅 Tailnet 内网，入口不出公网）与自有域名 Cloudflare 命名隧道（公网可达，靠令牌鉴权）。不想把入口暴露到公网，就选 Serve，入口只在自己的 Tailnet 里。两种 Tailscale 入口互不误开：Serve 模式不会接管已开启的公网 Funnel，Funnel 模式也不会把已有的 Serve 配置自动升成公网。
 - **多设备按名调度**：同时部署在家用台式机、办公笔记本、Mac 与 Linux 主机上；每台设备独立命名、独立连接器，在 Muse 中按设备名精准点名不串台，支持在线改名与回执同步。
@@ -52,42 +54,42 @@ MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题�
 
 ## 界面预览
 
-右下角的配置指引会带你完成文件授权、准备连接入口、接入 Muse 和首次试用。之后可以在「连接」按暴露面切换 Tailnet 内网 / 公网入口并管理多 Muse 独立令牌，在「文件权限」调整目录授权、命令沙箱、跨设备远程审批与分档限时免审批。
+新版左栏工作台将「概览」「协作」「连接」「权限」「跨设备」「日志」整合为清晰的工作流，Windows 端采用无边框暗色顶栏。通过侧栏底部「连接 Agent」即可将 Claude Code、Codex、Antigravity、Cursor 等接入本机回环 MCP，在「协作」画布审阅 Diff、处理依赖并安全合并。
 
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/setup-guide.png"><img src="assets/readme/zh-cn/setup-guide.png" alt="连接页按暴露面选择连接入口，支持 Tailscale Serve 仅 Tailnet 内网、Funnel 与自定义端口"></a><br>
-      <sub>连接方式 · Tailscale Serve 内网 / 公网按需选择</sub>
+      <a href="assets/readme/zh-cn/collab-canvas.png"><img src="assets/readme/zh-cn/collab-canvas.png" alt="协作页交互式 DAG 依赖画布与右侧可调宽详情抽屉，展示任务依赖、Git Diff 审阅与反向交接"></a><br>
+      <sub>协作画布 · DAG 依赖、客观 Diff 与反向交接</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/file-access.png"><img src="assets/readme/zh-cn/file-access.png" alt="文件权限页的跨设备远程审批设置，展示路由策略、独立高风险确认密码与已配对设备列表"></a><br>
-      <sub>跨设备设置 · 路由策略、PIN 锁与审批设备</sub>
+      <a href="assets/readme/zh-cn/connect-agent.png"><img src="assets/readme/zh-cn/connect-agent.png" alt="连接 Agent 页，展示本机回环 MCP 开关、已接入 Agent 列表与一键配置"></a><br>
+      <sub>连接 Agent · 本机回环 MCP 与一键接入</sub>
+    </td>
+    <td width="33%" align="center">
+      <a href="assets/readme/zh-cn/setup-guide.png"><img src="assets/readme/zh-cn/setup-guide.png" alt="连接页按暴露面选择连接入口与多 Muse 独立令牌管理"></a><br>
+      <sub>连接方式 · Tailnet 内网 Serve / 公网与多 Muse 令牌</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center">
+      <a href="assets/readme/zh-cn/token-editor.png"><img src="assets/readme/zh-cn/token-editor.png" alt="编辑 Muse 令牌弹窗，展示受控操作开关、协作开关与树形文件夹勾选列表"></a><br>
+      <sub>权限细分 · 协作开关、操作与树形目录</sub>
+    </td>
+    <td width="33%" align="center">
+      <a href="assets/readme/zh-cn/file-access.png"><img src="assets/readme/zh-cn/file-access.png" alt="权限页的目录授权、三平台命令沙箱与跨设备远程审批设置"></a><br>
+      <sub>权限与跨设备 · 沙箱、路由策略与独立 PIN</sub>
     </td>
     <td width="33%" align="center">
       <a href="assets/readme/zh-cn/timed-grant-dialog.png"><img src="assets/readme/zh-cn/timed-grant-dialog.png" alt="分档限时免审批确认弹窗，展示多 Muse 令牌并发勾选、沙箱内免审批与完全放行档位、自定义天数与结构化风险提示"></a><br>
       <sub>限时免审批 · 多 Muse 勾选与分档风控</sub>
     </td>
   </tr>
-  <tr>
-    <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/multi-tokens.png"><img src="assets/readme/zh-cn/multi-tokens.png" alt="连接页的多 Muse 命名专用令牌列表，展示名称同步、备注与待首次接入状态"></a><br>
-      <sub>多 Muse 管理 · 独立令牌与名称同步</sub>
-    </td>
-    <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/token-editor.png"><img src="assets/readme/zh-cn/token-editor.png" alt="编辑 Muse 令牌弹窗，展示受控操作开关与树形文件夹勾选列表"></a><br>
-      <sub>权限细分 · 操作开关与树形目录</sub>
-    </td>
-    <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/approval-dialog.png"><img src="assets/readme/zh-cn/approval-dialog.png" alt="本机命令审批弹窗，展示发起请求的 Muse 身份核对、可点击目录、一键复制命令与 3 分钟倒计时"></a><br>
-      <sub>本机审批 · 发起 Muse 身份核对与 3 分钟倒计时</sub>
-    </td>
-  </tr>
 </table>
 
 ### 跨设备远程审批台（独立网页）
 
-无需在手机或另一台电脑上安装任何客户端，直接通过浏览器打开受控电脑的 `/approval` 地址并用 3 分钟一次性配对码绑定，即可远程审批命令、管理限时免审批与执行 L1 紧急停用：
+无需在手机或另一台电脑上安装任何客户端，直接通过浏览器打开受控电脑的 `/approval` 地址并用 3 分钟一次性配对码绑定，即可远程审批协作任务、反向交接与受控命令、管理限时免审批或执行 L1 紧急停用（即使关闭远程命令执行也可独立开启）：
 
 <table>
   <tr>
@@ -96,18 +98,19 @@ MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题�
       <sub>配对登录页 · 3 分钟一次性配对码与带外隔离声明</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/zh-cn/web-approval-console.png"><img src="assets/readme/zh-cn/web-approval-console.png" alt="跨设备远程审批控制台，展示待审批高风险命令与 PIN 校验、限时免审批开关、L1 令牌紧急停用与分页最近执行记录"></a><br>
+      <a href="assets/readme/zh-cn/web-approval-console.png"><img src="assets/readme/zh-cn/web-approval-console.png" alt="跨设备远程审批控制台，展示待审批任务与高风险命令、PIN 校验、限时免审批开关、L1 令牌紧急停用与分页记录"></a><br>
       <sub>审批控制台 · 实时审批、PIN 锁、L1 紧急停用与分页记录</sub>
     </td>
   </tr>
 </table>
 
-以上全部截图均来自 MuseLink `v0.6.0`–`v0.6.3` 界面，所用设备名、目录、地址、令牌与访问统计均为虚拟演示数据，不含任何真实环境信息。
+以上全部截图均来自 MuseLink `v0.7.0` 界面，所用设备名、目录、地址、令牌、任务与访问统计均为虚拟演示数据，不含任何真实环境信息。
 
 ## 功能概览
 
 | 能力 | 可以做什么 |
 | --- | --- |
+| 本机 Agent 协作（Beta） | 通过仅限 `127.0.0.1` 的本地 MCP 与受控待领箱，让 Muse 向本机 Claude Code、Codex、Antigravity、Cursor 等派发异步任务；内置多任务空间、交互式 DAG 依赖画布与级联熔断、受管 Git Worktree 隔离开发与客观 Diff 审阅、方案确认/追问回复、中途换 Agent 接手、≤10 MiB 图片/文件双向交接，以及本机 CLI 一键托管与合并冲突引导。 |
 | 远程安全直连 | 无需公网固定 IP 或端口转发，默认使用 Tailscale Funnel，同时支持 Tailscale Serve（仅 Tailnet 内网、不暴露公网）与 Cloudflare 命名隧道（自有域名），灵活适配 Muse 云电脑公网与同 Tailnet 内网加密访问。 |
 | 多设备协同 | 同时接入多台 Windows / Linux / macOS 电脑；每台设备拥有独立名称、连接器与专用令牌，在 Muse 中按设备名精准点名不串台，支持在线改名与回执自动同步。 |
 | 文件授权 | 选择指定文件夹及其子目录，或从本机固定磁盘中选择授权范围，默认保护凭证与敏感系统路径。 |
@@ -148,6 +151,7 @@ MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题�
 3. 生成 Muse 专用令牌并准备好所选连接方式：Funnel 按指引授权公网入口，Serve 需确认运行 Muse 的云电脑已加入同一 Tailnet，Cloudflare 在「连接」页配置域名与命名隧道；随后开启连接并验证入口。
 4. 保存这台电脑的设备名称，再把接入说明发给 Muse。确认 Muse 使用该名称创建或更新连接器，把专用令牌粘贴到 Muse 发来的安全卡片。
 5. 在授权范围内挑一份无敏感内容的文件试读，核对 Muse 返回的内容。
+6. **（可选）接入本机编程 Agent 协作**：点击左侧栏底部的「连接 Agent」，复制配置或 CLI 命令将本机 Claude Code、Codex、Antigravity 或 Cursor 接入 `127.0.0.1` 本地 MCP；之后在 Muse 中直接派发任务，在「协作」页确认放行、审阅 Git Diff 并安全合并回主目录。
 
 接入多台电脑时，每台电脑使用不同的设备名称、独立的连接器和专用令牌。请在 Muse 中点名要访问的设备，例如「在笔记本上找 `hello.txt`」。在「连接」页可以修改设备名称。已接入的设备改名后，复制改名说明并粘贴给 Muse。收到 Muse 的回执后，待更新状态会自动清除。也可以在 Muse 确认新名称后，回到「连接」页手动确认。
 
@@ -158,6 +162,8 @@ MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题�
 **导出日志**默认每类仅取最近 1,000 条；如需排查更早记录，打开「包含更早的历史日志」可由本机原生流式检索保留的历史归档，并在环境快照中附带覆盖范围摘要。暂停同步时，列表保持冻结而导出仍读取符合当前条件的最新日志；读取异常时可重试或确认导出可用记录（含尚未写入磁盘的记录），单次导出上限为 32 MiB。按 Muse 清理日志仅在令牌存储核验通过时按 `token_id` 精确删除已移除 Muse 的访问记录，保留归属不明的历史记录与全部运行日志。
 
 ## 权限与连接边界
+
+- **本机 Agent 协作与回环 MCP 隔离（Beta）**：本地 MCP 服务严格仅绑定 `127.0.0.1` 并采用独立 `mcp_` 令牌，不经公网隧道暴露；仅授予 `agent_tasks` 权限且具备可读写本地根目录的 Muse 令牌可派发协作任务。代码修改默认隔离在受管 Git Worktree 独立副本中，已验收副本合并回原分支前会复核敏感路径并严格保护原项目主目录未提交改动；Worker 身份由本机客户端自报且未经验证（界面明确标注），验收以 MuseLink 独立采集的 Git 证据为准；反向交接（Agent → Muse）在经你本机或远程审批确认前对 Muse 严格不可见，本地只读源校验允许已授权目录与任务自有工作树/交接目录（排除 `.git`、凭证与 `record.json`），严格拦截路径穿越与越权访问；跨设备远程审批台（`/approval`）已与远程命令开关解耦，可独立用于审批协作任务与反向交接。
 
 - **文件与敏感路径保护**：Muse 的操作受已保存的授权范围和当前系统账户权限约束。目录选择按文件系统目录对象去重，大小写敏感卷上同名异大小写的目录可分别授权。默认排除凭证私钥目录、含令牌配置与浏览器凭证库（如 `~/.muse-bridge`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.docker`、`~/.kube`、`~/.azure`、gcloud、`~/.npmrc`、`~/.pypirc`、macOS `~/Library/Keychains` 及 Chrome / Edge / Firefox 凭证容器），并对系统目录、启动项、Shell Profile、`.gitconfig` 与程序自身目录（含 macOS `.app` 包）启用默认写保护；文件读取与原子写入通过已校验的内核句柄完成。Windows 文件夹模式与管理本机磁盘模式均支持授权局域网 SMB/UNC 网络共享目录（映射盘符自动归一化为规范 UNC 路径，仅开放文件读写与按需搜索（同时包含本机与网络目录的混合搜索支持游标翻页并在索引或范围变更时要求重新查询，子目录令牌结果严格隔离），禁止命令执行，不纳入 Everything 持续监控，单根离线时仅该网络目录返回 503 而不阻塞启动或影响本机磁盘；注意 SMB 客户端无法检测共享服务器端的符号链接或阻止共享主机侧并发修改）。
 - **每工作区独立写受限沙箱**：命令执行支持 Windows、Linux 与 macOS 且默认关闭，需在「文件权限」开启并至少授权一个可读写的项目范围后才会向 Muse 公布命令工具（开启后请重新复制接入说明发给 Muse）。Windows 采用 `CreateRestrictedToken(WRITE_RESTRICTED)` + 每工作区 SHA-256 派生 SID + `JobObject` 硬限制，锁定工作区内 `.git/hooks` 与 `.git/config` 不可写并在运行期间以不可继承守卫句柄阻止重命名/删除 `.git` 及 hooks（注意受限令牌仍含 `Everyone`/`RESTRICTED` SID，对二者可写的位置同样可写）；Linux 优先采用 `bubblewrap`（只读根文件系统、仅工作区与隔离临时目录可写、`--unshare-pid --die-with-parent`、锁死 `.git/hooks` 只读并遮蔽 `~/.muse-bridge` / `~/.ssh` 等敏感目录），在未装 `bwrap` 或非特权 userns 受限时自动回退至内核原生 Landlock LSM（Kernel ≥ 5.13）；macOS 基于系统内置 `/usr/bin/sandbox-exec`（Seatbelt）动态生成写受限配置（默认拒绝全盘写入、仅放行当前工作区与单任务临时目录、锁死 `.git/hooks` 与 `.git/config` 不可写并禁止重命名/删除或覆写 `.git`、拦截 `LaunchAgents`/`LaunchDaemons` 写入，并遮蔽 `~/.muse-bridge`、`~/.ssh`、`~/Library/Keychains` 等敏感目录）；Linux 与 macOS 均配合独立进程组（`setsid`/`killpg`）清理整棵子进程树；所有平台均禁止直接对盘符或 `/` 根目录执行、剥离内部与凭证类环境变量、沙箱不可用时严格失败收口（绝不静默降级无沙箱）。
@@ -182,9 +188,17 @@ MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题�
 
 ## 常见问题
 
-### Muse 自己不能访问我电脑上的文件，为什么需要 MuseLink？
+### 官方已经出了 Muse 桌面应用，为什么还需要 MuseLink？
 
-Muse 运行在云端，本身碰不到你本地的文件和开发环境。MuseLink 在你自己的电脑上运行一个受控本地服务，经加密隧道把你授权范围内的文件与命令能力开放给 Muse，授权范围之外一律拒绝（详见 [使用指南](#使用指南) 与 [权限与连接边界](#权限与连接边界)）。
+官方客户端让 Muse 能直接操作单台 Windows 电脑的文件与窗口，但写死了没有终端/Shell，无法运行命令和脚本，也暂无 Linux 版、跨机多设备治理或本地编程 Agent 编排能力。MuseLink 与官方客户端定位互补：**官方让 Muse 能动手，MuseLink 让它能指挥本机编程 Agent（Claude Code、Codex、Antigravity、Cursor 等）、在写受限沙箱里运行真实命令、按独立令牌与目录树统一管理 Windows / Linux / macOS 多台电脑**——全链路走官方自定义连接器，不碰你的账号（详见 [安全边界](#安全边界) 与 [权限与连接边界](#权限与连接边界)）。
+
+### 本机 Agent 协作会直接改乱我当前正在写的代码分支吗？
+
+默认不会。对于 Git 仓库，MuseLink 默认为每个任务创建独立的受管 Git Worktree 副本供本机 Agent 开发，不会触碰你当前工作目录；任务验收通过后由你审阅客观 Diff 再手动点「合并变动到主目录」，且合并前会检查原项目工作区干净状态并拒绝覆盖你未提交的本地修改（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 只用本机 Agent 协作、不开启远程命令执行，也能用手机远程审批任务吗？
+
+可以。跨设备远程审批台（`/approval`）现已与「远程命令执行」开关解耦：你可以保持远程命令执行完全关闭，仅在「权限」中开启跨设备远程审批，通过手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接（详见 [权限与连接边界](#权限与连接边界)）。
 
 ### 需要公网 IP 或者做端口映射吗？
 

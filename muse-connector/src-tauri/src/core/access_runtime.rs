@@ -682,6 +682,11 @@ impl AccessRuntime {
             && write_roots.iter().any(|(alias, path)| {
                 !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
             });
+        let effective_agent_tasks = record.enabled
+            && principal.allows_agent_tasks()
+            && write_roots.iter().any(|(alias, path)| {
+                !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+            });
         let mut union = BTreeSet::new();
         for alias in search_roots
             .keys()
@@ -727,6 +732,7 @@ impl AccessRuntime {
             token_hint: record.token_hint.clone(),
             enabled: record.enabled,
             scopes: record.scopes,
+            agent_task_inbox_mode: record.agent_task_inbox_mode,
             roots: record
                 .roots
                 .as_ref()
@@ -737,6 +743,7 @@ impl AccessRuntime {
             effective_read,
             effective_write,
             effective_exec,
+            effective_agent_tasks,
             effective_roots: union.into_iter().collect(),
             has_effective_grant,
             has_pending_secret,
@@ -901,6 +908,7 @@ impl AccessRuntime {
             token_hint,
             enabled: true,
             scopes: draft.scopes,
+            agent_task_inbox_mode: draft.agent_task_inbox_mode,
             roots,
             created_at: now_iso(),
             last_used_at: None,
@@ -968,6 +976,7 @@ impl AccessRuntime {
             entry.record.note = note;
             entry.record.enabled = update.enabled;
             entry.record.scopes = update.scopes;
+            entry.record.agent_task_inbox_mode = update.agent_task_inbox_mode;
             entry.record.roots = roots;
             let updated_record = entry.record.clone();
             agent_tokens::save_store(&self.agent_tokens_path, &next)
@@ -1463,6 +1472,70 @@ impl AccessRuntime {
             return Err(ERR_NOT_AUTHORIZED);
         }
         self.resolve_agent_file(op, alias, relative)
+    }
+
+    /// 校验本机 Agent 反向交接引用的本地源文件路径：
+    /// 仅允许位于当前已授权可读根目录或系统临时目录内，严禁网络路径、重解析点/符号链接与受保护目录。
+    pub(crate) fn resolve_local_handoff_source(
+        &self,
+        raw_path: &str,
+    ) -> Result<super::path_guard::Resolved, &'static str> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.len() > super::path_guard::MAX_RELATIVE_PATH_BYTES
+        {
+            return Err(super::path_guard::ERR_INVALID);
+        }
+        let candidate = PathBuf::from(trimmed);
+        if !candidate.is_absolute() {
+            return Err(super::path_guard::ERR_INVALID);
+        }
+        if super::access::is_network_path(&candidate) {
+            return Err(ERR_NOT_AUTHORIZED);
+        }
+        reject_reparse_ancestors(&candidate).map_err(|_| super::access::ERR_REPARSE)?;
+        let canonical =
+            std::fs::canonicalize(&candidate).map_err(|_| super::path_guard::ERR_INVALID)?;
+        if super::access::is_network_path(&canonical) {
+            return Err(ERR_NOT_AUTHORIZED);
+        }
+        let task_artifact_base = resolve_managed_task_artifact_base(&canonical, &self.index_home);
+        if task_artifact_base.is_none() && protected_path(&canonical, &self.protected) {
+            return Err(super::access::ERR_PROTECTED);
+        }
+
+        let mut allowed_bases: Vec<PathBuf> = self
+            .agent_roots(Operation::Read)
+            .unwrap_or_default()
+            .into_values()
+            .filter(|p| !super::access::is_network_path(p))
+            .collect();
+        if let Some(base) = task_artifact_base {
+            allowed_bases.push(base);
+        }
+        allowed_bases.push(std::env::temp_dir());
+
+        for base in allowed_bases {
+            let Ok(canon_base) = std::fs::canonicalize(&base) else {
+                continue;
+            };
+            if let Ok(rel) = canonical.strip_prefix(&canon_base) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.is_empty() {
+                    return Err(super::path_guard::ERR_INVALID);
+                }
+                let mut resolved = super::path_guard::resolve(
+                    &BTreeMap::from([("src".to_owned(), canon_base)]),
+                    "src",
+                    &rel_str,
+                )?;
+                resolved.reject_reparse = true;
+                return Ok(resolved);
+            }
+        }
+        Err(ERR_NOT_AUTHORIZED)
     }
 
     fn all_global_authorized_roots(&self) -> BTreeMap<String, PathBuf> {
@@ -3346,6 +3419,46 @@ fn inside(path: &Path, root: &Path) -> bool {
         .is_ok_and(|canon_root| super::access::within(path, &canon_root))
 }
 
+/// 仅对 MuseLink 自管的任务副本（`<home>/worktrees/<task_id>/...`，排除 `.git`）与
+/// 任务交接目录（`<home>/agent-tasks/tasks/<task_id>/handoff/...`）返回允许的只读根路径，
+/// 避免与受保护的根级凭证/配置文件混淆。
+fn resolve_managed_task_artifact_base(canonical: &Path, bridge_home: &Path) -> Option<PathBuf> {
+    if let Ok(canon_wt) = std::fs::canonicalize(bridge_home.join("worktrees"))
+        && let Ok(rel) = canonical.strip_prefix(&canon_wt)
+    {
+        let mut comps = rel.components();
+        if let Some(std::path::Component::Normal(task_id)) = comps.next() {
+            let rest: Vec<_> = comps.collect();
+            let has_git_segment = rest.iter().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(seg) if seg.eq_ignore_ascii_case(".git")
+                )
+            });
+            if !rest.is_empty() && !has_git_segment {
+                return Some(canon_wt.join(task_id));
+            }
+        }
+    }
+
+    if let Ok(canon_tasks) = std::fs::canonicalize(bridge_home.join("agent-tasks").join("tasks"))
+        && let Ok(rel) = canonical.strip_prefix(&canon_tasks)
+    {
+        let mut comps = rel.components();
+        if let (
+            Some(std::path::Component::Normal(task_id)),
+            Some(std::path::Component::Normal(sub)),
+            Some(_),
+        ) = (comps.next(), comps.next(), comps.next())
+            && sub.eq_ignore_ascii_case("handoff")
+        {
+            return Some(canon_tasks.join(task_id).join(sub));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::agent_tokens::AgentTokenScopes;
@@ -3519,6 +3632,7 @@ mod tests {
                     note: "backend".into(),
                     scopes: AgentTokenScopes::default(),
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |secret| redaction = secret.into(),
@@ -4148,8 +4262,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(BTreeSet::from(["workspace/frontend".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4298,8 +4414,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        agent_tasks: false,
                     },
                     roots: Some(BTreeSet::from(["orders".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 true,
                 |_| {},
@@ -4345,8 +4463,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 true,
                 |_| {},
@@ -4419,8 +4539,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 true,
                 |_| {},
@@ -4601,8 +4723,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(BTreeSet::from(["work/allowed".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4617,8 +4741,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4698,8 +4824,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4778,8 +4906,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub_a".into()])),
+                    agent_task_inbox_mode: super::agent_tokens::AgentTaskInboxMode::StrictApproval,
                 },
                 false,
                 |_| {},
@@ -5061,6 +5191,164 @@ mod tests {
             AgentSearchError::Search(SearchError::ExternalUnavailable)
         ));
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn local_handoff_source_honors_folder_read_grants_and_blocks_outside_paths() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("qa-handoff-{}", token::generate()));
+        let _ = std::fs::remove_dir_all(&base);
+        let readable_root = base.join("readable");
+        let write_only_root = base.join("write-only");
+        let outside_root = base.join("outside");
+        let home = base.join("home");
+        std::fs::create_dir_all(&readable_root).unwrap();
+        std::fs::create_dir_all(&write_only_root).unwrap();
+        std::fs::create_dir_all(&outside_root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let allowed_png = readable_root.join("shot.png");
+        let write_only_png = write_only_root.join("no-read.png");
+        let outside_png = outside_root.join("secret.png");
+        let home_secret = home.join("protected-secret.txt");
+        std::fs::write(&allowed_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&write_only_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&outside_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&home_secret, b"secret").unwrap();
+
+        let temp_png =
+            std::env::temp_dir().join(format!("muselink-handoff-qa-{}.png", token::generate()));
+        std::fs::write(&temp_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (runtime, open_error) = AccessRuntime::open(&profile);
+        assert!(open_error.is_none());
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([
+                ("readable".into(), readable_root.clone()),
+                ("write_only".into(), write_only_root.clone()),
+            ]),
+            network_roots: BTreeMap::new(),
+            folder_grants: Some(BTreeMap::from([
+                (
+                    "readable".into(),
+                    crate::core::access::FolderGrant {
+                        search: true,
+                        read: true,
+                        write: false,
+                    },
+                ),
+                (
+                    "write_only".into(),
+                    crate::core::access::FolderGrant {
+                        search: false,
+                        read: false,
+                        write: true,
+                    },
+                ),
+            ])),
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        runtime.save(policy, false).unwrap();
+
+        // 1) File inside an authorized readable folder succeeds.
+        let resolved_allowed = runtime
+            .resolve_local_handoff_source(&allowed_png.to_string_lossy())
+            .expect("readable authorized folder file should be allowed");
+        assert!(resolved_allowed.reject_reparse);
+
+        // 2) File inside a folder without read grant is rejected.
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&write_only_png.to_string_lossy())
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
+
+        // 3) File outside authorized folders is rejected.
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&outside_png.to_string_lossy())
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
+
+        // 4) File inside system temp_dir succeeds.
+        let resolved_temp = runtime
+            .resolve_local_handoff_source(&temp_png.to_string_lossy())
+            .expect("system temp dir file should be allowed");
+        assert!(resolved_temp.reject_reparse);
+
+        // 5) Protected app data path is rejected with ERR_PROTECTED.
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&home_secret.to_string_lossy())
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+
+        // 6) Managed worktree file and task handoff dir file under home are allowed,
+        // while worktree .git metadata and task record.json remain protected.
+        let wt_png = home.join("worktrees").join("tsk_demo").join("preview.png");
+        let wt_git = home
+            .join("worktrees")
+            .join("tsk_demo")
+            .join(".git")
+            .join("config");
+        let handoff_md = home
+            .join("agent-tasks")
+            .join("tasks")
+            .join("tsk_demo")
+            .join("handoff")
+            .join("qa-notes.md");
+        let record_json = home
+            .join("agent-tasks")
+            .join("tasks")
+            .join("tsk_demo")
+            .join("record.json");
+        std::fs::create_dir_all(wt_png.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(wt_git.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(handoff_md.parent().unwrap()).unwrap();
+        std::fs::write(&wt_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&wt_git, b"[core]\n").unwrap();
+        std::fs::write(&handoff_md, b"# ok\n").unwrap();
+        std::fs::write(&record_json, b"{}").unwrap();
+
+        assert!(
+            runtime
+                .resolve_local_handoff_source(&wt_png.to_string_lossy())
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .resolve_local_handoff_source(&handoff_md.to_string_lossy())
+                .is_ok()
+        );
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&wt_git.to_string_lossy())
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&record_json.to_string_lossy())
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+
+        let _ = std::fs::remove_file(temp_png);
         let _ = std::fs::remove_dir_all(base);
     }
 }

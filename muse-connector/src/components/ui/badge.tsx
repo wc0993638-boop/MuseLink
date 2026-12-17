@@ -15,6 +15,8 @@ const badgeVariants = cva(
           "border-danger-border bg-danger-surface text-danger-foreground",
         warning:
           "border-status-warning/45 bg-banner-sandbox-bg/45 text-warning-foreground",
+        info:
+          "border-link-accent/45 bg-link-accent/15 text-link-accent",
         destructive:
           "bg-destructive text-white focus-visible:ring-destructive/20 dark:bg-destructive/60 dark:focus-visible:ring-destructive/40 [a&]:hover:bg-destructive/90",
         outline:

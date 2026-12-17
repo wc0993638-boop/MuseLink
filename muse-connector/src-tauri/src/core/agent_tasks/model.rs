@@ -1,0 +1,1085 @@
+//! Agent 任务总线核心数据模型：多任务空间、任务节点、抗带偏契约与外部 Worker 预留结构。
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_SPACE_ID: &str = "default";
+pub const MAX_TITLE_CHARS: usize = 120;
+pub const MAX_GOAL_CHARS: usize = 1000;
+pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+pub const MAX_CRITERIA_ITEMS: usize = 12;
+pub const MAX_CRITERION_CHARS: usize = 300;
+pub const MAX_OUT_OF_SCOPE_ITEMS: usize = 8;
+pub const MAX_SCOPE_PATHS: usize = 32;
+pub const MAX_CONTEXT_REFS: usize = 24;
+pub const MAX_PATH_ITEM_CHARS: usize = 260;
+pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
+pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+pub const MAX_EXTERNAL_REF_BYTES: usize = 2 * 1024;
+pub const MAX_PLAN_FILES: usize = 64;
+pub const MAX_QUESTION_OPTIONS: usize = 8;
+pub const DEFAULT_TIMEOUT_SEC: u64 = 1800;
+pub const MIN_TIMEOUT_SEC: u64 = 60;
+pub const MAX_TIMEOUT_SEC: u64 = 7200;
+pub const DEFAULT_MAX_REVISIONS: u32 = 3;
+pub const MAX_ALLOWED_REVISIONS: u32 = 5;
+pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
+pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 8;
+pub const DEFAULT_MAX_INBOX_HANDOFFS: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskSpace {
+    pub space_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd_rel: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskStatus {
+    WaitingDependencies,
+    BlockedByDependency,
+    AwaitingMuseAck,
+    MuseAcked,
+    AwaitingApproval,
+    Queued,
+    Claimed,
+    Planning,
+    AwaitingPlanReview,
+    Running,
+    NeedsInput,
+    AwaitingReview,
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Denied,
+    Expired,
+    EscalatedToUser,
+}
+
+impl AgentTaskStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed
+                | Self::MuseAcked
+                | Self::Failed
+                | Self::TimedOut
+                | Self::Cancelled
+                | Self::Denied
+                | Self::Expired
+                | Self::EscalatedToUser
+        )
+    }
+
+    pub fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
+
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingApproval
+                | Self::AwaitingPlanReview
+                | Self::NeedsInput
+                | Self::AwaitingReview
+                | Self::EscalatedToUser
+                | Self::BlockedByDependency
+                | Self::AwaitingMuseAck
+        )
+    }
+
+    pub fn available_actions(self) -> Vec<&'static str> {
+        match self {
+            Self::AwaitingApproval => vec!["cancel"],
+            Self::AwaitingPlanReview => vec!["approve_plan", "reject_plan", "comment", "cancel"],
+            Self::NeedsInput => vec!["answer", "comment", "cancel"],
+            Self::AwaitingReview => vec!["accept", "request_revision", "comment"],
+            Self::AwaitingMuseAck => vec!["ack"],
+            _ if self.is_active() => vec!["comment", "cancel"],
+            _ => vec![],
+        }
+    }
+
+    pub fn visible_to_mcp(self) -> bool {
+        !matches!(self, Self::AwaitingApproval | Self::Denied | Self::Expired)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    Inplace,
+    #[default]
+    ManagedWorktree,
+    ExternalWorktree,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskSpec {
+    pub title: String,
+    pub goal: String,
+    pub root: String,
+    #[serde(default)]
+    pub cwd: String,
+    pub acceptance_criteria: Vec<String>,
+    pub out_of_scope: Vec<String>,
+    #[serde(default)]
+    pub scope_paths: Vec<String>,
+    #[serde(default)]
+    pub context_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default = "default_require_plan_review")]
+    pub require_plan_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default = "default_timeout_sec")]
+    pub timeout_sec: u64,
+    #[serde(default = "default_max_revisions")]
+    pub max_revisions: u32,
+    pub idempotency_key: String,
+}
+
+fn default_require_plan_review() -> bool {
+    true
+}
+
+fn default_timeout_sec() -> u64 {
+    DEFAULT_TIMEOUT_SEC
+}
+
+fn default_max_revisions() -> u32 {
+    DEFAULT_MAX_REVISIONS
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTaskSubmitRequest {
+    pub title: String,
+    pub goal: String,
+    pub root: String,
+    #[serde(default)]
+    pub cwd: String,
+    pub acceptance_criteria: Vec<String>,
+    pub out_of_scope: Vec<String>,
+    #[serde(default)]
+    pub scope_paths: Vec<String>,
+    #[serde(default)]
+    pub context_refs: Vec<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default = "default_require_plan_review")]
+    pub require_plan_review: bool,
+    #[serde(default)]
+    pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(default)]
+    pub space: Option<String>,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub max_revisions: Option<u32>,
+    pub idempotency_key: String,
+}
+
+impl AgentTaskSubmitRequest {
+    pub fn validate(self) -> Result<TaskSpec, String> {
+        let title = sanitize_single_line(&self.title, MAX_TITLE_CHARS);
+        if title.is_empty() {
+            return Err("title is required".to_owned());
+        }
+        let goal = sanitize_multiline(&self.goal, MAX_GOAL_CHARS);
+        if goal.is_empty() {
+            return Err("goal is required".to_owned());
+        }
+        let root = self.root.trim().to_owned();
+        if root.is_empty() {
+            return Err("root is required".to_owned());
+        }
+        let cwd = self.cwd.trim().replace('\\', "/");
+        if cwd.contains('\0') {
+            return Err("invalid cwd".to_owned());
+        }
+        let acceptance_criteria = clean_list(
+            self.acceptance_criteria,
+            1,
+            MAX_CRITERIA_ITEMS,
+            MAX_CRITERION_CHARS,
+            "acceptance_criteria",
+        )?;
+        let out_of_scope = clean_list(
+            self.out_of_scope,
+            1,
+            MAX_OUT_OF_SCOPE_ITEMS,
+            MAX_CRITERION_CHARS,
+            "out_of_scope",
+        )?;
+        let scope_paths = clean_relative_paths(self.scope_paths, MAX_SCOPE_PATHS, "scope_paths")?;
+        let context_refs =
+            clean_relative_paths(self.context_refs, MAX_CONTEXT_REFS, "context_refs")?;
+        let instructions = match self.instructions {
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err("invalid instructions".to_owned());
+                }
+                if raw.len() > MAX_INSTRUCTIONS_BYTES {
+                    return Err("instructions exceeds 16 KiB limit".to_owned());
+                }
+                let trimmed = raw.trim().to_owned();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => None,
+        };
+        let space = self.space.and_then(|s| {
+            let clean = sanitize_single_line(&s, 64);
+            (!clean.is_empty()).then_some(clean)
+        });
+        let parent_task_id = self.parent_task_id.and_then(|s| {
+            let clean = s.trim().to_owned();
+            (!clean.is_empty() && clean.len() <= 64).then_some(clean)
+        });
+        let depends_on = clean_dependencies(self.depends_on)?;
+        let timeout_sec = self
+            .timeout_sec
+            .unwrap_or(DEFAULT_TIMEOUT_SEC)
+            .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC);
+        let max_revisions = self
+            .max_revisions
+            .unwrap_or(DEFAULT_MAX_REVISIONS)
+            .clamp(1, MAX_ALLOWED_REVISIONS);
+        let idempotency_key = self.idempotency_key.trim().to_owned();
+        if idempotency_key.is_empty()
+            || idempotency_key.len() > MAX_IDEMPOTENCY_KEY_CHARS
+            || idempotency_key.chars().any(char::is_control)
+        {
+            return Err("idempotency_key is required (1..=128 printable chars)".to_owned());
+        }
+
+        Ok(TaskSpec {
+            title,
+            goal,
+            root,
+            cwd,
+            acceptance_criteria,
+            out_of_scope,
+            scope_paths,
+            context_refs,
+            instructions,
+            require_plan_review: self.require_plan_review,
+            workspace_mode: self.workspace_mode,
+            space,
+            parent_task_id,
+            depends_on,
+            timeout_sec,
+            max_revisions,
+            idempotency_key,
+        })
+    }
+}
+
+impl TaskSpec {
+    /// Deterministic SHA-256 hash of the task contract bound to approvals.
+    pub fn compute_hash(&self) -> String {
+        let canonical = serde_json::to_vec(self).unwrap_or_default();
+        let digest = Sha256::digest(&canonical);
+        format!("sha256-{digest:x}")
+    }
+}
+
+fn default_identity_source() -> String {
+    "self_reported".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerIdentity {
+    pub worker_kind: String,
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<Value>,
+    #[serde(default)]
+    pub identity_verified: bool,
+    #[serde(default = "default_identity_source")]
+    pub identity_source: String,
+}
+
+impl WorkerIdentity {
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.worker_kind = sanitize_single_line(&self.worker_kind, 48);
+        if self.worker_kind.is_empty() {
+            return Err("worker_kind is required".to_owned());
+        }
+        self.worker_id = sanitize_single_line(&self.worker_id, 96);
+        if self.worker_id.is_empty() {
+            return Err("worker_id is required".to_owned());
+        }
+        self.worker_name = self.worker_name.take().and_then(|v| {
+            let clean = sanitize_single_line(&v, 80);
+            (!clean.is_empty()).then_some(clean)
+        });
+        self.worker_session_id = self.worker_session_id.take().and_then(|v| {
+            let clean = sanitize_single_line(&v, 128);
+            (!clean.is_empty()).then_some(clean)
+        });
+        if let Some(ref ext) = self.external_ref {
+            let encoded = serde_json::to_vec(ext).map_err(|_| "invalid external_ref")?;
+            if encoded.len() > MAX_EXTERNAL_REF_BYTES {
+                return Err("external_ref exceeds 2 KiB limit".to_owned());
+            }
+        }
+        self.identity_verified = false;
+        self.identity_source = default_identity_source();
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskPlan {
+    pub revision: u32,
+    pub summary: String,
+    pub files_to_touch: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    pub submitted_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClarificationQuestion {
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_index: Option<usize>,
+    pub asked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerificationRun {
+    pub command: String,
+    pub exit_code: i32,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecklistStatus {
+    Passed,
+    Failed,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChecklistItem {
+    pub criterion: String,
+    pub status: ChecklistStatus,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub hash: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitBaseline {
+    pub git_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub preexisting_dirty_files: Vec<String>,
+    pub captured_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitEvidence {
+    pub git_available: bool,
+    pub workspace_mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub new_commits: Vec<CommitInfo>,
+    #[serde(default)]
+    pub task_changed_files: Vec<String>,
+    #[serde(default)]
+    pub preexisting_dirty_files: Vec<String>,
+    #[serde(default)]
+    pub sensitive_paths_touched: Vec<String>,
+    #[serde(default)]
+    pub out_of_scope_paths_touched: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+    #[serde(default)]
+    pub drift_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffFileEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskFileDiff {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub patch: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffFilePreview {
+    pub rel_path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub mime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDiskUsage {
+    pub record_bytes: u64,
+    pub handoff_bytes: u64,
+    pub worktree_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDeleteOutcome {
+    pub task_id: String,
+    pub recycled_name: String,
+    pub worktree_cleaned: bool,
+    pub patch_saved: bool,
+    pub freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeArchivedOutcome {
+    pub deleted_count: usize,
+    pub skipped_unmerged: usize,
+    pub freed_bytes: u64,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskResult {
+    pub task_id: String,
+    pub status: AgentTaskStatus,
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerIdentity>,
+    pub git_evidence: GitEvidence,
+    #[serde(default)]
+    pub handoff_files: Vec<HandoffFileEntry>,
+    #[serde(default)]
+    pub verification_runs: Vec<VerificationRun>,
+    #[serde(default)]
+    pub checklist: Vec<ChecklistItem>,
+    pub summary: String,
+    #[serde(default)]
+    pub summary_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_log_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_reported_usage: Option<Value>,
+    pub submitted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevisionFeedback {
+    pub revision: u32,
+    pub feedback: String,
+    #[serde(default)]
+    pub failed_criteria: Vec<String>,
+    pub actor: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskEvent {
+    pub seq: u64,
+    pub ts: String,
+    pub kind: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentTaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedWorktreeState {
+    pub repo_root: PathBuf,
+    pub worktree_dir: PathBuf,
+    pub effective_cwd: PathBuf,
+    pub branch: String,
+    pub base_commit: String,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub cleaned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskEndpoint {
+    Muse {
+        token_id: String,
+        label: String,
+    },
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    User {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+pub type TaskEndpointKind = TaskEndpoint;
+
+impl TaskEndpoint {
+    pub(super) fn agent(worker: Option<&WorkerIdentity>) -> Self {
+        Self::Agent {
+            worker_kind: worker.map(|w| w.worker_kind.clone()),
+            worker_id: worker.map(|w| w.worker_id.clone()),
+            label: worker.and_then(|w| w.worker_name.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDirection {
+    #[default]
+    MuseToAgent,
+    AgentToMuse,
+    AgentToAgent,
+    UserToAgent,
+    UserToMuse,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSenderRole {
+    Muse,
+    Agent,
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMessageKind {
+    Note,
+    Steer,
+    Progress,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMessage {
+    pub id: String,
+    pub seq: u64,
+    pub sender_role: MessageSenderRole,
+    pub sender_label: String,
+    pub kind: TaskMessageKind,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamTaskContext {
+    pub task_id: String,
+    pub title: String,
+    pub status: AgentTaskStatus,
+    pub summary: Option<String>,
+    pub handoff_dir: String,
+    pub handoff_files: Vec<HandoffFileEntry>,
+    pub worktree_branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub diff_stat: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviousAttempt {
+    pub worker: Option<WorkerIdentity>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_summary: Option<String>,
+    pub released_by: String,
+    pub released_at: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+    #[serde(default)]
+    pub worktree_preserved: bool,
+}
+
+impl TaskRecord {
+    pub fn visible_to_muse(&self) -> bool {
+        self.direction != TaskDirection::AgentToMuse
+            || (self.status != AgentTaskStatus::AwaitingApproval && self.approved_by.is_some())
+    }
+
+    pub(super) fn visible_for(&self, token: &str) -> bool {
+        self.token_id == token && self.visible_to_muse()
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.status.needs_attention() || (self.host_restarted_stale && self.status.is_active())
+    }
+
+    /// 本地桌面/托盘待处理判定：不包含 `awaiting_muse_ack`（已放行送出、等待远端 Muse 签收，无需本机再次操作）。
+    pub fn needs_local_attention(&self) -> bool {
+        (self.status.needs_attention() && self.status != AgentTaskStatus::AwaitingMuseAck)
+            || (self.host_restarted_stale && self.status.is_active())
+    }
+
+    pub(super) fn expires_at_ms(&self) -> Option<i64> {
+        match self.status {
+            AgentTaskStatus::AwaitingApproval => self.approval_expires_at_ms,
+            AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running => {
+                let activity = chrono::DateTime::parse_from_rfc3339(&self.updated_at)
+                    .ok()?
+                    .timestamp_millis();
+                activity.checked_add(
+                    i64::try_from(self.spec.timeout_sec)
+                        .ok()?
+                        .checked_mul(1000)?,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    pub fn effective_from(&self) -> TaskEndpointKind {
+        self.from.clone().unwrap_or_else(|| TaskEndpoint::Muse {
+            token_id: self.token_id.clone(),
+            label: self.token_label.clone(),
+        })
+    }
+    pub fn effective_to(&self) -> TaskEndpoint {
+        self.to
+            .clone()
+            .unwrap_or_else(|| TaskEndpoint::agent(self.worker.as_ref()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default)]
+    pub host_restarted_stale: bool,
+    #[serde(skip)]
+    pub(super) pending_events: Vec<TaskEvent>,
+    #[serde(default)]
+    pub(super) dependency_override: bool,
+    #[serde(default)]
+    pub direction: TaskDirection,
+    #[serde(default)]
+    pub from: Option<TaskEndpoint>,
+    #[serde(default)]
+    pub to: Option<TaskEndpoint>,
+    #[serde(default)]
+    pub messages: Vec<TaskMessage>,
+    #[serde(default)]
+    pub last_change_seq: u64,
+    #[serde(default)]
+    pub muse_ack_note: Option<String>,
+    #[serde(default)]
+    pub muse_acked_at: Option<String>,
+    #[serde(default)]
+    pub inherited_from_task_id: Option<String>,
+    pub task_id: String,
+    pub space_id: String,
+    pub token_id: String,
+    pub token_label: String,
+    pub spec: TaskSpec,
+    pub spec_hash: String,
+    pub status: AgentTaskStatus,
+    pub workspace_mode: WorkspaceMode,
+    pub source_cwd: PathBuf,
+    pub effective_cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_worktree: Option<ManagedWorktreeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerIdentity>,
+    pub revision: u32,
+    pub event_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TaskPlan>,
+    #[serde(default)]
+    pub clarifications: Vec<ClarificationQuestion>,
+    #[serde(default)]
+    pub revisions: Vec<RevisionFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_result: Option<TaskResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskReplyAction {
+    Requeue,
+    Comment,
+    Answer,
+    ApprovePlan,
+    RejectPlan,
+    Accept,
+    RequestRevision,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTaskReplyRequest {
+    pub action: AgentTaskReplyAction,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub failed_criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskApprovalHint {
+    pub task_id: String,
+    pub spec_hash: String,
+    pub expires_in_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskApprovalView {
+    pub direction: TaskDirection,
+    pub from: TaskEndpoint,
+    pub to: TaskEndpoint,
+    pub task_id: String,
+    pub space_id: String,
+    pub title: String,
+    pub goal: String,
+    pub root: String,
+    pub cwd: String,
+    pub token_id: String,
+    pub token_label: String,
+    pub spec_hash: String,
+    pub acceptance_count: usize,
+    pub out_of_scope_count: usize,
+    pub workspace_mode: WorkspaceMode,
+    pub require_plan_review: bool,
+    pub created_at: String,
+    pub expires_in_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTaskStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default)]
+    pub host_restarted_stale: bool,
+    pub direction: TaskDirection,
+    pub from: TaskEndpoint,
+    pub to: TaskEndpoint,
+    pub messages: Vec<TaskMessage>,
+    pub last_change_seq: u64,
+    pub muse_ack_note: Option<String>,
+    pub muse_acked_at: Option<String>,
+    pub inherited_from_task_id: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub task_id: String,
+    pub space_id: String,
+    pub status: AgentTaskStatus,
+    pub spec_hash: String,
+    pub workspace_mode: WorkspaceMode,
+    pub revision: u32,
+    pub max_revisions: u32,
+    pub event_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_hint: Option<TaskApprovalHint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_plan: Option<TaskPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<ClarificationQuestion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_revision_feedback: Option<RevisionFeedback>,
+    #[serde(default)]
+    pub drift_warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskDetailView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default)]
+    pub host_restarted_stale: bool,
+    pub direction: TaskDirection,
+    pub from: TaskEndpoint,
+    pub to: TaskEndpoint,
+    pub messages: Vec<TaskMessage>,
+    pub last_change_seq: u64,
+    pub muse_ack_note: Option<String>,
+    pub muse_acked_at: Option<String>,
+    pub inherited_from_task_id: Option<String>,
+    pub task_id: String,
+    pub space_id: String,
+    pub token_id: String,
+    pub token_label: String,
+    pub spec: TaskSpec,
+    pub spec_hash: String,
+    pub status: AgentTaskStatus,
+    pub workspace_mode: WorkspaceMode,
+    pub source_cwd: String,
+    pub effective_cwd: String,
+    pub handoff_dir: String,
+    pub handoff_files: Vec<HandoffFileEntry>,
+    pub worktree_branch: Option<String>,
+    pub worktree_merged: bool,
+    pub worktree_cleaned: bool,
+    pub worktree_has_unmerged: bool,
+    pub archived: bool,
+    pub archived_at: Option<String>,
+    pub disk_usage: TaskDiskUsage,
+    pub worker: Option<WorkerIdentity>,
+    pub revision: u32,
+    pub event_seq: u64,
+    pub approved_by: Option<String>,
+    pub plan: Option<TaskPlan>,
+    pub clarifications: Vec<ClarificationQuestion>,
+    pub revisions: Vec<RevisionFeedback>,
+    pub latest_result: Option<TaskResult>,
+    pub terminal_reason: Option<String>,
+    pub events: Vec<TaskEvent>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskSpaceSummary {
+    #[serde(flatten)]
+    pub space: TaskSpace,
+    pub total_tasks: usize,
+    pub active_tasks: usize,
+    pub archived_tasks: usize,
+    pub awaiting_approval: usize,
+    pub needs_attention: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectedMcpClient {
+    pub client_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_kind: Option<String>,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub request_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTasksSnapshot {
+    pub enabled: bool,
+    pub mcp_running: bool,
+    pub mcp_port: Option<u16>,
+    pub mcp_endpoint: Option<String>,
+    pub mcp_token_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_last_client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_last_auth_error_at: Option<String>,
+    #[serde(default)]
+    pub mcp_clients: Vec<ConnectedMcpClient>,
+    pub default_workspace_mode: WorkspaceMode,
+    pub inbox_mode: super::super::agent_tokens::AgentTaskInboxMode,
+    pub spaces: Vec<TaskSpaceSummary>,
+    pub pending_approvals: Vec<TaskApprovalView>,
+    pub active_count: usize,
+    pub in_progress_count: usize,
+    pub queued_count: usize,
+    pub needs_attention_count: usize,
+    pub stale_count: usize,
+    pub archived_spaces_count: usize,
+    pub archived_tasks_count: usize,
+    pub archived_bytes: u64,
+}
+
+pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+pub(crate) fn sanitize_multiline(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+pub(crate) fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (raw[..end].to_owned(), true)
+}
+
+fn clean_list(
+    items: Vec<String>,
+    min_items: usize,
+    max_items: usize,
+    max_chars: usize,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    if items.len() > max_items {
+        return Err(format!("{field} exceeds maximum of {max_items} items"));
+    }
+    let cleaned: Vec<String> = items
+        .into_iter()
+        .map(|item| sanitize_single_line(&item, max_chars))
+        .filter(|item| !item.is_empty())
+        .collect();
+    if cleaned.len() < min_items {
+        return Err(format!(
+            "{field} requires at least {min_items} non-empty item"
+        ));
+    }
+    Ok(cleaned)
+}
+
+pub(super) fn clean_dependencies(ids: Vec<String>) -> Result<Vec<String>, String> {
+    if ids.len() > 16
+        || ids
+            .iter()
+            .any(|id| id.trim().is_empty() || id.len() > 64 || id.chars().any(char::is_control))
+    {
+        return Err("invalid depends_on (maximum 16 task IDs)".into());
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| id.trim().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+pub(super) fn clean_relative_paths(
+    items: Vec<String>,
+    max_items: usize,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    if items.len() > max_items {
+        return Err(format!("{field} exceeds maximum of {max_items} items"));
+    }
+    let mut out = Vec::new();
+    for raw in items {
+        let normalized = raw.trim().replace('\\', "/");
+        let trimmed = normalized.trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_PATH_ITEM_CHARS
+            || trimmed.contains('\0')
+            || trimmed.starts_with('/')
+            || trimmed.contains(':')
+            || trimmed.split('/').any(|seg| seg == ".." || seg == ".")
+        {
+            return Err(format!("{field} contains invalid relative path"));
+        }
+        out.push(trimmed.to_owned());
+    }
+    Ok(out)
+}

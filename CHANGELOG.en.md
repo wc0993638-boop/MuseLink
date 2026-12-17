@@ -6,6 +6,27 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.1] - 2026-12-17
+
+### Merged
+- Merged upstream v0.7.0 while keeping this fork's permanent grants, changeable local port, and its own updater signing key/endpoint; version bumped to v0.7.1.
+
+## [v0.7.0] - 2026-12-17
+
+### Added & Redesigned
+- **Muse × Local Coding Agent Bidirectional Collaboration Workbench (Beta)**: Muse can now dispatch structured tasks through a controlled local inbox and loopback-only MCP server to coding Agents already on your machine (Claude Code, Codex, Antigravity, Cursor, and more), complete with task spaces, an interactive DAG dependency canvas with cascade circuit-breaking, isolated Git worktrees with objective diff review, plan review & clarification replies, mid-task Agent handoff, up to 10 MiB image/file reverse handoffs, and optional local CLI execution with merge conflict guidance.
+  - Added `core/mcp_server.rs`, `core/cli_runner.rs`, and `core/agent_tasks/` (`runtime.rs`, `git_ops.rs`, `handoff.rs`, `collaboration.rs`, `inspection.rs`, `store.rs`, `trash.rs`): binds local MCP strictly to `127.0.0.1` with a dedicated `mcp_` token, tracks connected clients while filtering ephemeral probes, supports removing/clearing client records and session invalidation on token rotation, enforces per-token `scopes.agent_tasks` gating, and explicitly labels worker identity as self-reported/unverified while anchoring review to MuseLink-collected Git evidence.
+  - Supports cascade dependency blocking and per-task manual unblock, restart-interrupted (`stale`) detection with overview alerts, automatic bundling of existing handoff files and prior summaries on requeue/handoff, strict pre-approval invisibility for reverse handoffs (`agent_to_muse`), read-only local handoff source resolution for authorized folders and task-owned worktree/handoff files (blocking `.git`, credentials, and `record.json`), automatic safe commit before merging accepted worktrees, and categorized merge conflict guidance.
+- **Left-rail workbench redesign & Windows frameless dark titlebar** ([#60](https://github.com/Aenvo/MuseLink/issues/60)): Rebuilt the desktop UI around a collapsible left navigation rail and compact 44px top bar, switched Windows (both installer and portable) to a frameless custom dark titlebar to resolve light native titlebars hiding window caption buttons in dark mode, and surfaced mutually exclusive collaboration counters (**Needs attention** / **Queued locally** / **Running**) plus local MCP health on **Overview**.
+  - Rebuilt `App.tsx`, `index.css`, `pages/overview.tsx`, `pages/tasks.tsx`, and `components/tasks/*`: added `tauri.windows.conf.json` frameless window settings and custom window controls, a resizable canvas inspector drawer (`320px–680px`, persisted), batch approval for multiple pending tasks in a space, recommendation-ordered multi-line clarification quick replies, and OS notification routing directly to the target task.
+- **Independent cross-device remote approval for collaboration tasks**: Enabled `/approval` remote approval independently of remote command execution so users who keep remote shell commands off can still approve Muse collaboration tasks and reverse handoffs from a phone or another browser.
+
+### Improvements & Fixes
+- **Tighten background tray refreshes and hidden-window event emissions** ([#55](https://github.com/Aenvo/MuseLink/issues/55)): System tray tooltip and menu updates are now skipped when nothing changed across periodic health checks, background `bridge-log` and `bridge-snapshot` events are no longer pushed while the main window is hidden or not yet created, and reopening the main window immediately pushes the latest snapshot alongside incremental log catch-up.
+  - Added `TrayRenderState` / `TrayRenderCache` diffing in `tray.rs` so unchanged supervisor ticks skip `run_on_main_thread` dispatches and native tray/menu writes altogether (committing cached fields only after successful updates); tracked main-window visibility via `MainWindowVisibility` in `lib.rs` to gate background event loops without polling native window state from Tokio workers, and emit a fresh `bridge-snapshot` when `open_main` or focus restores a hidden window.
+- **Tauri 2.13 runtime alignment & stability hardening**: Aligned frontend and Rust dependencies to Tauri `2.13`, ensured clean local MCP and managed child-process shutdown on exit, and fixed folder-mode reverse handoff authorization, Remote Approval Console dual-PIN focus preservation, and 4-language timeline/status labels.
+  - Awaited `stop_local_mcp().await` inside `service.rs::shutdown()`, fixed `renderPending()` variable references in `remote_approval_assets/app.js` with a Playwright regression test, updated Codex CLI invocation in `cli_runner.rs` to `exec --sandbox workspace-write --skip-git-repo-check -`, and aligned `access_runtime.rs` reverse handoff source validation with `Operation::Read` and task-owned worktree boundaries.
+
 ## [v0.6.10] - 2026-12-17
 
 ### Fixed
@@ -16,7 +37,6 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 ### Fixed
 - Permanent grants (sandbox / full) no longer require typed confirmation; the acknowledgement checkbox is enough.
 - Added permanent grant option for both tiers; never expires until revoked.
-
 
 ## [v0.6.6] - 2026-12-15
 

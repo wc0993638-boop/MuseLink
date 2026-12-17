@@ -21,10 +21,42 @@ function Tooltip({
   return <TooltipPrimitive.Root data-slot="tooltip" {...props} />
 }
 
+let keyboardFocusActive = false;
+let keyboardListenersInstalled = false;
+
+function ensureKeyboardFocusTracking() {
+  if (keyboardListenersInstalled || typeof window === "undefined") return;
+  keyboardListenersInstalled = true;
+  const markKeyboard = (event: KeyboardEvent) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    keyboardFocusActive = true;
+  };
+  const clearKeyboard = () => {
+    keyboardFocusActive = false;
+  };
+  window.addEventListener("keydown", markKeyboard, true);
+  window.addEventListener("pointerdown", clearKeyboard, true);
+  window.addEventListener("mousedown", clearKeyboard, true);
+  window.addEventListener("blur", clearKeyboard);
+}
+
 function TooltipTrigger({
+  onFocus,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Trigger>) {
-  return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props} />
+  ensureKeyboardFocusTracking();
+  return (
+    <TooltipPrimitive.Trigger
+      data-slot="tooltip-trigger"
+      onFocus={(event) => {
+        onFocus?.(event);
+        if (!keyboardFocusActive) {
+          event.preventDefault();
+        }
+      }}
+      {...props}
+    />
+  );
 }
 
 function TooltipContent({

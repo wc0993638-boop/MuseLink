@@ -89,7 +89,7 @@ export default function ClearLogsDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
       <DialogContent
-        className="flex max-h-[90dvh] flex-col gap-4 overflow-hidden rounded-2xl border-border bg-card p-6 sm:max-w-[460px]"
+        className="flex max-h-[90dvh] max-w-lg flex-col gap-4 overflow-hidden rounded-2xl border-border bg-card p-6"
         showCloseButton={!busy}
       >
         <DialogHeader className="gap-1.5">

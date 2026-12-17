@@ -24,9 +24,10 @@ Portable archives, Linux packages, and macOS builds are distributed unsigned (ma
 
 ## Security disclosure
 
-MuseLink is a local bridge that lets the Muse AI assistant access user-authorized files and, optionally, run commands on the user's own computer. This functionality is intentional, documented, and gated:
+MuseLink is a local capability extender that lets the Muse AI assistant access user-authorized files, optionally run sandboxed commands, and coordinate local coding agents on the user's own computer. This functionality is intentional, documented, and gated:
 
 - File access is limited to folders the user explicitly authorizes, scoped per access token.
+- Local agent task collaboration binds its local MCP endpoint to `127.0.0.1` only with a dedicated local token, isolates code changes in managed Git worktrees by default, and gates task pickup and reverse handoffs behind user approval.
 - Command execution is off by default; when enabled, commands run inside authorized project directories with local user approval (or an optional out-of-band remote approval console with PIN) and a native write-restricted sandbox on Windows, Linux, and macOS (fail-closed if unavailable).
 - Access tokens are stored hash-only on disk and can be revoked per token.
 - The tool does not bypass any operating-system security mechanism; it runs with the user's own privileges and requires the user's local approval for sensitive actions.

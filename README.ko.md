@@ -2,10 +2,10 @@
   <img src="assets/muselink-logo.png" alt="MuseLink 앱 아이콘" width="128">
 </p>
 
-<h1 align="center">MuseLink — Muse용 원격 및 멀티 디바이스 커넥터</h1>
+<h1 align="center">MuseLink — 내 컴퓨터에서 Muse의 능력을 확장하는 협업 워크벤치</h1>
 
 <p align="center">
-  MuseLink는 Muse가 사용자의 Windows, Linux, macOS 컴퓨터에 안전하게 연결되어 승인한 범위 안에서만 파일을 읽고 쓰고 제어된 명령을 실행할 수 있게 해줍니다. Muse 공식 커스텀 커넥터를 통해 연결하며 Muse 계정, 비밀번호, 로그인 세션을 저장하지 않고 로그인을 모방하거나 비공식 API를 호출하지도 않습니다. 멀티 디바이스 연결, Muse별 독립 토큰, Tailnet 전용 Serve 또는 암호화 공개 HTTPS 터널, OS 네이티브 쓰기 제한 샌드박스, 대역 외 격리 원격 승인 콘솔(독립 PIN 지원)을 제공합니다.
+  MuseLink는 Windows, Linux, macOS에서 Muse의 능력을 확장하는 데스크톱 워크벤치입니다. Muse가 내 PC에 설치된 기존 코딩 Agent(Claude Code, Codex, Antigravity, Cursor 등)에 작업을 지시할 수 있으며——사용자가 승인하고, 격리된 Git Worktree에서 실행한 뒤, 객관적인 Git 증거로 검수합니다——승인된 범위의 파일 읽기·쓰기와 쓰기 제한 샌드박스 내 실제 명령 실행까지 여러 컴퓨터에 걸쳐 통합 관리합니다. Muse 공식 커스텀 커넥터와 루프백 전용 로컬 MCP로 연결하며 Muse 계정, 비밀번호, 로그인 세션을 저장하지 않고 로그인 모방이나 비공식 API 호출도 하지 않습니다.
 </p>
 
 <p align="center">
@@ -28,20 +28,22 @@
   <a href="https://github.com/Aenvo/MuseLink/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aenvo/MuseLink/total"></a>
 </p>
 
-![MuseLink 배너: Muse on your computer. Your account, untouched. 간체 중국어·영어·일본어·한국어 지원, Windows·macOS·Linux](assets/muselink-banner.jpg)
+![MuseLink 배너: Muse, extended. Your account, untouched. 간체 중국어·영어·일본어·한국어 지원, Windows·macOS·Linux](assets/muselink-banner.jpg)
 
-![연결 상태, 연결 엔드포인트, 파일 활동을 보여주는 MuseLink 개요 화면](assets/readme/ko/overview.png)
+![로컬 Agent 협업 집계, 연결 상태, 연결 엔드포인트, 파일 활동을 보여주는 MuseLink 개요 화면](assets/readme/ko/overview.png)
 
 ## 보안 경계
 
-MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하는 문제를 해결하되, 사용자의 계정을 위험에 노출하지 않는 안전한 연결을 제공합니다.
+MuseLink는 계정 안전을 희생하지 않고 Muse의 능력을 확장합니다. 모든 요청은 공식 커넥터 경로를 거치며, 사용자가 승인해야만 실행됩니다.
 
 - **계정에 손대지 않음**: Muse 공식 커스텀 커넥터를 통해 연결합니다. Muse 계정, 비밀번호, 로그인 세션을 저장하지 않으며 로그인을 모방하거나 비공식 API를 호출하지 않습니다.
-- **중계 서버 없음**: 전적으로 사용자 컴퓨터에서 실행되며 제작자가 운영하는 클라우드 중계 서버나 텔레메트리가 없습니다. 파일과 명령 트래픽은 사용자가 선택한 Tailscale 또는 Cloudflare 암호화 경로를 통해서만 컴퓨터와 Muse 사이에서 오갑니다.
-- **명확한 권한 범위**: 각 Muse마다 독립 전용 토큰을 발급하며(디스크에는 해시만 저장) 선택한 폴더로 범위를 제한합니다. 명령 실행은 기본 비활성화이며 활성화 시 쓰기 제한 샌드박스에서 실행되고, 고위험 작업은 확인이 필요하며, 시간 제한 자동 승인도 메모리에만 존재하다가 만료 시 자동 해제됩니다.
+- **중계 서버 없음**: 전적으로 사용자 컴퓨터에서 실행되며 제작자가 운영하는 클라우드 중계 서버나 텔레메트리가 없습니다. 파일과 명령 트래픽은 사용자가 선택한 Tailscale 또는 Cloudflare 암호화 경로를 통해서만 컴퓨터와 Muse 사이에서 오가며, 로컬 Agent 협업 MCP도 `127.0.0.1`에만 바인딩됩니다.
+- **명확한 권한 범위**: 각 Muse마다 독립 전용 토큰을 발급하며(디스크에는 해시만 저장) 선택한 폴더와 기능 스위치로 범위를 제한합니다. 명령 실행은 기본 비활성화이며 활성화 시 쓰기 제한 샌드박스에서 실행되고, 고위험 작업은 확인이 필요하며, 시간 제한 자동 승인도 메모리에만 존재하다가 만료 시 자동 해제됩니다.
 - **오픈소스로 검증 가능**: MIT 라이선스로 공개되어 위의 모든 경계를 소스 코드에서 직접 확인할 수 있습니다. 엔지니어링 세부 사항은 [권한 및 연결 경계](#권한-및-연결-경계), 자주 묻는 질문은 [자주 묻는 질문](#자주-묻는-질문)을 참고하세요.
 
 ## 주요 특징
+
+- **로컬 Agent 협업(Beta)**: Muse가 제어된 로컬 대기함과 루프백 전용 MCP를 통해 PC에 이미 설치된 코딩 Agent(Claude Code, Codex, Antigravity, Cursor 등)에 작업을 전달합니다. 데스크톱/IDE Agent가 능동적으로 수락(또는 로컬 CLI 원클릭 실행)해 격리된 Git Worktree에서 작업하며, 대화형 DAG 의존성 캔버스와 연쇄 차단, 계획 검토·확인 질문, 진행 중 Agent 인계, 최대 10 MiB 이미지/파일 양방향 인계를 지원합니다. 완료 후에는 객관적 Diff와 Git 증거로 검토하며 역방향 인계는 사용자가 승인하기 전까지 Muse에 보이지 않습니다. Worker 신원은 클라이언트 자가 보고·미검증 상태로 UI에 명확히 표시됩니다.
 
 - **어디서나 원격 연결, 노출 범위로 선택**: 고정 공인 IP나 포트 포워딩 없이 세 가지 암호화 HTTPS 엔드포인트를 제공합니다——Tailscale Funnel(기본값, 공개 인터넷에서 접근 가능, 토큰 인증), Tailscale Serve(Tailnet 전용, 엔드포인트가 공개망에 노출되지 않음), 본인 도메인 기반 Cloudflare 네임드 터널(공개 인터넷에서 접근 가능, 토큰 인증). 엔드포인트를 공개 인터넷에 노출하고 싶지 않다면 Serve를 선택하세요. 두 Tailscale 방식은 실수로 서로 전환되지 않습니다: Serve 모드는 이미 켜진 공개 Funnel을 인수하지 않고, Funnel 모드는 기존 Serve 설정을 자동으로 공개로 승격하지 않습니다.
 - **멀티 디바이스 협업**: 집 데스크톱, 업무용 노트북, Mac, Linux 호스트에 동시에 배포할 수 있습니다. 각 컴퓨터는 고유한 기기 이름과 커넥터를 가지므로 기기 이름으로 대상을 정확히 지정해 기기 간 혼동을 방지할 수 있으며, 이름 변경 시 동기화 확인도 지원합니다.
@@ -52,42 +54,42 @@ MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하
 
 ## 화면 미리보기
 
-오른쪽 하단의 설정 가이드에 따라 파일 권한 부여, 연결 엔드포인트 준비, Muse 연결, 첫 연결 테스트까지 순서대로 진행할 수 있습니다. 이후 **연결**에서 노출 범위에 따라 Tailnet 사설망/공개 엔드포인트와 Muse별 토큰을 관리하고, **파일 권한**에서 폴더 권한, 명령 샌드박스, 크로스 디바이스 원격 승인 및 시간 제한 자동 승인을 조정할 수 있습니다.
+새롭게 개편된 좌측 사이드바 워크벤치는 **개요**, **협업**, **연결**, **권한**, **크로스 디바이스**, **로그**를 깔끔하게 통합하며 Windows에서는 프레임리스 다크 타이틀 바를 제공합니다. 좌측 하단 **Agent 연결**에서 Claude Code, Codex, Antigravity, Cursor 등을 루프백 로컬 MCP에 연결하고 **협업** 캔버스에서 Diff 검토와 안전한 병합을 진행할 수 있습니다.
 
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/setup-guide.png"><img src="assets/readme/ko/setup-guide.png" alt="노출 범위에 따라 선택하는 연결 탭. Tailscale Serve 사설망 모드와 사용자 지정 HTTPS 포트 표시"></a><br>
-      <sub>연결 방식 · Tailnet 전용 Serve / Funnel 선택</sub>
+      <a href="assets/readme/ko/collab-canvas.png"><img src="assets/readme/ko/collab-canvas.png" alt="협업 페이지의 대화형 DAG 의존성 캔버스와 너비 조절 가능한 상세 드로어. 의존 관계, Git Diff 검토 및 역방향 인계 표시"></a><br>
+      <sub>협업 캔버스 · DAG 의존성, 객관적 Diff 및 역방향 인계</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/file-access.png"><img src="assets/readme/ko/file-access.png" alt="파일 권한 탭의 크로스 디바이스 원격 승인 설정. 알림 라우팅, 고위험 확인 비밀번호, 연결된 승인 기기 목록 표시"></a><br>
-      <sub>크로스 디바이스 설정 · 라우팅, PIN 및 승인 기기</sub>
+      <a href="assets/readme/ko/connect-agent.png"><img src="assets/readme/ko/connect-agent.png" alt="Agent 연결 페이지. 루프백 전용 로컬 MCP 스위치, 연결된 Agent 목록 및 원클릭 설정 표시"></a><br>
+      <sub>Agent 연결 · 루프백 MCP 및 원클릭 설정</sub>
+    </td>
+    <td width="33%" align="center">
+      <a href="assets/readme/ko/setup-guide.png"><img src="assets/readme/ko/setup-guide.png" alt="노출 범위에 따라 선택하는 연결 페이지. Tailscale Serve 사설망 모드와 다중 Muse 토큰 관리 표시"></a><br>
+      <sub>연결 방식 · Tailnet 전용 Serve / Funnel 및 멀티 토큰</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center">
+      <a href="assets/readme/ko/token-editor.png"><img src="assets/readme/ko/token-editor.png" alt="협업 스위치, 작업 범위 스위치 및 폴더 트리 체크박스가 표시된 Muse 토큰 편집 모달"></a><br>
+      <sub>권한 범위 지정 · 협업, 작업 및 폴더 트리</sub>
+    </td>
+    <td width="33%" align="center">
+      <a href="assets/readme/ko/file-access.png"><img src="assets/readme/ko/file-access.png" alt="권한 페이지의 폴더 권한, 명령 샌드박스 및 크로스 디바이스 원격 승인 설정 표시"></a><br>
+      <sub>권한 및 크로스 디바이스 · 샌드박스, 라우팅 및 PIN</sub>
     </td>
     <td width="33%" align="center">
       <a href="assets/readme/ko/timed-grant-dialog.png"><img src="assets/readme/ko/timed-grant-dialog.png" alt="단계별 시간 제한 자동 승인 확인 모달. 여러 Muse 토큰 다중 선택, 샌드박스 자동/전체 허용 전환, 일수 지정 및 구조화된 위험 안내 표시"></a><br>
       <sub>시간 제한 자동 승인 · 다중 Muse 선택 및 단계별 위험 확인</sub>
     </td>
   </tr>
-  <tr>
-    <td width="33%" align="center">
-      <a href="assets/readme/ko/multi-tokens.png"><img src="assets/readme/ko/multi-tokens.png" alt="동기화된 이름, 메모, 첫 연결 대기 상태가 표시된 여러 Muse 전용 토큰 목록"></a><br>
-      <sub>멀티 Muse · 전용 토큰 및 이름 동기화</sub>
-    </td>
-    <td width="33%" align="center">
-      <a href="assets/readme/ko/token-editor.png"><img src="assets/readme/ko/token-editor.png" alt="작업 범위 스위치와 폴더 트리 체크박스가 표시된 Muse 토큰 편집 모달"></a><br>
-      <sub>권한 범위 지정 · 작업 및 폴더 트리</sub>
-    </td>
-    <td width="33%" align="center">
-      <a href="assets/readme/ko/approval-dialog.png"><img src="assets/readme/ko/approval-dialog.png" alt="요청한 Muse 신원 카드, 클릭 가능한 작업 공간 경로, 원클릭 명령 복사 및 3분 카운트다운이 표시된 로컬 명령 승인 대화상자"></a><br>
-      <sub>로컬 승인 · 요청 Muse 신원 확인 및 3분 타이머</sub>
-    </td>
-  </tr>
 </table>
 
 ### 크로스 디바이스 원격 승인 콘솔(독립 웹 페이지)
 
-휴대폰이나 다른 PC에 별도 앱을 설치할 필요 없이 브라우저로 대상 PC의 `/approval` 주소를 열고 3분 일회용 페어링 코드로 연결하면 실시간 명령 승인, 시간 제한 자동 승인 및 L1 긴급 비활성화를 바로 사용할 수 있습니다.
+휴대폰이나 다른 PC에 별도 앱을 설치할 필요 없이 브라우저로 대상 PC의 `/approval` 주소를 열고 3분 일회용 페어링 코드로 연결하면 협업 작업, 역방향 인계 및 명령의 실시간 승인, 시간 제한 자동 승인, L1 긴급 비활성화를 바로 사용할 수 있습니다(원격 명령 실행이 꺼져 있어도 단독 활성화 가능).
 
 <table>
   <tr>
@@ -96,18 +98,19 @@ MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하
       <sub>페어링 로그인 · 3분 일회용 코드 및 대역 외 격리 안내</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/ko/web-approval-console.png"><img src="assets/readme/ko/web-approval-console.png" alt="고위험 명령 PIN 확인, 자동 실행 스위치, L1 토큰 긴급 비활성화 및 페이지네이션된 최근 명령 실행 목록이 표시된 원격 승인 콘솔"></a><br>
+      <a href="assets/readme/ko/web-approval-console.png"><img src="assets/readme/ko/web-approval-console.png" alt="대기 중인 협업 작업 및 고위험 명령 PIN 확인, 자동 실행 스위치, L1 토큰 긴급 비활성화 및 페이지네이션 기록이 표시된 원격 승인 콘솔"></a><br>
       <sub>실시간 승인 콘솔 · PIN 잠금, L1 긴급 중지 및 페이지네이션 기록</sub>
     </td>
   </tr>
 </table>
 
-위 스크린샷은 모두 MuseLink `v0.6.0`–`v0.6.3` 화면에서 가상의 기기 이름, 폴더, 주소, 토큰, 활동 통계를 사용해 촬영했으며 실제 환경 정보는 포함되지 않았습니다.
+위 스크린샷은 모두 MuseLink `v0.7.0` 화면에서 가상의 기기 이름, 폴더, 주소, 토큰, 작업 및 활동 통계를 사용해 촬영했으며 실제 환경 정보는 포함되지 않았습니다.
 
 ## 주요 기능
 
 | 기능 | 설명 |
 | --- | --- |
+| 로컬 Agent 협업(Beta) | `127.0.0.1` 전용 로컬 MCP와 제어된 대기함을 통해 Muse가 로컬 Claude Code, Codex, Antigravity, Cursor 등에 비동기 작업을 전달합니다. 작업 공간, 연쇄 차단 기능의 DAG 의존성 캔버스, 관리형 Git Worktree 격리 및 객관적 Diff 검토, 계획 승인·확인 질문, 진행 중 Agent 인계, ≤10 MiB 이미지/파일 양방향 인계, 로컬 CLI 실행 및 병합 충돌 가이드를 제공합니다. |
 | 원격 보안 연결 | 고정 공인 IP나 포트 포워딩 없이 기본 Tailscale Funnel을 사용하며, Tailscale Serve(Tailnet 전용, 외부 비공개)와 본인 도메인의 Cloudflare 네임드 터널도 지원하여 암호화된 Muse 연결을 제공합니다. |
 | 멀티 디바이스 협업 | 여러 대의 Windows, Linux, macOS 컴퓨터를 동시에 연결할 수 있습니다. 각 기기마다 고유한 이름, 커넥터, 전용 토큰을 부여해 Muse에서 기기 이름으로 정확히 지정할 수 있으며, 온라인 이름 변경 및 확인 동기화를 지원합니다. |
 | 파일 권한 | 선택한 폴더와 그 하위 폴더 또는 로컬 고정 드라이브를 승인 범위로 지정할 수 있으며, 자격 증명과 민감한 시스템 경로를 기본으로 보호합니다. |
@@ -148,6 +151,7 @@ MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하
 3. Muse 토큰을 생성하고 선택한 연결 방식을 준비합니다(Funnel은 공개 접근 승인, Serve는 Muse를 실행하는 클라우드 PC가 같은 Tailnet에 연결되어 있는지 확인, Cloudflare는 **연결**에서 도메인 및 네임드 터널 구성). 그다음 연결을 시작하고 엔드포인트를 확인합니다.
 4. 이 컴퓨터의 기기 이름을 저장하고 연결 안내를 Muse에 전송합니다. Muse가 해당 이름으로 커넥터를 생성하거나 업데이트했는지 확인한 뒤, Muse가 회신한 보안 카드에 토큰을 붙여넣습니다.
 5. 승인된 범위 내의 민감하지 않은 파일을 선택해 Muse가 반환하는 내용을 확인합니다.
+6. **(선택) 로컬 코딩 Agent 협업 연결**: 좌측 사이드바 하단의 **Agent 연결**을 클릭해 설정이나 CLI 명령을 복사하고 Claude Code, Codex, Antigravity, Cursor를 `127.0.0.1` 로컬 MCP에 연결합니다. 이후 Muse에서 작업을 전달하면 **협업** 페이지에서 승인, Git Diff 검토 및 안전한 병합을 진행할 수 있습니다.
 
 여러 대의 컴퓨터를 연결할 때는 각 컴퓨터에 고유한 기기 이름, 개별 커넥터, 개별 토큰을 부여하세요. Muse에 요청할 때는 예를 들어 "노트북에서 `hello.txt` 찾아줘"처럼 기기 이름을 지정할 수 있습니다. 연결된 기기의 이름을 바꾸려면 **연결**에서 새 이름을 저장한 뒤 이름 변경 안내를 복사해 Muse에 붙여넣으세요. Muse가 확인을 보내면 대기 상태가 자동으로 해제되며, Muse에서 새 이름을 직접 확인한 뒤 **연결**에서 수동으로 확인 처리할 수도 있습니다.
 
@@ -158,6 +162,8 @@ MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하
 **로그 내보내기**는 기본적으로 유형별 최근 1,000건까지 포함합니다. 「이전 기록 아카이브 포함」을 켜면 현재 필터로 기기에 보관된 이전 아카이브를 네이티브 스트리밍으로 필터링하며 환경 스냅샷에 수집 범위 메타데이터를 기록합니다. 동기화를 일시 정지한 상태에서도 목록은 고정된 채 최신 일치 로그를 내보낼 수 있으며, 읽기 오류 시 다시 시도하거나 메모리 전용 기록을 포함한 사용 가능 항목만 32 MiB 한도 내에서 내보낼 수 있습니다. Muse별 선택 삭제는 토큰 저장소가 검증된 경우에만 `token_id`가 일치하는 항목을 제거하며 소유자 불명 기록과 모든 실행 로그는 유지합니다.
 
 ## 권한 및 연결 경계
+
+- **로컬 Agent 협업 및 루프백 MCP 격리(Beta)**: 로컬 MCP 서버는 `127.0.0.1`에만 바인딩되고 독립 `mcp_` 토큰을 사용하며 공개 터널로 노출되지 않습니다. `agent_tasks` 권한과 읽기·쓰기 가능한 로컬 루트를 가진 Muse 토큰만 작업을 전달할 수 있습니다. 코드 수정은 기본으로 작업별 관리형 Git Worktree 복사본에 격리되며, 병합 전 민감 경로를 검사하고 메인 작업 디렉터리의 커밋되지 않은 변경 사항을 보호합니다. Worker 신원은 로컬 클라이언트가 자가 보고하며 미검증 상태임이 UI에 명시되고, 검수는 MuseLink가 독립 수집한 Git 증거를 기준으로 이루어집니다. 역방향 인계(`agent_to_muse`)는 로컬 또는 원격 승인 전까지 Muse에 절대 보이지 않으며, 읽기 전용 소스 검증은 승인 폴더 및 작업 소유 worktree/handoff 디렉터리만 허용하고(`.git`, 자격 증명, `record.json` 차단) 경로 탐색 우회와 범위 밖 경로를 거부합니다. 크로스 디바이스 원격 승인 콘솔(`/approval`)은 원격 명령 실행 스위치와 분리되어 명령 실행을 끈 상태에서도 협업 작업과 역방향 인계 승인에 사용할 수 있습니다.
 
 - **파일 및 민감 경로 보호**: Muse의 파일 작업은 저장된 접근 범위와 현재 OS 계정의 권한을 따릅니다. 폴더 선택 시 파일 시스템의 디렉터리 식별자를 기준으로 중복을 제거하므로 대소문자를 구분하는 볼륨에서는 대소문자만 다른 폴더를 개별적으로 승인할 수 있습니다. 자격 증명 디렉터리, 토큰이 포함된 설정 파일, 브라우저 자격 증명 저장소(`~/.muse-bridge`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.docker`, `~/.kube`, `~/.azure`, gcloud, `~/.npmrc`, `~/.pypirc`, macOS `~/Library/Keychains`, Chrome / Edge / Firefox 자격 증명 컨테이너 등)는 기본으로 제외되며, 시스템 폴더, 시작 프로그램/자동 실행 폴더, 셸 프로필, `.gitconfig`, 앱 디렉터리(macOS `.app` 번들 포함)는 기본으로 쓰기 보호됩니다. 읽기 및 원자적 쓰기는 열린 OS 핸들을 통해 검증됩니다. Windows 폴더 모드와 로컬 디스크 관리 모드 모두 LAN SMB/UNC 네트워크 공유 폴더 추가를 지원합니다(연결된 네트워크 드라이브는 정규 UNC 경로로 자동 변환되며 파일 읽기/쓰기 및 온디맨드 검색만 허용(로컬과 네트워크를 함께 조회하는 혼합 검색은 커서 페이지네이션을 지원하고 인덱스나 범위가 바뀌면 재조회를 요구하며 하위 폴더 제한 토큰 격리를 엄격히 적용)하고 명령 실행은 비활성화, Everything 백그라운드 모니터링 제외, 루트별 오프라인 격리로 공유가 오프라인이어도 앱 시작이나 로컬 드라이브에 영향을 주지 않고 해당 요청에만 HTTP 503 반환; 단 SMB 클라이언트는 서버 측 심볼릭 링크를 감지하거나 공유 호스트의 동시 수정을 막을 수 없습니다).
 - **작업 공간별 쓰기 제한 샌드박스**: 로컬 명령 실행은 Windows, Linux, macOS 3개 플랫폼 모두에서 지원되며 기본값은 비활성화입니다. **파일 권한**에서 활성화하고 읽기/쓰기가 가능한 승인 범위를 하나 이상 설정해야 Muse 설정 안내에 명령 도구가 포함됩니다(활성화 후 설정 안내를 다시 복사하세요). Windows는 `CreateRestrictedToken(WRITE_RESTRICTED)` + 작업 공간별 고유 SID + `JobObject` 제한을 사용하며, 작업 공간 내 `.git/hooks`와 `.git/config` 쓰기를 차단하고 실행 중 비상속 삭제 방지 핸들로 `.git` 및 hooks 이름 변경·삭제 우회를 막습니다(`Everyone`/`RESTRICTED` SID에 쓰기가 허용된 위치는 쓰기 가능), Linux는 `bubblewrap`을 우선 사용해(읽기 전용 루트 FS, 작업 공간·작업별 임시 디렉터리만 쓰기 허용, `--unshare-pid --die-with-parent`, `.git/hooks` 읽기 전용 잠금, `~/.muse-bridge`·`~/.ssh` 등 민감 디렉터리 `--tmpfs` 마스킹) `bwrap`이나 비특권 userns를 쓸 수 없는 환경에서는 네이티브 커널 Landlock LSM(Kernel ≥ 5.13)으로 자동 폴백합니다. macOS는 내장 `/usr/bin/sandbox-exec`(Seatbelt)로 쓰기 제한 프로필을 동적 생성해 작업 공간과 작업별 임시 디렉터리 외 쓰기를 기본 거부하고 `.git/hooks`·`.git/config` 쓰기 차단 및 `.git` 이름 변경/삭제/덮어쓰기 우회 방지, `LaunchAgents`/`LaunchDaemons` 쓰기 차단, `~/.muse-bridge`·`~/.ssh`·`~/Library/Keychains` 등 민감 디렉터리 차단을 적용합니다. Linux와 macOS 모두 독립 프로세스 그룹(`setsid`/`killpg`)으로 하위 프로세스 트리를 정리하며, 모든 플랫폼에서 드라이브/`/` 루트 직접 실행을 거부하고 내부·자격 증명 환경 변수를 제거하며 샌드박스를 초기화할 수 없으면 fail-closed로 거부합니다.
@@ -182,9 +188,17 @@ MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하
 
 ## 자주 묻는 질문
 
-### Muse가 내 컴퓨터 파일에 직접 접근할 수 없는데, 왜 MuseLink가 필요한가요?
+### 공식 Muse 데스크톱 앱이 있는데도 왜 MuseLink가 필요한가요?
 
-Muse는 클라우드에서 실행되므로 로컬 파일이나 개발 환경에 직접 닿을 수 없습니다. MuseLink는 사용자 컴퓨터에서 제어된 로컬 서비스를 실행하고 암호화된 터널을 통해 승인된 범위의 파일 및 명령 기능만 Muse에 개방하며, 범위 밖의 요청은 모두 거부합니다(자세한 내용은 [빠른 시작](#빠른-시작) 및 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+공식 앱은 단일 Windows PC에서 파일 접근과 창 조작을 지원하지만 터미널/셸이 없어 명령이나 스크립트를 실행할 수 없으며, Linux 버전이나 멀티 디바이스 토큰 거버넌스, 로컬 코딩 Agent 오케스트레이션 기능도 없습니다. MuseLink는 공식 앱과 상호 보완적입니다: **공식 앱이 PC 조작을 담당한다면, MuseLink는 로컬 코딩 Agent(Claude Code, Codex, Antigravity, Cursor 등) 지시, 쓰기 제한 샌드박스 내 실제 명령 실행, Windows·Linux·macOS 여러 컴퓨터의 권한 통제를 담당합니다** — 모두 공식 커스텀 커넥터를 거치며 계정에는 전혀 손대지 않습니다(자세한 내용은 [보안 경계](#보안-경계) 및 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+
+### 로컬 Agent 협업이 현재 작업 중인 Git 브랜치를 망가뜨리지 않나요?
+
+기본값에서는 그렇지 않습니다. Git 저장소의 경우 MuseLink가 작업마다 독립된 관리형 Git Worktree 복사본을 만들어 로컬 Agent가 작업하게 하므로 현재 작업 디렉터리를 건드리지 않습니다. 객관적 Diff를 검토하고 검수 통과 후 직접 **메인 디렉터리로 병합**을 누를 때만 반영되며, 병합 전에도 메인 작업 트리의 커밋되지 않은 수정을 보호합니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+
+### 원격 명령 실행을 끈 상태에서도 휴대폰으로 협업 작업만 원격 승인할 수 있나요?
+
+네. 크로스 디바이스 원격 승인 콘솔(`/approval`)은 원격 명령 실행 스위치와 분리되어 있습니다. 원격 셸 명령은 완전히 꺼 둔 채 **권한**에서 `/approval`만 켜고 휴대폰이나 다른 PC 브라우저에서 Muse 협업 작업과 역방향 인계를 실시간으로 승인할 수 있습니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
 
 ### 고정 공인 IP나 공유기 포트 포워딩이 필요한가요?
 

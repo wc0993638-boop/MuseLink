@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -129,7 +129,7 @@ export default function RemoteApprovalPanel({
       ? `http://127.0.0.1:${snapshot.status.api_port}/approval`
       : null;
   const tailnetOnly = snapshot.desktop.provider.kind === "tailscale_serve";
-  const publicWithoutPin = execEnabled && remote.enabled && !isDev && !tailnetOnly && !remote.has_pin;
+  const publicWithoutPin = remote.enabled && !isDev && !tailnetOnly && !remote.has_pin;
   const modeHint =
     remote.mode === "remote_only"
       ? t("仅允许在远程网页放行；本机不弹窗且禁用放行按钮（无远程在线时超时过期）。")
@@ -254,107 +254,183 @@ export default function RemoteApprovalPanel({
   const codeExpired = Boolean(issuedCode && codeRemainingMs <= 0);
 
   return (
-    <>
-      <Card id="remote-approval-card" tabIndex={-1} className="focus-visible:outline focus-visible:outline-ring">
+    <div id="remote-approval-card" tabIndex={-1} className="page-stack focus-visible:outline-none">
+      {/* 1. 顶部总开关与通知策略卡 */}
+      <Card>
         <CardHeader>
-          <CardTitle>{t("跨设备")}</CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-5">
-          {/* 1. Remote approval master switch */}
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <label htmlFor="remote-approval-switch" className="text-sm font-medium text-foreground">
-                {t("远程审批")}
-              </label>
-              <p className="text-caption text-muted-foreground">
-                {t("可在其他任意设备浏览器打开审批网页，用于远程审批授权（不支持远程扩大授权目录）")}
-              </p>
-              {!execEnabled ? (
-                <p className="text-caption text-status-warning">
-                  {t("请先开启上方「允许 Muse 执行本机命令」后再启用跨设备远程审批。")}
-                </p>
-              ) : null}
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>{t("跨设备远程审批")}</CardTitle>
+            <Badge variant={remote.enabled ? (publicWithoutPin ? "warning" : "secondary") : "outline"}>
+              {!remote.enabled
+                ? t("已关闭")
+                : publicWithoutPin
+                  ? t("建议设密码")
+                  : remote.active_clients > 0
+                    ? t("在线 {0} 台", remote.active_clients)
+                    : t("已开启")}
+            </Badge>
+          </div>
+          <CardDescription>
+            {execEnabled
+              ? t("可在其他任意设备浏览器打开审批网页，用于远程审批协作任务与受控命令（不支持远程扩大授权目录）")
+              : t("当前未开启远程命令执行；开启后可在手机或其他设备审批 Muse 协作任务与反向交接。")}
+          </CardDescription>
+          <CardAction>
             <Switch
               id="remote-approval-switch"
+              aria-label={t("远程审批")}
               checked={remote.enabled}
-              disabled={busy || !execEnabled}
+              disabled={busy}
               onCheckedChange={(next) => updateConfig(next, remote.mode)}
             />
-          </div>
+          </CardAction>
+        </CardHeader>
 
-          {execEnabled && remote.enabled ? (
-            <>
-              {publicWithoutPin ? (
-                <div
-                  role="alert"
-                  className="flex flex-col gap-2.5 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/35 px-3.5 py-3"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning" />
-                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="text-sm font-medium text-status-warning">
-                        {t("公网暴露下尚未设置高风险确认密码")}
-                      </span>
-                      <p className="text-caption text-muted-foreground">
-                        {t("当前隧道为公网 HTTPS，/approval 配对页公网可达。强烈建议设置独立高风险确认密码（PIN），或改用 Tailscale Serve 仅内网访问。")}
-                      </p>
-                    </div>
+        {remote.enabled ? (
+          <CardContent className="flex flex-col gap-4">
+            {publicWithoutPin ? (
+              <div
+                role="alert"
+                className="flex flex-col gap-2.5 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/35 px-3.5 py-3"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-warning" />
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="text-sm font-medium text-status-warning">
+                      {t("公网暴露下尚未设置高风险确认密码")}
+                    </span>
+                    <p className="text-caption text-muted-foreground">
+                      {t("当前隧道为公网 HTTPS，/approval 配对页公网可达。强烈建议设置独立高风险确认密码（PIN），或改用 Tailscale Serve 仅内网访问。")}
+                    </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pl-6">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    disabled={busy}
+                    onClick={() => {
+                      setPinValue("");
+                      setPinConfirm("");
+                      setPinDialogOpen(true);
+                    }}
+                  >
+                    {t("设置确认密码")}
+                  </Button>
+                  {onOpenConnection ? (
+                    <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onOpenConnection}>
+                      {t("改用内网连接")}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <span className="text-sm font-medium text-foreground">{t("审批通知方式")}</span>
+                <span className="text-caption text-muted-foreground">{modeHint}</span>
+              </div>
+              <Select
+                value={remote.mode}
+                disabled={busy}
+                onValueChange={(value) => updateConfig(true, value as RemoteApprovalMode)}
+              >
+                <SelectTrigger className="min-w-[168px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="remote_preferred">{t("远程优先（推荐）")}</SelectItem>
+                  <SelectItem value="remote_only">{t("仅远程网页")}</SelectItem>
+                  <SelectItem value="both">{t("本机与远程同时")}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </CardContent>
+        ) : null}
+      </Card>
+
+      {remote.enabled ? (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* 2. 左列：接入入口与高风险密码安全卡 */}
+          <Card className="lg:col-span-5">
+            <CardHeader>
+              <CardTitle>{t("接入与安全")}</CardTitle>
+              <CardDescription>
+                {t("在手机或其他电脑浏览器打开下方地址，输入 6 位配对码完成绑定。")}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-5">
+              {/* 我的远程审批网址 */}
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium text-foreground">{t("我的远程审批网址")}</span>
+                  <Badge variant="outline">
+                    {isDev ? t("开发本地预览") : tailnetOnly ? t("仅 Tailnet 内网") : t("公网 HTTPS")}
+                  </Badge>
+                </div>
+                {approvalUrl ? (
+                  <div className="flex min-w-0 items-center gap-2">
+                    <button
+                      type="button"
+                      title={approvalUrl}
+                      onClick={() => void openApprovalInBrowser()}
+                      className="h-9 min-w-0 flex-1 cursor-pointer truncate rounded-md border border-input bg-background/70 px-3 text-left font-mono text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                    >
+                      {approvalUrl}
+                    </button>
                     <Button
                       type="button"
-                      size="sm"
-                      variant="default"
-                      disabled={busy}
-                      onClick={() => {
-                        setPinValue("");
-                        setPinConfirm("");
-                        setPinDialogOpen(true);
-                      }}
+                      size="icon-sm"
+                      variant="outline"
+                      aria-label={t("复制远程审批网址")}
+                      className="size-9 shrink-0"
+                      onClick={() =>
+                        void copyText(approvalUrl, () => {
+                          setCopiedUrl(true);
+                          toast.success(t("远程审批地址已复制"));
+                          setTimeout(() => setCopiedUrl(false), 2000);
+                        })
+                      }
                     >
-                      {t("开启 PIN")}
+                      {copiedUrl ? <Check className="size-3.5 text-status-success" /> : <Copy className="size-3.5" />}
                     </Button>
-                    {onOpenConnection ? (
-                      <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onOpenConnection}>
-                        {t("切换 Serve")}
-                      </Button>
-                    ) : null}
                   </div>
-                </div>
-              ) : null}
-
-              {/* 2. Notification routing mode */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  <span className="text-sm font-medium text-foreground">{t("审批通知方式")}</span>
-                  <span className="text-caption text-muted-foreground">{modeHint}</span>
-                </div>
-                <Select
-                  value={remote.mode}
-                  disabled={busy}
-                  onValueChange={(value) => updateConfig(true, value as RemoteApprovalMode)}
-                >
-                  <SelectTrigger className="min-w-[154px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="remote_preferred">{t("远程优先（推荐）")}</SelectItem>
-                    <SelectItem value="remote_only">{t("仅远程网页")}</SelectItem>
-                    <SelectItem value="both">{t("本机与远程同时")}</SelectItem>
-                  </SelectContent>
-                </Select>
+                ) : (
+                  <p className="text-caption text-muted-foreground">{t("开启连接后将在此显示远程审批入口地址。")}</p>
+                )}
               </div>
 
-              {/* 3. High-risk confirmation password (PIN) */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  <span className="text-sm font-medium text-foreground">{t("高风险确认密码")}</span>
+              <Separator />
+
+              {/* 高风险确认密码 (PIN) */}
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-foreground">{t("高风险确认密码")}</span>
+                    <Badge variant={remote.has_pin ? "secondary" : "outline"}>
+                      {remote.has_pin ? t("已设置") : t("未设置")}
+                    </Badge>
+                  </div>
                   <span className="text-caption text-muted-foreground">
                     {t("给远程网页放行高风险操作或开启完全放行时增加一道独立密码锁")}
                   </span>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setPinValue("");
+                      setPinConfirm("");
+                      setPinDialogOpen(true);
+                    }}
+                  >
+                    {remote.has_pin ? t("修改密码") : t("设置密码")}
+                  </Button>
                   {remote.has_pin ? (
                     <Button
                       type="button"
@@ -366,6 +442,7 @@ export default function RemoteApprovalPanel({
                           title: t("移除远程高风险确认密码？"),
                           description: t("移除后，已配对的远程浏览器放行高风险命令或开启完全放行时将不再要求输入密码。"),
                           action: t("确认移除"),
+                          variant: "danger",
                           execute: async () =>
                             (
                               await bridge.run(
@@ -381,82 +458,30 @@ export default function RemoteApprovalPanel({
                       {t("移除")}
                     </Button>
                   ) : null}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => {
-                      setPinValue("");
-                      setPinConfirm("");
-                      setPinDialogOpen(true);
-                    }}
-                  >
-                    {remote.has_pin ? t("修改密码") : t("设置密码")}
-                  </Button>
                 </div>
               </div>
+            </CardContent>
+          </Card>
 
-              <Separator />
-
-              {/* 4. My Remote Approval URL */}
-              <div className="flex flex-col gap-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-foreground">{t("我的远程审批网址")}</span>
-                  <Badge variant="outline">
-                    {isDev ? t("开发本地预览") : tailnetOnly ? t("仅 Tailnet 内网") : t("公网 HTTPS")}
-                  </Badge>
-                </div>
-                {approvalUrl ? (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void openApprovalInBrowser()}
-                      className="cursor-pointer break-all text-left text-caption text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
-                    >
-                      {approvalUrl}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={t("复制远程审批网址")}
-                      onClick={() =>
-                        void copyText(approvalUrl, () => {
-                          setCopiedUrl(true);
-                          toast.success(t("远程审批地址已复制"));
-                          setTimeout(() => setCopiedUrl(false), 2000);
-                        })
-                      }
-                      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                    >
-                      {copiedUrl ? <Check className="size-3.5 text-status-success" /> : <Copy className="size-3.5" />}
-                    </button>
-                  </div>
-                ) : (
-                  <p className="text-caption text-muted-foreground">{t("开启连接后将在此显示远程审批入口地址。")}</p>
-                )}
+          {/* 3. 右列：已配对远程设备管理卡 */}
+          <Card className="lg:col-span-7">
+            <CardHeader>
+              <div className="flex items-center gap-1.5">
+                <CardTitle>{t("我的远程设备（{0}）", remote.devices.length)}</CardTitle>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  disabled={busy || refreshingList}
+                  aria-label={t("刷新设备列表")}
+                  title={t("刷新设备列表")}
+                  className="size-7"
+                  onClick={() => void refreshDevices()}
+                >
+                  <RefreshCw className={`size-3.5 text-muted-foreground ${refreshingList ? "animate-spin" : ""}`} />
+                </Button>
               </div>
-
-              <Separator />
-
-              {/* 5. Paired Approval Devices */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-sm font-medium text-foreground">
-                    {t("我的远程设备（{0}）", remote.devices.length)}
-                  </span>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    disabled={busy || refreshingList}
-                    aria-label={t("刷新设备列表")}
-                    title={t("刷新设备列表")}
-                    className="size-7"
-                    onClick={() => void refreshDevices()}
-                  >
-                    <RefreshCw className={`size-3.5 text-muted-foreground ${refreshingList ? "animate-spin" : ""}`} />
-                  </Button>
-                </div>
+              <CardAction>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {remote.devices.length > 0 ? (
                     <Button
@@ -470,6 +495,7 @@ export default function RemoteApprovalPanel({
                           title: t("解绑全部远程审批设备？"),
                           description: t("所有已绑定的远程浏览器会立即失效，需重新生成配对码才能审批。"),
                           action: t("全部解绑"),
+                          variant: "danger",
                           execute: async () =>
                             (
                               await bridge.run(
@@ -489,120 +515,127 @@ export default function RemoteApprovalPanel({
                     {t("新增设备")}
                   </Button>
                 </div>
-              </div>
-
-              <div className="flex flex-col">
-                <Separator />
-
-                {remote.devices.length === 0 ? (
-                  <p className="mt-5 rounded-md border border-dashed px-3 py-4 text-center text-caption text-muted-foreground">
-                    {t("尚未配对任何远程审批设备。点击上方「新增设备」，在手机或另一台电脑浏览器打开审批网页并输入匹配码即可绑定。")}
+              </CardAction>
+            </CardHeader>
+            <CardContent className="flex flex-1 flex-col">
+              {remote.devices.length === 0 ? (
+                <div className="flex flex-1 items-center justify-center px-4 py-8 text-center">
+                  <p className="max-w-sm text-caption leading-relaxed text-muted-foreground">
+                    {t("尚未配对任何远程审批设备。点击上方「新增设备」，在手机或另一台电脑浏览器打开审批网页并输入配对码即可绑定。")}
                   </p>
-                ) : (
-                  <div className="flex flex-col">
-                    {remote.devices.map((dev) => {
-                      const platformChips = dev.platform
-                        ? dev.platform
-                            .split("·")
-                            .map((s) => s.trim())
-                            .filter(Boolean)
-                        : [];
-                      return (
-                        <div key={dev.id} className="flex flex-col">
-                          <div className="flex flex-wrap items-center justify-between gap-2 px-1 py-4">
-                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                              <div className="flex size-[45px] shrink-0 items-center justify-center rounded-lg">
-                                <DeviceIcon icon={dev.icon} platform={dev.platform} label={dev.label} />
-                              </div>
-                              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="truncate text-sm font-medium text-foreground">{dev.label}</span>
-                                  <span
-                                    className={`inline-flex items-center rounded-full border px-[7px] py-px text-[11px] leading-4 font-medium ${
-                                      dev.online
-                                        ? "border-status-success text-status-success"
-                                        : "border-border text-muted-foreground"
-                                    }`}
-                                  >
-                                    {dev.online ? t("在线") : t("离线")}
-                                  </span>
-                                  {dev.note ? (
-                                    <span className="inline-flex items-center rounded-full bg-secondary px-[7px] py-px text-[11px] leading-4 font-medium text-foreground">
-                                      {dev.note}
-                                    </span>
-                                  ) : null}
-                                </div>
-                                <div className="flex flex-wrap items-center gap-1.5 text-caption text-muted-foreground">
-                                  {platformChips.map((chip) => (
-                                    <span
-                                      key={chip}
-                                      className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] leading-[15px] text-foreground/85"
-                                    >
-                                      {chip}
-                                    </span>
-                                  ))}
-                                  <span>
-                                    {dev.last_seen_at
-                                      ? t("最近活跃：{0}", formatTime(dev.last_seen_at, language))
-                                      : t("绑定于：{0}", formatTime(dev.created_at, language))}
-                                  </span>
-                                </div>
-                              </div>
+                </div>
+              ) : (
+                <div className="flex flex-col divide-y divide-border">
+                  {remote.devices.map((dev) => {
+                    const platformChips = dev.platform
+                      ? dev.platform
+                          .split("·")
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                      : [];
+                    return (
+                      <div key={dev.id} className="flex flex-wrap items-center justify-between gap-2 py-3.5 first:pt-0 last:pb-0">
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/30">
+                            <DeviceIcon icon={dev.icon} platform={dev.platform} label={dev.label} />
+                          </div>
+                          <div className="flex min-w-0 flex-1 flex-col gap-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-sm font-medium text-foreground">{dev.label}</span>
+                              <span
+                                className={`inline-flex items-center rounded-full border px-[7px] py-px text-[11px] leading-4 font-medium ${
+                                  dev.online
+                                    ? "border-status-success text-status-success"
+                                    : "border-border text-muted-foreground"
+                                }`}
+                              >
+                                {dev.online ? t("在线") : t("离线")}
+                              </span>
+                              {dev.note ? (
+                                <span className="inline-flex items-center rounded-full bg-secondary px-[7px] py-px text-[11px] leading-4 font-medium text-foreground">
+                                  {dev.note}
+                                </span>
+                              ) : null}
                             </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <Button
-                                type="button"
-                                size="icon-sm"
-                                variant="ghost"
-                                disabled={busy}
-                                aria-label={t("编辑设备 {0}", dev.label)}
-                                title={t("编辑设备")}
-                                onClick={() => {
-                                  setEditingDevice(dev);
-                                  setEditingNote(dev.note);
-                                  setEditingIcon(dev.icon ?? inferDeviceIcon(dev.platform, dev.label));
-                                }}
-                              >
-                                <Pencil className="size-3.5 text-muted-foreground hover:text-foreground" />
-                              </Button>
-                              <Button
-                                type="button"
-                                size="icon-sm"
-                                variant="ghost"
-                                disabled={busy}
-                                aria-label={t("解绑设备 {0}", dev.label)}
-                                title={t("解绑设备")}
-                                onClick={() =>
-                                  void bridge.run(
-                                    t("正在解绑远程审批设备"),
-                                    "revoke_remote_approval_device",
-                                    { deviceId: dev.id },
-                                    t("已解绑该远程审批设备"),
-                                  )
-                                }
-                              >
-                                <Trash2 className="size-3.5 text-muted-foreground hover:text-status-error" />
-                              </Button>
+                            <div className="flex flex-wrap items-center gap-1.5 text-caption text-muted-foreground">
+                              {platformChips.map((chip) => (
+                                <span
+                                  key={chip}
+                                  className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] leading-[15px] text-foreground/85"
+                                >
+                                  {chip}
+                                </span>
+                              ))}
+                              <span>
+                                {dev.last_seen_at
+                                  ? t("最近活跃：{0}", formatTime(dev.last_seen_at, language))
+                                  : t("绑定于：{0}", formatTime(dev.created_at, language))}
+                              </span>
                             </div>
                           </div>
-                          <Separator />
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </>
-          ) : null}
-        </CardContent>
-      </Card>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={busy}
+                            aria-label={t("编辑设备 {0}", dev.label)}
+                            title={t("编辑设备")}
+                            onClick={() => {
+                              setEditingDevice(dev);
+                              setEditingNote(dev.note);
+                              setEditingIcon(dev.icon ?? inferDeviceIcon(dev.platform, dev.label));
+                            }}
+                          >
+                            <Pencil className="size-3.5 text-muted-foreground hover:text-foreground" />
+                          </Button>
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={busy}
+                            aria-label={t("解绑设备 {0}", dev.label)}
+                            title={t("解绑设备")}
+                            onClick={() =>
+                              void bridge.run(
+                                t("正在解绑远程审批设备"),
+                                "revoke_remote_approval_device",
+                                { deviceId: dev.id },
+                                t("已解绑该远程审批设备"),
+                              )
+                            }
+                          >
+                            <Trash2 className="size-3.5 text-muted-foreground hover:text-status-error" />
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      ) : (
+        <Card className="border-dashed bg-muted/15">
+          <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center">
+            <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+              {t("开启跨设备远程审批后，可在手机或其他电脑浏览器实时审批 Muse 协作任务、反向交接与受控命令，随时随地安全掌控本机进度。")}
+            </p>
+            <Button size="sm" disabled={busy} onClick={() => updateConfig(true, remote.mode)}>
+              {t("开启远程审批")}
+            </Button>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Instant One-Time Pairing Code Dialog */}
       <Dialog open={pairDialogOpen} onOpenChange={handlePairDialogOpenChange}>
-        <DialogContent className="sm:max-w-[448px] gap-4 rounded-[14px] border-border bg-popover p-6 shadow-[0px_16px_40px_0px_rgba(0,0,0,0.45)]">
+        <DialogContent className="max-w-lg gap-4 rounded-[14px] border-border bg-popover p-6 shadow-[0px_16px_40px_0px_rgba(0,0,0,0.45)]">
           <DialogHeader className="items-center gap-1 pt-3 text-center">
             <DialogTitle className="text-xl leading-7 font-bold text-foreground">
-              {t("本机匹配码")}
+              {t("本机配对码")}
             </DialogTitle>
             <DialogDescription className="text-center text-caption leading-[21px] text-muted-foreground">
               {t("（当前被控电脑：{0}）", hostDeviceName)}
@@ -639,7 +672,7 @@ export default function RemoteApprovalPanel({
                         ? "text-muted-foreground line-through"
                         : "cursor-pointer select-all text-foreground"
                     }`}
-                    title={codeExpired ? undefined : t("点击复制匹配码")}
+                    title={codeExpired ? undefined : t("点击复制配对码")}
                     onClick={() => {
                       if (codeExpired) return;
                       void copyText(issuedCode.code, () => toast.success(t("配对码已复制")));
@@ -649,7 +682,7 @@ export default function RemoteApprovalPanel({
                   </code>
                   {codeExpired ? (
                     <div className="flex items-center gap-2 text-caption">
-                      <span className="text-muted-foreground">{t("匹配码已过期")}</span>
+                      <span className="text-muted-foreground">{t("配对码已过期")}</span>
                       <button
                         type="button"
                         disabled={issuingCode}
@@ -667,7 +700,7 @@ export default function RemoteApprovalPanel({
                 </>
               ) : (
                 <span className="py-3 text-caption text-muted-foreground">
-                  {t("正在生成匹配码…")}
+                  {t("正在生成配对码…")}
                 </span>
               )}
             </div>
@@ -689,7 +722,7 @@ export default function RemoteApprovalPanel({
           }
         }}
       >
-        <DialogContent className="sm:max-w-[448px] gap-4 rounded-[14px] border-border bg-popover p-6">
+        <DialogContent className="max-w-lg gap-4 rounded-[14px] border-border bg-popover p-6">
           <DialogHeader className="gap-1.5">
             <DialogTitle>{t("编辑设备")}</DialogTitle>
             <DialogDescription>
@@ -749,7 +782,7 @@ export default function RemoteApprovalPanel({
 
       {/* Independent High-Risk Confirmation Password (PIN) Dialog */}
       <Dialog open={pinDialogOpen} onOpenChange={setPinDialogOpen}>
-        <DialogContent className="sm:max-w-[448px] gap-4 rounded-[14px] border-border bg-popover p-6">
+        <DialogContent className="max-w-lg gap-4 rounded-[14px] border-border bg-popover p-6">
           <DialogHeader className="gap-1.5">
             <DialogTitle className="flex items-center gap-2">
               <ShieldCheck className="size-4" />
@@ -791,6 +824,6 @@ export default function RemoteApprovalPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }

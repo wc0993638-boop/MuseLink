@@ -23,6 +23,7 @@ type Services = Arc<ServiceController>;
 
 const APPROVAL_NOTIFICATION_ID: i32 = 2002;
 const SWITCH_NOTIFICATION_ID: i32 = 2003;
+const AGENT_TASK_NOTIFICATION_ID: i32 = 2004;
 
 #[cfg(target_os = "macos")]
 fn send_macos_prompt_notification(
@@ -295,6 +296,374 @@ async fn recheck_sandbox(state: tauri::State<'_, Services>) -> Result<bool, Stri
 #[tauri::command]
 async fn set_exec_enabled(enabled: bool, state: tauri::State<'_, Services>) -> Result<(), String> {
     state.set_exec_enabled(enabled).await
+}
+#[tauri::command]
+async fn set_agent_tasks_enabled(
+    enabled: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_agent_tasks_enabled(enabled).await
+}
+#[tauri::command]
+async fn set_agent_task_workspace_mode(
+    mode: core::agent_tasks::WorkspaceMode,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_agent_task_workspace_mode(mode).await
+}
+#[tauri::command]
+async fn set_agent_task_inbox_mode(
+    mode: core::agent_tokens::AgentTaskInboxMode,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.set_agent_task_inbox_mode(mode).await
+}
+#[tauri::command]
+async fn get_local_mcp_config(
+    state: tauri::State<'_, Services>,
+) -> Result<service::LocalMcpConfigView, String> {
+    Ok(state.get_local_mcp_config().await)
+}
+#[tauri::command]
+async fn rotate_local_mcp_token(
+    state: tauri::State<'_, Services>,
+) -> Result<service::LocalMcpConfigView, String> {
+    state.rotate_local_mcp_token().await
+}
+#[tauri::command]
+async fn remove_mcp_client(
+    client_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.remove_mcp_client(&client_id);
+    Ok(())
+}
+#[tauri::command]
+async fn clear_mcp_clients(state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.clear_mcp_clients();
+    Ok(())
+}
+#[tauri::command]
+async fn list_agent_tasks(
+    space_id: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::agent_tasks::TaskDetailView>, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.list_agent_tasks(space_id.as_deref()))
+        .await
+        .map_err(|_| "failed to list agent tasks".to_owned())
+}
+#[tauri::command]
+async fn get_agent_task(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<Option<core::agent_tasks::TaskDetailView>, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.get_agent_task(&task_id))
+        .await
+        .map_err(|_| "failed to load agent task".to_owned())
+}
+#[tauri::command]
+async fn decide_agent_task_approval(
+    task_id: String,
+    approve: bool,
+    reason: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::AgentTaskStatusView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.decide_agent_task_approval(&task_id, approve, reason.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to decide agent task approval".to_owned())?
+}
+#[tauri::command]
+async fn reply_agent_task(
+    task_id: String,
+    req: core::agent_tasks::AgentTaskReplyRequest,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::AgentTaskStatusView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.reply_agent_task(&task_id, req))
+        .await
+        .map_err(|_| "failed to reply agent task".to_owned())?
+}
+#[tauri::command]
+async fn post_agent_task_message(
+    task_id: String,
+    message: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.post_agent_task_message(&task_id, &message)
+    })
+    .await
+    .map_err(|_| "failed to post task message".to_owned())?
+}
+#[tauri::command]
+async fn requeue_agent_task(
+    task_id: String,
+    reason: Option<String>,
+    progress_summary: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.requeue_agent_task(&task_id, reason.as_deref(), progress_summary.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to requeue task".to_owned())?
+}
+#[tauri::command]
+async fn unblock_agent_task(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.unblock_agent_task(&task_id))
+        .await
+        .map_err(|_| "failed to unblock task".to_owned())?
+}
+#[tauri::command]
+async fn cancel_agent_task(
+    task_id: String,
+    reason: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::AgentTaskStatusView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.cancel_agent_task(&task_id, reason.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to cancel agent task".to_owned())?
+}
+#[tauri::command]
+async fn set_agent_task_cli_settings(
+    auto_run_enabled: bool,
+    auto_run_tool: Option<core::cli_runner::LocalCliTool>,
+    permission_mode: core::cli_runner::CliPermissionMode,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state
+        .set_agent_task_cli_settings(auto_run_enabled, auto_run_tool, permission_mode)
+        .await
+}
+#[tauri::command]
+async fn refresh_local_cli_tools(
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::cli_runner::DetectedCliTool>, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.refresh_local_cli_tools())
+        .await
+        .map_err(|_| "failed to detect local CLI tools".to_owned())
+}
+#[tauri::command]
+async fn run_agent_task_with_cli(
+    task_id: String,
+    tool: Option<core::cli_runner::LocalCliTool>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::cli_runner::CliRunView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.run_agent_task_with_cli(&task_id, tool))
+        .await
+        .map_err(|_| "failed to run task with local CLI".to_owned())?
+}
+#[tauri::command]
+async fn stop_agent_task_cli_run(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.stop_agent_task_cli_run(&task_id))
+        .await
+        .map_err(|_| "failed to stop local CLI run".to_owned())
+}
+#[tauri::command]
+async fn create_task_space(
+    name: String,
+    description: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.create_task_space(&name, description.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to create task space".to_owned())?
+}
+#[tauri::command]
+async fn rename_task_space(
+    space_id: String,
+    name: String,
+    archived: Option<bool>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.rename_task_space(&space_id, &name, archived)
+    })
+    .await
+    .map_err(|_| "failed to rename task space".to_owned())?
+}
+#[tauri::command]
+async fn update_task_space(
+    space_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.update_task_space(&space_id, name.as_deref(), description.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to update task space".to_owned())?
+}
+#[tauri::command]
+async fn get_agent_task_diff(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::agent_tasks::TaskFileDiff>, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.get_agent_task_diff(&task_id))
+        .await
+        .map_err(|_| "failed to read task diff".to_owned())?
+}
+#[tauri::command]
+async fn read_task_handoff_preview(
+    task_id: String,
+    rel_path: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::HandoffFilePreview, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.read_task_handoff_preview(&task_id, &rel_path)
+    })
+    .await
+    .map_err(|_| "failed to read handoff preview".to_owned())?
+}
+#[tauri::command]
+async fn move_task_to_space(
+    task_id: String,
+    space_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.move_task_to_space(&task_id, &space_id))
+        .await
+        .map_err(|_| "failed to move task".to_owned())?
+}
+#[tauri::command]
+async fn merge_task_worktree(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<String, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.merge_task_worktree(&task_id))
+        .await
+        .map_err(|_| "failed to merge worktree".to_owned())?
+}
+#[tauri::command]
+async fn discard_task_worktree(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.discard_task_worktree(&task_id))
+        .await
+        .map_err(|_| "failed to discard worktree".to_owned())?
+}
+#[tauri::command]
+async fn set_agent_task_archived(
+    task_id: String,
+    archived: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_agent_task_archived(&task_id, archived)
+    })
+    .await
+    .map_err(|_| "failed to update task archive state".to_owned())?
+}
+#[tauri::command]
+async fn delete_agent_task_to_trash(
+    task_id: String,
+    include_worktree: bool,
+    force_unmerged_worktree: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDeleteOutcome, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.delete_agent_task_to_trash(&task_id, include_worktree, force_unmerged_worktree)
+    })
+    .await
+    .map_err(|_| "failed to move task to system recycle bin".to_owned())?
+}
+#[tauri::command]
+async fn purge_archived_agent_tasks(
+    space_id: Option<String>,
+    include_unmerged_worktrees: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::PurgeArchivedOutcome, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.purge_archived_agent_tasks(space_id.as_deref(), include_unmerged_worktrees)
+    })
+    .await
+    .map_err(|_| "failed to purge archived tasks".to_owned())
+}
+#[tauri::command]
+async fn delete_task_space(
+    space_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.delete_task_space(&space_id))
+        .await
+        .map_err(|_| "failed to delete task space".to_owned())?
+}
+#[tauri::command]
+async fn set_task_space_archived(
+    space_id: String,
+    archived: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_task_space_archived(&space_id, archived)
+    })
+    .await
+    .map_err(|_| "failed to update task space archive state".to_owned())?
+}
+#[tauri::command]
+async fn delete_archived_space_to_trash(
+    space_id: String,
+    include_unmerged_worktrees: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::PurgeArchivedOutcome, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.delete_archived_space_to_trash(&space_id, include_unmerged_worktrees)
+    })
+    .await
+    .map_err(|_| "failed to move archived space to trash".to_owned())?
+}
+#[tauri::command]
+async fn open_task_handoff_folder(
+    app: tauri::AppHandle,
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    let dir =
+        tauri::async_runtime::spawn_blocking(move || controller.handoff_dir_for_task(&task_id))
+            .await
+            .map_err(|_| "failed to resolve handoff folder".to_owned())??;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("failed to open handoff folder: {e}"))
 }
 #[tauri::command]
 async fn set_legacy_api_enabled(
@@ -2159,9 +2528,46 @@ mod updater_tests {
             DisplayPreflight::Ready
         );
     }
+
+    #[test]
+    fn main_window_visibility_tracks_transitions_and_returns_previous_state() {
+        let visibility = MainWindowVisibility::new(false);
+        assert!(!visibility.is_visible());
+        assert!(!visibility.set_visible(true));
+        assert!(visibility.is_visible());
+        assert!(visibility.set_visible(true));
+        assert!(visibility.set_visible(false));
+        assert!(!visibility.is_visible());
+    }
 }
 
 const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
+
+pub(crate) struct MainWindowVisibility(std::sync::atomic::AtomicBool);
+
+impl MainWindowVisibility {
+    fn new(visible: bool) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(visible))
+    }
+
+    fn is_visible(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set_visible(&self, visible: bool) -> bool {
+        self.0.swap(visible, Ordering::AcqRel)
+    }
+}
+
+pub(crate) fn set_main_window_visible(app: &tauri::AppHandle, visible: bool) -> bool {
+    app.try_state::<MainWindowVisibility>()
+        .is_some_and(|state| state.set_visible(visible))
+}
+
+fn is_main_window_visible(app: &tauri::AppHandle) -> bool {
+    app.try_state::<MainWindowVisibility>()
+        .is_some_and(|state| state.is_visible())
+}
 
 fn exit_code_for_request(code: Option<i32>) -> i32 {
     code.unwrap_or(0)
@@ -2322,8 +2728,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let _ = window.set_always_on_top(false);
                 #[cfg(target_os = "macos")]
                 let _ = window.set_visible_on_all_workspaces(false);
@@ -2335,20 +2741,46 @@ pub fn run() {
                     .is_none_or(|state| state.desktop_state().close_to_tray);
                 if close_to_tray {
                     if window.hide().is_ok() {
+                        if window.label() == "main" {
+                            set_main_window_visible(window.app_handle(), false);
+                        }
                         let _ = window.emit("desktop-visibility", false);
                     }
                     api.prevent_close();
                 } else {
+                    if window.label() == "main" {
+                        set_main_window_visible(window.app_handle(), false);
+                    }
                     api.prevent_close();
                     window.app_handle().exit(0);
                 }
             }
+            tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                set_main_window_visible(window.app_handle(), false);
+            }
+            tauri::WindowEvent::Focused(true) if window.label() == "main" => {
+                if !set_main_window_visible(window.app_handle(), true) {
+                    let _ = window.emit("desktop-visibility", true);
+                    if let Some(state) = window.try_state::<Services>() {
+                        let _ = window.emit("bridge-snapshot", state.snapshot());
+                    }
+                }
+            }
+            _ => {}
         })
         .setup(move |app| {
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
+            let last_notified_task_id: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let initially_visible = app
+                .get_webview_window("main")
+                .and_then(|window| window.is_visible().ok())
+                .unwrap_or(false);
+            app.manage(MainWindowVisibility::new(initially_visible));
             let _ = app.notification().on_action({
                 let handle = app.handle().clone();
+                let last_task_id = last_notified_task_id.clone();
                 move |performed| {
                     let notif_id = performed.notification().map(|n| n.id());
                     if matches!(
@@ -2361,6 +2793,17 @@ pub fn run() {
                         tray::show_main(&handle);
                         return;
                     }
+                    if notif_id == Some(AGENT_TASK_NOTIFICATION_ID) {
+                        #[cfg(target_os = "macos")]
+                        focus_main_from_notification(&handle);
+                        #[cfg(not(target_os = "macos"))]
+                        tray::show_main(&handle);
+                        let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.emit("navigate-to-tasks", target_task);
+                        }
+                        return;
+                    }
                     if notif_id == Some(updater::UPDATE_NOTIFICATION_ID) {
                         updater::open_update_prompt(&handle);
                         return;
@@ -2369,11 +2812,24 @@ pub fn run() {
                         let has_prompt = handle.try_state::<Services>().is_some_and(|svc| {
                             svc.pending_approval_count() > 0 || svc.has_pending_connection_switch()
                         });
+                        let has_task_prompt = handle.try_state::<Services>().is_some_and(|svc| {
+                            !svc.agent_tasks().pending_approvals().is_empty()
+                                || svc.agent_tasks().attention_counts().1 > 0
+                        });
                         if has_prompt {
                             #[cfg(target_os = "macos")]
                             focus_main_from_notification(&handle);
                             #[cfg(not(target_os = "macos"))]
                             tray::show_main(&handle);
+                        } else if has_task_prompt {
+                            #[cfg(target_os = "macos")]
+                            focus_main_from_notification(&handle);
+                            #[cfg(not(target_os = "macos"))]
+                            tray::show_main(&handle);
+                            let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
+                            if let Some(window) = handle.get_webview_window("main") {
+                                let _ = window.emit("navigate-to-tasks", target_task);
+                            }
                         } else {
                             updater::open_update_prompt(&handle);
                         }
@@ -2388,8 +2844,8 @@ pub fn run() {
             let events = startup.clone();
             tauri::async_runtime::spawn(async move {
                 while status.changed().await.is_ok() {
-                    if let Some(window) = handle.get_webview_window("main")
-                        && window.is_visible().unwrap_or(false)
+                    if is_main_window_visible(&handle)
+                        && let Some(window) = handle.get_webview_window("main")
                     {
                         let _ = window.emit("bridge-snapshot", events.snapshot());
                     }
@@ -2401,10 +2857,18 @@ pub fn run() {
                     loop {
                         match receiver.recv().await {
                             Ok(record) => {
-                                let _ = handle.emit("bridge-log", record);
+                                if is_main_window_visible(&handle)
+                                    && let Some(window) = handle.get_webview_window("main")
+                                {
+                                    let _ = window.emit("bridge-log", record);
+                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                let _ = handle.emit("bridge-log-gap", ());
+                                if is_main_window_visible(&handle)
+                                    && let Some(window) = handle.get_webview_window("main")
+                                {
+                                    let _ = window.emit("bridge-log-gap", ());
+                                }
                             }
                             Err(_) => break,
                         }
@@ -2459,8 +2923,6 @@ pub fn run() {
                                                 tauri::UserAttentionType::Critical,
                                             ));
                                             let _ = window.set_focus();
-                                            let _ =
-                                                window.emit("bridge-snapshot", events.snapshot());
                                         }
                                         // macOS 全屏应用 Space 会隔离其他应用的普通 NSWindow，未聚焦时补发系统通知横幅
                                         // 确保用户即便在全屏应用中也能收到右上角提醒，点击横幅即可直达审批弹窗。
@@ -2483,7 +2945,10 @@ pub fn run() {
                                 }
                                 ApprovalEvent::Drained => {
                                     if let Some(window) = main_handle.get_webview_window("main") {
-                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                        if visible {
+                                            let _ =
+                                                window.emit("bridge-snapshot", events.snapshot());
+                                        }
                                         if !has_local_prompt(&events) {
                                             if approval_topmost.swap(false, Ordering::AcqRel) {
                                                 let _ = window.set_always_on_top(false);
@@ -2494,6 +2959,7 @@ pub fn run() {
                                             if auto_shown.swap(false, Ordering::AcqRel)
                                                 && window.hide().is_ok()
                                             {
+                                                set_main_window_visible(&main_handle, false);
                                                 let _ = window.emit("desktop-visibility", false);
                                                 #[cfg(target_os = "macos")]
                                                 let _ = main_handle.hide();
@@ -2552,7 +3018,6 @@ pub fn run() {
                                             tauri::UserAttentionType::Critical,
                                         ));
                                         let _ = window.set_focus();
-                                        let _ = window.emit("bridge-snapshot", events.snapshot());
                                     }
                                     #[cfg(target_os = "macos")]
                                     if !was_focused {
@@ -2567,7 +3032,10 @@ pub fn run() {
                                 }
                                 SwitchPromptEvent::Drained => {
                                     if let Some(window) = main_handle.get_webview_window("main") {
-                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                        if visible {
+                                            let _ =
+                                                window.emit("bridge-snapshot", events.snapshot());
+                                        }
                                         if !has_local_prompt(&events) {
                                             if approval_topmost.swap(false, Ordering::AcqRel) {
                                                 let _ = window.set_always_on_top(false);
@@ -2578,6 +3046,7 @@ pub fn run() {
                                             if auto_shown.swap(false, Ordering::AcqRel)
                                                 && window.hide().is_ok()
                                             {
+                                                set_main_window_visible(&main_handle, false);
                                                 let _ = window.emit("desktop-visibility", false);
                                                 #[cfg(target_os = "macos")]
                                                 let _ = main_handle.hide();
@@ -2601,6 +3070,49 @@ pub fn run() {
             }
             // Silent login launches have no window yet; install both notifiers
             // before the supervisor can accept its first request.
+            {
+                let task_handle = app.handle().clone();
+                let task_ctrl = startup.clone();
+                let mut rx = startup.agent_tasks().subscribe();
+                tauri::async_runtime::spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        if let Some(window) = task_handle.get_webview_window("main") {
+                            let snap = task_ctrl.snapshot();
+                            let _ = window.emit("bridge-snapshot", snap);
+                            let _ = window.emit("agent-tasks-changed", *rx.borrow());
+                        }
+                        tray::refresh(&task_handle);
+                    }
+                });
+                let notify_handle = app.handle().clone();
+                let notify_ctrl = startup.clone();
+                let notify_task_id = last_notified_task_id.clone();
+                startup
+                    .agent_tasks()
+                    .set_approval_notifier(Arc::new(move |approval| {
+                        if let Ok(mut guard) = notify_task_id.lock() {
+                            *guard = Some(approval.task_id.clone());
+                        }
+                        let lang = notify_ctrl.desktop_state().language;
+                        let body = format!(
+                            "{}: {}",
+                            lang.text(
+                                "新的 Agent 任务等待入箱审批",
+                                "New Agent task waiting for approval",
+                                "新しいエージェントタスクが承認待ちです",
+                                "새 에이전트 작업이 승인 대기 중입니다",
+                            ),
+                            approval.title
+                        );
+                        let _ = notify_handle
+                            .notification()
+                            .builder()
+                            .id(AGENT_TASK_NOTIFICATION_ID)
+                            .title(lang.product_name())
+                            .body(body)
+                            .show();
+                    }));
+            }
             startup.spawn_supervisor();
             startup.prewarm_file_search();
             Ok(())
@@ -2628,6 +3140,40 @@ pub fn run() {
             revoke_all_agent_tokens,
             recheck_sandbox,
             set_exec_enabled,
+            set_agent_tasks_enabled,
+            set_agent_task_workspace_mode,
+            set_agent_task_inbox_mode,
+            get_local_mcp_config,
+            rotate_local_mcp_token,
+            remove_mcp_client,
+            clear_mcp_clients,
+            list_agent_tasks,
+            get_agent_task,
+            decide_agent_task_approval,
+            reply_agent_task,
+            post_agent_task_message,
+            requeue_agent_task,
+            unblock_agent_task,
+            cancel_agent_task,
+            set_agent_task_cli_settings,
+            refresh_local_cli_tools,
+            run_agent_task_with_cli,
+            stop_agent_task_cli_run,
+            create_task_space,
+            rename_task_space,
+            update_task_space,
+            get_agent_task_diff,
+            read_task_handoff_preview,
+            move_task_to_space,
+            merge_task_worktree,
+            discard_task_worktree,
+            set_agent_task_archived,
+            delete_agent_task_to_trash,
+            purge_archived_agent_tasks,
+            delete_task_space,
+            set_task_space_archived,
+            delete_archived_space_to_trash,
+            open_task_handoff_folder,
             set_legacy_api_enabled,
             resolve_exec_approval,
             resolve_connection_switch,

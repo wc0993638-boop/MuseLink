@@ -1,8 +1,10 @@
 pub mod access;
 pub(crate) mod access_runtime;
+pub(crate) mod agent_tasks;
 pub(crate) mod agent_tokens;
 pub mod api;
 pub mod audit;
+pub(crate) mod cli_runner;
 pub mod config;
 pub(crate) mod env_scrub;
 #[cfg(windows)]
@@ -14,6 +16,7 @@ pub(crate) mod handle;
 mod index_storage;
 #[cfg(windows)]
 pub(crate) mod job;
+pub(crate) mod mcp_server;
 pub mod path_guard;
 pub(crate) mod remote_approval;
 pub(crate) mod remote_approval_api;

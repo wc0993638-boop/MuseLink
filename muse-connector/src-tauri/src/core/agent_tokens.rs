@@ -26,12 +26,26 @@ const MAX_MUSE_NAME_CHARS: usize = 32;
 const IDENTITY_RATE_WINDOW: Duration = Duration::from_secs(60);
 const IDENTITY_RATE_LIMIT: u32 = 5;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskInboxMode {
+    #[default]
+    StrictApproval,
+    NotifyDirect,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTokenScopes {
     pub search: bool,
     pub read: bool,
     pub write: bool,
     pub exec: bool,
+    #[serde(default = "default_true")]
+    pub agent_tasks: bool,
 }
 
 impl Default for AgentTokenScopes {
@@ -41,6 +55,7 @@ impl Default for AgentTokenScopes {
             read: true,
             write: true,
             exec: true,
+            agent_tasks: true,
         }
     }
 }
@@ -55,7 +70,7 @@ impl AgentTokenScopes {
     }
 
     pub fn any_enabled(self) -> bool {
-        self.search || self.read || self.write || self.exec
+        self.search || self.read || self.write || self.exec || self.agent_tasks
     }
 }
 
@@ -75,6 +90,8 @@ pub struct AgentTokenRecord {
     pub token_hint: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roots: Option<BTreeSet<String>>,
     pub created_at: String,
@@ -103,6 +120,8 @@ pub(crate) struct AgentPrincipal {
     pub note: String,
     pub token_hint: String,
     pub scopes: AgentTokenScopes,
+    #[allow(dead_code)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
     pub roots: Option<BTreeSet<String>>,
 }
 
@@ -115,6 +134,7 @@ impl AgentPrincipal {
             note: record.note.clone(),
             token_hint: record.token_hint.clone(),
             scopes: record.scopes,
+            agent_task_inbox_mode: record.agent_task_inbox_mode,
             roots: record.roots.clone(),
         }
     }
@@ -125,6 +145,10 @@ impl AgentPrincipal {
 
     pub(crate) fn allows_exec(&self) -> bool {
         self.scopes.exec
+    }
+
+    pub(crate) fn allows_agent_tasks(&self) -> bool {
+        self.scopes.agent_tasks
     }
 
     pub(crate) fn allows_root(&self, alias: &str) -> bool {
@@ -193,6 +217,8 @@ pub struct AgentTokenDraft {
     #[serde(default)]
     pub scopes: AgentTokenScopes,
     #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
+    #[serde(default)]
     pub roots: Option<BTreeSet<String>>,
 }
 
@@ -203,6 +229,8 @@ pub struct AgentTokenUpdate {
     pub note: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    #[serde(default)]
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
     #[serde(default)]
     pub roots: Option<BTreeSet<String>>,
 }
@@ -218,6 +246,7 @@ pub struct AgentTokenView {
     pub token_hint: String,
     pub enabled: bool,
     pub scopes: AgentTokenScopes,
+    pub agent_task_inbox_mode: AgentTaskInboxMode,
     pub roots: Option<Vec<String>>,
     pub created_at: String,
     pub last_used_at: Option<String>,
@@ -225,6 +254,7 @@ pub struct AgentTokenView {
     pub effective_read: bool,
     pub effective_write: bool,
     pub effective_exec: bool,
+    pub effective_agent_tasks: bool,
     pub effective_roots: Vec<String>,
     pub has_effective_grant: bool,
     pub has_pending_secret: bool,
@@ -572,6 +602,7 @@ pub(crate) fn migrate_legacy_record(legacy_secret: &str) -> LoadedAgentToken {
             token_hint: token_hint(legacy_secret),
             enabled: true,
             scopes: AgentTokenScopes::default(),
+            agent_task_inbox_mode: AgentTaskInboxMode::default(),
             roots: None,
             created_at: now_iso(),
             last_used_at: None,
@@ -597,6 +628,7 @@ mod tests {
             token_hint: token_hint(secret),
             enabled: true,
             scopes: AgentTokenScopes::default(),
+            agent_task_inbox_mode: AgentTaskInboxMode::default(),
             roots: None,
             created_at: now_iso(),
             last_used_at: None,

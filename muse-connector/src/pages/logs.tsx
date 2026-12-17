@@ -501,7 +501,7 @@ function LogView({
     ? t("已折叠连续健康探测，点击展开")
     : t("已展开全部健康探测，点击折叠");
 
-  return <div className="page-stack">
+  return <div className="flex h-full min-h-0 flex-col gap-4 overflow-hidden">
     {invalidToken ? (
       <Notice title={t("当前筛选的 Muse 已移除")} tone="warning">
         <p>{t("该 Muse 令牌已删除且暂无相关日志，可切换为「全部 Muse」。")}</p>
@@ -526,8 +526,8 @@ function LogView({
       </Notice>
     ) : null}
     {feed.error ? <Notice title={t("日志存储需要检查")} error>{feed.error}</Notice> : null}
-    <Card>
-      <CardHeader>
+    <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <CardHeader className="shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <CardTitle>{t("日志")}</CardTitle>
           <div className="flex items-center gap-2">
@@ -554,8 +554,8 @@ function LogView({
         </div>
         <CardDescription>{t("访问日志和运行日志各取最近 1,000 条。时间和其他筛选仅在此范围内生效。")}</CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        <div className="grid grid-cols-2 gap-3 min-[760px]:grid-cols-[auto_auto_auto_auto_minmax(0,1fr)]">
+      <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+        <div className="grid shrink-0 grid-cols-2 gap-3 min-[760px]:grid-cols-[auto_auto_auto_auto_minmax(0,1fr)]">
           <Select value={windowMinutes} onValueChange={setWindowMinutes}>
             <SelectTrigger id="log-time" aria-label={t("时间范围")} className="w-full min-[600px]:w-auto">
               <SelectValue />
@@ -651,9 +651,9 @@ function LogView({
         </div>
         {rows.length ? (
           <>
-            <Table>
-              <TableHeader>
-                <TableRow>
+            <Table containerClassName="relative min-h-0 w-full flex-1 overflow-auto">
+              <TableHeader className="sticky top-0 z-10 bg-card [&_tr]:border-b [&_tr]:border-border">
+                <TableRow className="hover:bg-card">
                   <TableHead className="w-[1%] whitespace-nowrap">{t("时间")}</TableHead>
                   <TableHead>{t("事件")}</TableHead>
                   <TableHead className="w-[1%] whitespace-nowrap">{t("结果")}</TableHead>
@@ -662,7 +662,7 @@ function LogView({
               </TableHeader>
               <TableBody>{pagedRows.map(row => <LogTableRow key={row.key} row={row} showScopeTag={scope === "all" || scope === "exec" || scope === "approvals"} todayStartMs={todayStartMs} show={show} />)}</TableBody>
             </Table>
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
               <div className="flex items-center gap-2 text-caption text-muted-foreground">
                 <span className="tabular-nums">{t("共 {0} 条", rows.length)}</span>
                 <Select value={String(pageSize)} onValueChange={value => setPageSize(Number(value))}>
@@ -718,6 +718,7 @@ function LogView({
     </Card>
     <Dialog open={detail !== null} onOpenChange={open => { if (!open) { setDetail(null); setCopied(false); } }}>
       <DialogContent
+        className="max-w-2xl"
         onOpenAutoFocus={event => {
           event.preventDefault();
           closeDetailButton.current?.focus();

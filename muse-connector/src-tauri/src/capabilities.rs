@@ -18,13 +18,20 @@ pub fn boundary() -> CapabilityBoundary {
         tools: vec![],
     }
 }
-pub fn file_tools_boundary(enabled: bool, exec_enabled: bool) -> CapabilityBoundary {
+pub fn file_tools_boundary(
+    enabled: bool,
+    exec_enabled: bool,
+    agent_tasks_enabled: bool,
+) -> CapabilityBoundary {
     if enabled {
         let mut tools = vec![
             "roots", "desktop", "search", "list", "read", "write", "mkdir",
         ];
         if exec_enabled {
             tools.push("exec");
+        }
+        if agent_tasks_enabled {
+            tools.push("agent_tasks");
         }
         CapabilityBoundary {
             protocol: "agent-file-v1",

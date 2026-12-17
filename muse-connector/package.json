@@ -1,8 +1,8 @@
 {
   "name": "muse-connector",
   "private": true,
-  "version": "0.6.10",
-  "description": "MuseLink desktop UI for securely connecting Muse to Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — per-Muse folder-tree tokens, OS-handle file isolation, native write-restricted command sandboxes, and out-of-band remote approval with PIN.",
+  "version": "0.7.1",
+  "description": "MuseLink extends what Muse can do on Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — dispatch tasks to local coding Agents (Claude Code, Codex, Antigravity, Cursor) with isolated Git worktrees, DAG dependencies, and Git-evidence review, run sandboxed commands, and manage multiple devices with per-Muse tokens and out-of-band remote approval.",
   "license": "MIT",
   "homepage": "https://github.com/Aenvo/MuseLink",
   "repository": {
@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@tauri-apps/api": "^2",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -37,7 +37,7 @@
     "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^26.6.6",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",

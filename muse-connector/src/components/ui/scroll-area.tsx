@@ -37,9 +37,9 @@ function ScrollBar({
       className={cn(
         "flex touch-none select-none",
         orientation === "vertical" &&
-          "h-full w-3 px-[3px] py-px",
+          "h-full w-1.5 px-px py-px",
         orientation === "horizontal" &&
-          "h-3 flex-col px-px py-[3px]",
+          "h-1.5 flex-col px-px py-px",
         className
       )}
       {...props}
