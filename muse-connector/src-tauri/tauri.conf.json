@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MuseLink",
   "mainBinaryName": "muse-connector",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "identifier": "io.github.aenvo.muselink",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -55,7 +55,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ4QTU1NTI1QUFGOUFENzUKUldSMXJmbXFKVldsU0xpaW9OakRwVm1GZzZ5Y0p4alVBZ3A0VnFWblBHWkJDMFArdnJhMmV3VS8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI4QkVCMEJDNDk4M0E2MzcKUldRM3BvTkp2TEMrdU9IRk9lUHRWTUFvZk5DUTd3U0VRL0RLZVA4UTBWajM4UkFmcEVVQ0YzTDAK",
       "endpoints": [
         "https://github.com/wc0993638-boop/MuseLink/releases/latest/download/latest.json"
       ],
