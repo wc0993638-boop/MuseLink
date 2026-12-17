@@ -193,7 +193,6 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           position: "relative",
           width: 68,
           height: 68,
-          filter: "drop-shadow(0 3px 8px rgb(0 0 0 / 0.35))",
         }}
       >
         <div style={{ position: "absolute", inset: 0, borderRadius: "50%", overflow: "hidden", background: "#fff" }}>

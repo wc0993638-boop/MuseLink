@@ -2776,6 +2776,9 @@ pub fn run() {
                     window.app_handle().exit(0);
                 }
             }
+            tauri::WindowEvent::Moved(_) if window.label() == float_icon::FLOAT_LABEL => {
+                float_icon::on_moved(window.app_handle());
+            }
             tauri::WindowEvent::Destroyed if window.label() == "main" => {
                 set_main_window_visible(window.app_handle(), false);
             }
@@ -2870,9 +2873,7 @@ pub fn run() {
                     let float_window = handle.get_webview_window(float_icon::FLOAT_LABEL);
                     if main_visible || float_window.is_some() {
                         let snapshot = events.snapshot();
-                        if main_visible
-                            && let Some(window) = handle.get_webview_window("main")
-                        {
+                        if main_visible && let Some(window) = handle.get_webview_window("main") {
                             let _ = window.emit("bridge-snapshot", &snapshot);
                         }
                         if let Some(window) = float_window {

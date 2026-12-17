@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.5] - 2026-12-17
+
+### Fixed and improved
+- **Floating icon: no shadow, snaps back from screen edges**: the floating ball no longer casts a shadow; drag it to a screen edge and release, and it slides back inside the work area instead of staying half off-screen.
+
 ## [v0.7.4] - 2026-12-17
 
 ### Fixed
