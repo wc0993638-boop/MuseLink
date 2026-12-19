@@ -4,8 +4,8 @@ use crate::core::{
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
     agent_tasks::{
         AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskStatusView, AgentTasksSnapshot,
-        PurgeArchivedOutcome, TaskAuditSink, TaskDeleteOutcome, TaskDetailView, TaskSpace,
-        WorkspaceMode,
+        PurgeArchivedOutcome, QueuedAutoDispatchCandidate, TaskAuditSink, TaskDeleteOutcome,
+        TaskDetailView, TaskSpace, WorkspaceMode,
     },
     agent_tokens::{
         AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
@@ -13,7 +13,9 @@ use crate::core::{
     api::{self, ApiOptions, ApiState, BridgePaths},
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
-        CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot, DetectedCliTool, LocalCliTool,
+        AutoStartError, CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot,
+        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS, diagnose_unclaimed_zero_exit,
+        probe_custom_cli_executable, protected_cli_write_paths, validate_custom_cli_path,
     },
     config::BridgeConfig,
     exec_runtime::{
@@ -43,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -188,6 +190,7 @@ pub struct Snapshot {
     pub fresh_setup: bool,
     pub setup_error: Option<String>,
     pub file_access_warnings: Vec<String>,
+    pub file_access_network_aliases: Vec<String>,
     pub file_token_version: Option<String>,
     pub home: String,
     pub config: BridgeConfig,
@@ -260,6 +263,7 @@ pub struct ServiceController {
     remote_approval: Arc<RemoteApprovalRuntime>,
     connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
+    cli_path_save_lock: Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -268,6 +272,8 @@ pub struct ServiceController {
     fresh_setup: bool,
     setup_error: RwLock<Option<String>>,
     tools: std::sync::Mutex<Option<(Instant, Value)>>,
+    snapshot_io_cache: std::sync::Mutex<Option<(Instant, Option<bool>, Option<String>, u64)>>,
+    snapshot_io_epoch: AtomicU64,
     tailscale_preflight: std::sync::Mutex<Option<(Instant, crate::tunnel::TailscalePreflight)>>,
     last_peer_notify: std::sync::Mutex<Option<Instant>>,
     snapshot_revision: std::sync::Mutex<u64>,
@@ -446,6 +452,7 @@ impl ServiceController {
         );
         access.attach_runtime_logs(logs.clone());
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
+        access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -504,9 +511,12 @@ impl ServiceController {
             ..Default::default()
         });
         let status_for_cli = status.clone();
-        let cli_runner = Arc::new(CliRunner::new(Arc::new(move || {
-            status_for_cli.send_modify(|_| {});
-        })));
+        let cli_runner = Arc::new(CliRunner::new(
+            desktop.agent_task_cli_paths.clone(),
+            Arc::new(move || {
+                status_for_cli.send_modify(|_| {});
+            }),
+        ));
         let controller = Arc::new(Self {
             profile,
             api,
@@ -521,6 +531,7 @@ impl ServiceController {
             remote_approval,
             connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
+            cli_path_save_lock: Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -537,6 +548,8 @@ impl ServiceController {
             fresh_setup,
             setup_error: RwLock::new(setup_error),
             tools: std::sync::Mutex::new(None),
+            snapshot_io_cache: std::sync::Mutex::new(None),
+            snapshot_io_epoch: AtomicU64::new(0),
             tailscale_preflight: std::sync::Mutex::new(None),
             last_peer_notify: std::sync::Mutex::new(None),
             snapshot_revision: std::sync::Mutex::new(0),
@@ -553,9 +566,33 @@ impl ServiceController {
             controller.agent_tasks.set_on_change(Arc::new(move || {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
+                    ctrl.reconcile_terminal_cli_runs();
                     ctrl.schedule_auto_cli_dispatch();
                 }
             }));
+        }
+        {
+            let weak_cli = Arc::downgrade(&controller);
+            controller.cli_runner.set_on_finished(Arc::new(move || {
+                if let Some(ctrl) = weak_cli.upgrade() {
+                    tauri::async_runtime::spawn(async move {
+                        ctrl.schedule_auto_cli_dispatch();
+                    });
+                }
+            }));
+        }
+        {
+            let weak_check = Arc::downgrade(&controller);
+            controller.cli_runner.set_post_exit_check(Arc::new(
+                move |task_id, tool, output_tail| {
+                    let ctrl = weak_check.upgrade()?;
+                    if ctrl.agent_tasks.is_task_still_queued(task_id) {
+                        Some(diagnose_unclaimed_zero_exit(tool, output_tail))
+                    } else {
+                        None
+                    }
+                },
+            ));
         }
         {
             let weak = Arc::downgrade(&controller);
@@ -575,9 +612,35 @@ impl ServiceController {
     }
     pub fn snapshot(&self) -> Snapshot {
         // Gather slow/external diagnostics (SCM, disk stats, PATH tool checks)
-        // outside `snapshot_revision` so main-thread / Tokio callers never stall
-        // behind slow I/O while keeping fast in-memory state strictly ordered.
-        let ntfs_search_service = self.access.ntfs_search_service();
+        // outside `snapshot_revision` with a short TTL cache so fast polling
+        // never hammers Windows SCM or enumerates log directories repeatedly.
+        const SNAPSHOT_IO_TTL: Duration = Duration::from_secs(15);
+        let (ntfs_search_service, suggested_device_name, log_bytes) = {
+            let epoch = self.snapshot_io_epoch.load(Ordering::Acquire);
+            let cached = self
+                .snapshot_io_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(at, _, _, _)| at.elapsed() < SNAPSHOT_IO_TTL)
+                .map(|(_, ntfs, dev, bytes)| (*ntfs, dev.clone(), *bytes));
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let ntfs = self.access.ntfs_search_service();
+                let dev = suggested_device_name();
+                let bytes = self
+                    .api
+                    .audit()
+                    .disk_bytes()
+                    .saturating_add(self.logs.disk_bytes());
+                let mut cache = self.snapshot_io_cache.lock().unwrap();
+                if self.snapshot_io_epoch.load(Ordering::Acquire) == epoch {
+                    *cache = Some((Instant::now(), ntfs, dev.clone(), bytes));
+                }
+                (ntfs, dev, bytes)
+            }
+        };
         let service_running = ntfs_search_service == Some(true);
         if service_running && !self.ntfs_service_observed.swap(true, Ordering::AcqRel) {
             self.prewarm_file_search();
@@ -585,13 +648,7 @@ impl ServiceController {
             self.ntfs_service_observed.store(false, Ordering::Release);
         }
         let index_status = self.access.index_status();
-        let suggested_device_name = suggested_device_name();
         let dependencies = self.tool_status();
-        let log_bytes = self
-            .api
-            .audit()
-            .disk_bytes()
-            .saturating_add(self.logs.disk_bytes());
         let file_token_version_if_legacy =
             if self.api.legacy_api_enabled() && self.initialized.load(Ordering::Relaxed) {
                 token::file_version(&self.api.paths().token)
@@ -618,6 +675,7 @@ impl ServiceController {
             pending_connection_switch,
             remote_approval,
             file_access_warnings,
+            file_access_network_aliases,
             config,
             desktop,
             status,
@@ -645,6 +703,7 @@ impl ServiceController {
             let pending_connection_switch = self.connection_switch.pending_view();
             let remote_approval = self.remote_approval.snapshot();
             let file_access_warnings = self.access.load_warnings_snapshot();
+            let file_access_network_aliases = self.access.network_root_aliases();
             let config = self.api.file_view();
             let desktop = self.desktop_state();
             let status = self.status();
@@ -672,6 +731,7 @@ impl ServiceController {
                 pending_connection_switch,
                 remote_approval,
                 file_access_warnings,
+                file_access_network_aliases,
                 config,
                 desktop,
                 status,
@@ -731,6 +791,7 @@ impl ServiceController {
             remote_approval,
             setup_error,
             file_access_warnings,
+            file_access_network_aliases,
             file_token_version: if legacy_active {
                 file_token_version_if_legacy
             } else {
@@ -820,6 +881,7 @@ impl ServiceController {
         let token_id = id.to_owned();
         let enabled = update.enabled;
         let allows_rw = update.scopes.read && update.scopes.write;
+        let allows_agent_tasks = update.scopes.agent_tasks;
         let view = tokio::task::spawn_blocking(move || {
             let tid = token_id.clone();
             let view = access.update_agent_token_and_reconcile(
@@ -841,6 +903,8 @@ impl ServiceController {
                     } else {
                         if !allows_rw {
                             agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled");
+                        } else if !allows_agent_tasks {
+                            agent_tasks.revoke_token_tasks(&tid, "agent_tasks scope disabled");
                         }
                         exec.reconcile_access();
                     }
@@ -1682,7 +1746,7 @@ impl ServiceController {
         self.history.close(None);
         let api = self.api.clone();
         let runtime = self.logs.clone();
-        match scope {
+        let outcome = match scope {
             ClearLogsScope::All => tokio::task::spawn_blocking(move || {
                 let audit = api.audit().prepare_clear()?;
                 let logs = runtime.prepare_clear()?;
@@ -1717,7 +1781,12 @@ impl ServiceController {
                     )
                 })?
             }
+        };
+        if outcome.is_ok() {
+            self.snapshot_io_epoch.fetch_add(1, Ordering::AcqRel);
+            *self.snapshot_io_cache.lock().unwrap() = None;
         }
+        outcome
     }
 
     pub async fn rebuild_search_index(&self) -> Result<(), String> {
@@ -3051,20 +3120,31 @@ impl ServiceController {
         permission_mode: CliPermissionMode,
     ) -> Result<(), String> {
         let mut next = self.desktop_state();
-        let resolved_tool = auto_run_tool.or_else(|| {
-            self.cli_runner
-                .detected_tools()
-                .into_iter()
-                .find(|t| t.available)
-                .map(|t| t.tool)
-        });
-        if auto_run_enabled && resolved_tool.is_none() {
-            return Err(msg(
-                "未检测到已安装的 Claude Code 或 Codex 命令行工具",
-                "Neither Claude Code nor Codex CLI was detected on this computer",
-                "Claude Code または Codex CLI が見つかりませんでした",
-                "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
-            ));
+        let detected = self.cli_runner.detected_tools();
+        let resolved_tool =
+            auto_run_tool.or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool));
+        if auto_run_enabled {
+            let Some(chosen) = resolved_tool else {
+                return Err(msg(
+                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
+                    "Neither Claude Code nor Codex CLI was detected on this computer",
+                    "Claude Code または Codex CLI が見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                ));
+            };
+            if let Some(item) = detected.iter().find(|t| t.tool == chosen)
+                && !item.available
+            {
+                if let Some(ref err) = item.custom_path_error {
+                    return Err(err.clone());
+                }
+                return Err(msg(
+                    "选定的命令行工具当前不可用，请检查安装或自定义路径",
+                    "The selected CLI tool is currently unavailable; check its installation or custom path",
+                    "選択された CLI ツールは現在利用できません。インストール状態またはカスタムパスを確認してください",
+                    "선택한 CLI 도구를 현재 사용할 수 없습니다. 설치 상태나 사용자 지정 경로를 확인하세요",
+                ));
+            }
         }
         next.agent_task_auto_run_enabled = auto_run_enabled;
         next.agent_task_auto_run_tool = resolved_tool;
@@ -3078,21 +3158,94 @@ impl ServiceController {
         Ok(())
     }
 
+    pub async fn set_agent_task_cli_path(
+        &self,
+        tool: LocalCliTool,
+        path: Option<String>,
+    ) -> Result<Vec<DetectedCliTool>, String> {
+        let trimmed = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let probe_summary = if let Some(ref raw) = trimmed {
+            let raw_owned = raw.clone();
+            let valid_path =
+                tauri::async_runtime::spawn_blocking(move || validate_custom_cli_path(&raw_owned))
+                    .await
+                    .map_err(|_| "failed to validate CLI path".to_owned())??;
+            probe_custom_cli_executable(tool, &valid_path).await?
+        } else {
+            None
+        };
+
+        let _save_guard = self.cli_path_save_lock.lock().await;
+        let mut next = self.desktop_state();
+        let old_paths = next.agent_task_cli_paths.clone();
+        if let Some(ref custom) = trimmed {
+            next.agent_task_cli_paths.insert(tool, custom.clone());
+        } else {
+            next.agent_task_cli_paths.remove(&tool);
+        }
+        let saved_paths = next.agent_task_cli_paths.clone();
+        // Protect the union of old + new custom CLI paths while persisting, then tighten to saved_paths.
+        let mut transition_paths = protected_cli_write_paths(&old_paths);
+        transition_paths.extend(protected_cli_write_paths(&saved_paths));
+        self.access.apply_cli_write_protection(transition_paths);
+        if let Err(err) = self.profile.save_desktop(&next) {
+            self.access
+                .apply_cli_write_protection(protected_cli_write_paths(&old_paths));
+            return Err(err);
+        }
+        let should_dispatch =
+            next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
+        *self.desktop.write().unwrap() = next;
+        self.access
+            .apply_cli_write_protection(protected_cli_write_paths(&saved_paths));
+        let tools = self.cli_runner.set_custom_paths(saved_paths);
+        drop(_save_guard);
+        if let Some(custom) = trimmed {
+            let detail = match probe_summary {
+                Some(summary) if !summary.is_empty() => format!(
+                    "Saved custom {} CLI path: {} ({summary})",
+                    tool.label(),
+                    custom
+                ),
+                _ => format!("Saved custom {} CLI path: {}", tool.label(), custom),
+            };
+            self.logs
+                .runtime_event(RuntimeLogCategory::Service, "info", &detail);
+        } else {
+            self.logs.runtime_event(
+                RuntimeLogCategory::Service,
+                "info",
+                &format!(
+                    "Cleared custom {} CLI path; restored auto-detection",
+                    tool.label()
+                ),
+            );
+        }
+        self.status.send_modify(|_| {});
+        if should_dispatch {
+            self.schedule_auto_cli_dispatch();
+        }
+        Ok(tools)
+    }
+
     pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
         self.cli_runner.refresh_detected_tools()
     }
 
-    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
-        let is_resume = task.previous_attempt.is_some();
-        let cwd = if !task.effective_cwd.is_empty() {
-            task.effective_cwd.as_str()
-        } else {
-            task.source_cwd.as_str()
-        };
+    fn build_cli_pickup_prompt_parts(
+        task_id: &str,
+        title: &str,
+        cwd: &str,
+        is_resume: bool,
+    ) -> String {
         let mut lines = vec![
             format!(
-                "Claim and complete MuseLink task `{}` (\"{}\") via the `muselink` MCP server.",
-                task.task_id, task.spec.title
+                "Claim and complete MuseLink task `{task_id}` (\"{title}\") via the `muselink` MCP server."
             ),
             format!("- Working directory: {cwd}"),
         ];
@@ -3108,6 +3261,20 @@ impl ServiceController {
             );
         }
         lines.join("\n")
+    }
+
+    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
+        let cwd = if !task.effective_cwd.is_empty() {
+            task.effective_cwd.as_str()
+        } else {
+            task.source_cwd.as_str()
+        };
+        Self::build_cli_pickup_prompt_parts(
+            &task.task_id,
+            &task.spec.title,
+            cwd,
+            task.previous_attempt.is_some(),
+        )
     }
 
     fn launch_cli_for_task(
@@ -3186,6 +3353,54 @@ impl ServiceController {
         stopped
     }
 
+    fn reconcile_terminal_cli_runs(&self) {
+        for task_id in self.cli_runner.active_task_ids() {
+            if self.agent_tasks.is_task_terminal(&task_id) {
+                self.cli_runner.stop_run(&task_id);
+            }
+        }
+    }
+
+    fn launch_auto_cli_for_candidate(
+        &self,
+        candidate: &QueuedAutoDispatchCandidate,
+        tool: LocalCliTool,
+        permission_mode: CliPermissionMode,
+    ) -> Result<CliRunView, AutoStartError> {
+        let snap = self.agent_tasks.snapshot();
+        if !snap.enabled || !snap.mcp_running {
+            return Err(AutoStartError::Failed(
+                "local Agent collaboration service is not running".into(),
+            ));
+        }
+        let cwd_display = candidate.cwd.to_string_lossy();
+        let prompt = Self::build_cli_pickup_prompt_parts(
+            &candidate.task_id,
+            &candidate.title,
+            &cwd_display,
+            false,
+        );
+        let view = self.cli_runner.start_auto_run(
+            candidate.task_id.clone(),
+            candidate.last_change_seq,
+            MAX_CONCURRENT_AUTO_RUNS,
+            tool,
+            candidate.cwd.clone(),
+            prompt,
+            permission_mode,
+        )?;
+        self.logs.runtime_event(
+            RuntimeLogCategory::Service,
+            "info",
+            &format!(
+                "Started managed {} CLI run for task {}",
+                tool.label(),
+                candidate.task_id
+            ),
+        );
+        Ok(view)
+    }
+
     fn schedule_auto_cli_dispatch(&self) {
         if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
             return;
@@ -3201,22 +3416,36 @@ impl ServiceController {
         if !snap.enabled || !snap.mcp_running {
             return;
         }
-        let tasks = self.agent_tasks.list_space_tasks(None);
-        for task in tasks {
-            if task.archived
-                || task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse
-                || task.status != crate::core::agent_tasks::AgentTaskStatus::Queued
-                || task.previous_attempt.is_some()
-            {
-                continue;
+        if self.cli_runner.active_count() >= MAX_CONCURRENT_AUTO_RUNS {
+            return;
+        }
+        let candidates = self.agent_tasks.list_queued_auto_dispatch_candidates();
+        for candidate in candidates {
+            match self.launch_auto_cli_for_candidate(
+                &candidate,
+                tool,
+                desktop.agent_task_cli_permission_mode,
+            ) {
+                Ok(_) => {}
+                Err(AutoStartError::AtCapacity) => break,
+                Err(
+                    AutoStartError::AlreadyActive
+                    | AutoStartError::AlreadyDispatched
+                    | AutoStartError::RetryExhausted,
+                ) => continue,
+                Err(AutoStartError::Failed(err)) => {
+                    self.logs.runtime_event(
+                        RuntimeLogCategory::Service,
+                        "warn",
+                        &format!(
+                            "Auto-dispatch {} CLI for task {} failed: {}",
+                            tool.label(),
+                            candidate.task_id,
+                            err
+                        ),
+                    );
+                }
             }
-            if !self
-                .cli_runner
-                .mark_auto_dispatch_once(&task.task_id, task.last_change_seq)
-            {
-                continue;
-            }
-            let _ = self.launch_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode);
         }
     }
 
@@ -5822,7 +6051,7 @@ mod tests {
             assert_eq!(controller.status().note, current.note);
         }
         drop(controller);
-        std::fs::remove_dir_all(home).unwrap();
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[tokio::test]
@@ -10275,6 +10504,139 @@ mod tests {
         );
         reopened.shutdown().await;
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn revoking_agent_tasks_scope_cancels_only_that_tokens_active_tasks() {
+        use crate::core::agent_tasks::{AgentTaskStatus, AgentTaskSubmitRequest};
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        let repo_dir = work_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.set_agent_tasks_enabled(true).await.unwrap();
+        controller
+            .agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+        let issue = |note: &str| AgentTokenDraft {
+            note: note.into(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            ..Default::default()
+        };
+        let token_a = controller
+            .create_agent_token(issue("Muse A"))
+            .await
+            .unwrap();
+        let token_b = controller
+            .create_agent_token(issue("Muse B"))
+            .await
+            .unwrap();
+
+        let p_a = controller
+            .access
+            .authenticate_agent_readonly(Some(&format!("Bearer {}", token_a.secret)))
+            .unwrap();
+        let p_b = controller
+            .access
+            .authenticate_agent_readonly(Some(&format!("Bearer {}", token_b.secret)))
+            .unwrap();
+
+        let make_req = |key: &str| AgentTaskSubmitRequest {
+            title: format!("Task {key}"),
+            goal: "Verify selective scope revocation".into(),
+            root: "work".into(),
+            cwd: "repo".into(),
+            acceptance_criteria: vec!["ok".into()],
+            out_of_scope: vec!["none".into()],
+            scope_paths: vec![],
+            context_refs: vec![],
+            instructions: None,
+            require_plan_review: true,
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            space: None,
+            parent_task_id: None,
+            depends_on: vec![],
+            timeout_sec: None,
+            max_revisions: None,
+            idempotency_key: key.into(),
+        };
+        let (_, view_a) = controller
+            .agent_tasks
+            .submit_task(&p_a, make_req("tok-a"), "127.0.0.1")
+            .unwrap();
+        let (_, view_b) = controller
+            .agent_tasks
+            .submit_task(&p_b, make_req("tok-b"), "127.0.0.1")
+            .unwrap();
+        assert_eq!(view_a.status, AgentTaskStatus::AwaitingApproval);
+        assert_eq!(view_b.status, AgentTaskStatus::AwaitingApproval);
+
+        // Revoke ONLY `agent_tasks` scope on token A while keeping read+write enabled.
+        controller
+            .update_agent_token(
+                &token_a.token.id,
+                AgentTokenUpdate {
+                    note: "Muse A".into(),
+                    enabled: true,
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    roots: None,
+                    agent_task_inbox_mode: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let after_a = controller
+            .agent_tasks
+            .get_task_detail(&view_a.task_id)
+            .unwrap();
+        let after_b = controller
+            .agent_tasks
+            .get_task_detail(&view_b.task_id)
+            .unwrap();
+        assert_eq!(after_a.status, AgentTaskStatus::Cancelled);
+        assert!(
+            after_a
+                .terminal_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("agent_tasks")
+        );
+        assert_eq!(after_b.status, AgentTaskStatus::AwaitingApproval);
+
+        controller.shutdown().await;
+        drop(controller);
         let _ = std::fs::remove_dir_all(&profile.home);
     }
 }

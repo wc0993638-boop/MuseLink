@@ -98,6 +98,13 @@ impl AccessPolicy {
         }
     }
 
+    /// 判断给定 `(alias, path)` 是否为网络根目录：
+    /// 除了实时 `is_network_path(path)` 探测（Windows UNC、macOS `statfs` 远程挂载卷），
+    /// 已登记在 `network_roots` 中的别名在 macOS 卸载离线期间仍保持网络根属性，避免误判为本地卷。
+    pub(crate) fn is_network_root_entry(&self, alias: &str, path: &Path) -> bool {
+        self.network_roots.contains_key(alias) || is_network_path(path)
+    }
+
     pub fn grant(&self, operation: Operation) -> GrantScope {
         match operation {
             Operation::Search => self.search,
@@ -121,7 +128,7 @@ impl AccessPolicy {
         protected: &[PathBuf],
         development_home: Option<&Path>,
     ) -> Result<(), String> {
-        self.validate_inner(protected, development_home, false, None)
+        self.validate_inner(protected, development_home, false, None, None)
     }
 
     /// Startup load validation: skips synchronous network probes for UNC roots
@@ -131,7 +138,22 @@ impl AccessPolicy {
         protected: &[PathBuf],
         development_home: Option<&Path>,
     ) -> Result<(), String> {
-        self.validate_inner(protected, development_home, true, None)
+        self.validate_inner(protected, development_home, true, None, None)
+    }
+
+    pub fn validate_loaded_with_known_network(
+        &self,
+        protected: &[PathBuf],
+        development_home: Option<&Path>,
+        known_network_aliases: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.validate_inner(
+            protected,
+            development_home,
+            true,
+            None,
+            Some(known_network_aliases),
+        )
     }
 
     /// Save validation that preserves already-saved network roots even if their
@@ -142,7 +164,23 @@ impl AccessPolicy {
         development_home: Option<&Path>,
         saved: Option<&AccessPolicy>,
     ) -> Result<(), String> {
-        self.validate_inner(protected, development_home, false, saved)
+        self.validate_inner(protected, development_home, false, saved, None)
+    }
+
+    pub fn validate_with_saved_known_network(
+        &self,
+        protected: &[PathBuf],
+        development_home: Option<&Path>,
+        saved: Option<&AccessPolicy>,
+        known_network_aliases: Option<&BTreeSet<String>>,
+    ) -> Result<(), String> {
+        self.validate_inner(
+            protected,
+            development_home,
+            false,
+            saved,
+            known_network_aliases,
+        )
     }
 
     /// Startup load sanitization: when a previously saved `file-access.json` contains an
@@ -156,13 +194,29 @@ impl AccessPolicy {
         protected: &[PathBuf],
         development_home: Option<&Path>,
     ) -> Result<Vec<SanitizedRootIssue>, String> {
-        if self.validate_loaded(protected, development_home).is_ok() {
+        self.sanitize_loaded_with_known_network(protected, development_home, &BTreeSet::new())
+    }
+
+    pub fn sanitize_loaded_with_known_network(
+        &mut self,
+        protected: &[PathBuf],
+        development_home: Option<&Path>,
+        known_network_aliases: &BTreeSet<String>,
+    ) -> Result<Vec<SanitizedRootIssue>, String> {
+        if self
+            .validate_loaded_with_known_network(protected, development_home, known_network_aliases)
+            .is_ok()
+        {
             return Ok(Vec::new());
         }
         let grants = [self.search, self.read, self.write];
         if self.mode == ScopeMode::Folders && grants.contains(&GrantScope::AllLocal) {
             return Err(self
-                .validate_loaded(protected, development_home)
+                .validate_loaded_with_known_network(
+                    protected,
+                    development_home,
+                    known_network_aliases,
+                )
                 .unwrap_err());
         }
         if let Some(disks) = &self.disks
@@ -174,7 +228,11 @@ impl AccessPolicy {
                     .any(|alias| !valid_disk_alias(alias, development_home.is_some())))
         {
             return Err(self
-                .validate_loaded(protected, development_home)
+                .validate_loaded_with_known_network(
+                    protected,
+                    development_home,
+                    known_network_aliases,
+                )
                 .unwrap_err());
         }
         if self
@@ -183,7 +241,11 @@ impl AccessPolicy {
             .is_some_and(|grants| grants.keys().ne(self.roots.keys()))
         {
             return Err(self
-                .validate_loaded(protected, development_home)
+                .validate_loaded_with_known_network(
+                    protected,
+                    development_home,
+                    known_network_aliases,
+                )
                 .unwrap_err());
         }
         if !self.network_roots.is_empty()
@@ -192,7 +254,11 @@ impl AccessPolicy {
                 || development_home.is_some())
         {
             return Err(self
-                .validate_loaded(protected, development_home)
+                .validate_loaded_with_known_network(
+                    protected,
+                    development_home,
+                    known_network_aliases,
+                )
                 .unwrap_err());
         }
         let dev_home = development_home
@@ -213,7 +279,8 @@ impl AccessPolicy {
             if protected_path(path, protected) {
                 return Err(ERR_PROTECTED.to_string());
             }
-            if is_network_path(path) && dev_home.is_some() {
+            let known_network = known_network_aliases.contains(alias);
+            if (known_network || is_network_path(path)) && dev_home.is_some() {
                 return Err(crate::profile::msg(
                     "开发模式只允许开放独立开发数据目录内的测试文件夹",
                     "Development mode may only share test folders inside the separate development data directory",
@@ -221,9 +288,16 @@ impl AccessPolicy {
                     "개발 모드에서는 별도의 개발 데이터 디렉터리 안에 있는 테스트 폴더만 공유할 수 있습니다",
                 ));
             }
-            if let Err(reason) =
-                validate_root_entry(alias, path, protected, dev_home.as_deref(), true, None)
-            {
+            if let Err(reason) = validate_root_entry(
+                alias,
+                path,
+                protected,
+                dev_home.as_deref(),
+                true,
+                None,
+                known_network,
+                Some(known_network_aliases),
+            ) {
                 if reason == ERR_PROTECTED
                     || (dev_home.is_some()
                         && std::fs::canonicalize(path)
@@ -252,7 +326,7 @@ impl AccessPolicy {
                 return Err(ERR_PROTECTED.to_string());
             }
             if let Err(reason) =
-                validate_network_root_entry(alias, path, &self.roots, protected, true, None)
+                validate_network_root_entry(alias, path, &self.roots, protected, true, None, None)
             {
                 if reason == ERR_PROTECTED {
                     return Err(reason);
@@ -269,7 +343,11 @@ impl AccessPolicy {
             self.network_roots.remove(alias);
         }
 
-        self.validate_loaded(protected, development_home)?;
+        self.validate_loaded_with_known_network(
+            protected,
+            development_home,
+            known_network_aliases,
+        )?;
         Ok(removed)
     }
 
@@ -279,6 +357,7 @@ impl AccessPolicy {
         development_home: Option<&Path>,
         allow_offline_network: bool,
         saved: Option<&AccessPolicy>,
+        known_network_aliases: Option<&BTreeSet<String>>,
     ) -> Result<(), String> {
         let grants = [self.search, self.read, self.write];
         if self.mode == ScopeMode::Folders && grants.contains(&GrantScope::AllLocal) {
@@ -362,6 +441,7 @@ impl AccessPolicy {
             })?;
 
         for (alias, path) in &self.roots {
+            let known_network = known_network_aliases.is_some_and(|set| set.contains(alias));
             validate_root_entry(
                 alias,
                 path,
@@ -369,6 +449,8 @@ impl AccessPolicy {
                 development_home.as_deref(),
                 allow_offline_network,
                 saved,
+                known_network,
+                known_network_aliases,
             )?;
         }
         for (alias, path) in &self.network_roots {
@@ -379,6 +461,7 @@ impl AccessPolicy {
                 protected,
                 allow_offline_network,
                 saved,
+                known_network_aliases,
             )?;
         }
         Ok(())
@@ -479,17 +562,25 @@ fn is_valid_root_alias(alias: &str) -> bool {
         && !alias.chars().any(char::is_control)
 }
 
-fn is_preserved_network_path(path: &Path, saved: Option<&AccessPolicy>) -> bool {
+pub(crate) fn is_preserved_network_path(
+    path: &Path,
+    saved: Option<&AccessPolicy>,
+    known_network_aliases: Option<&BTreeSet<String>>,
+) -> bool {
     saved.is_some_and(|prev| {
-        prev.roots
+        prev.network_roots
             .values()
-            .chain(prev.network_roots.values())
-            .any(|existing| {
-                is_network_path(existing) && within(path, existing) && within(existing, path)
+            .any(|existing| within(path, existing) && within(existing, path))
+            || prev.roots.iter().any(|(alias, existing)| {
+                let known = known_network_aliases.is_some_and(|set| set.contains(alias));
+                within(path, existing)
+                    && within(existing, path)
+                    && (known || is_network_path(existing))
             })
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_root_entry(
     alias: &str,
     path: &Path,
@@ -497,6 +588,8 @@ fn validate_root_entry(
     development_home: Option<&Path>,
     allow_offline_network: bool,
     saved: Option<&AccessPolicy>,
+    known_network: bool,
+    known_network_aliases: Option<&BTreeSet<String>>,
 ) -> Result<(), String> {
     if !is_valid_root_alias(alias) {
         return Err(crate::profile::msg(
@@ -514,7 +607,9 @@ fn validate_root_entry(
             "루트는 존재하는 절대 경로 디렉터리여야 합니다",
         ));
     }
-    let is_network = is_network_path(path);
+    let live_network = is_network_path(path);
+    let preserved_network = is_preserved_network_path(path, saved, known_network_aliases);
+    let is_network = live_network || known_network || preserved_network;
     if is_network && development_home.is_some() {
         return Err(crate::profile::msg(
             "开发模式只允许开放独立开发数据目录内的测试文件夹",
@@ -526,11 +621,21 @@ fn validate_root_entry(
     if protected_path(path, protected) {
         return Err(ERR_PROTECTED.to_string());
     }
-    let preserved_network = is_network && is_preserved_network_path(path, saved);
     if is_network && (allow_offline_network || preserved_network) {
-        // Keep offline/unreachable SMB roots non-blocking at startup and when
-        // editing unrelated local folders; live requests still validate handles.
+        // Keep offline/unreachable or unmounted network roots non-blocking at startup
+        // and when editing unrelated local folders; live access stays fail-closed until
+        // the path resolves to a real network mount again. Never let a known network root
+        // fall through into ordinary local directory validation (which could silently
+        // downgrade a same-name local directory into a local authorized root).
         return Ok(());
+    }
+    if known_network && !live_network {
+        return Err(crate::profile::msg(
+            "该路径曾登记为网络共享，但当前不是有效的网络挂载卷；如需改作本地目录，请先移除再重新添加",
+            "This path was saved as a network share but is not currently a valid network mount; remove and re-add it explicitly to authorize it as a local folder",
+            "このパスはネットワーク共有として登録されていますが、現在は有効なネットワークマウントではありません。ローカルフォルダーとして許可するには一度削除してから追加し直してください",
+            "이 경로는 네트워크 공유로 저장되었지만 현재 유효한 네트워크 마운트가 아닙니다. 로컬 폴더로 허용하려면 먼저 제거한 뒤 다시 추가하세요",
+        ));
     }
     if !path.is_dir() {
         return Err(if is_network {
@@ -591,6 +696,7 @@ fn validate_network_root_entry(
     protected: &[PathBuf],
     allow_offline_network: bool,
     saved: Option<&AccessPolicy>,
+    known_network_aliases: Option<&BTreeSet<String>>,
 ) -> Result<(), String> {
     if !is_valid_root_alias(alias) {
         return Err(crate::profile::msg(
@@ -608,7 +714,7 @@ fn validate_network_root_entry(
             "네트워크 폴더 별칭이 기존 디스크 또는 폴더와 충돌합니다",
         ));
     }
-    if !is_directory_path(path) || !is_network_path(path) {
+    if !is_directory_path(path) {
         return Err(crate::profile::msg(
             "附加网络目录必须是有效的网络共享路径",
             "An additional network folder must be a valid network share path",
@@ -619,8 +725,20 @@ fn validate_network_root_entry(
     if protected_path(path, protected) {
         return Err(ERR_PROTECTED.to_string());
     }
-    if allow_offline_network || is_preserved_network_path(path, saved) {
+    // An unmounted macOS share may leave a local mount point behind. Preserve
+    // the network-only binding on reload/save; live operations recheck the mount.
+    let preserved =
+        allow_offline_network || is_preserved_network_path(path, saved, known_network_aliases);
+    if preserved && (cfg!(target_os = "macos") || is_network_path(path)) {
         return Ok(());
+    }
+    if !is_network_path(path) {
+        return Err(crate::profile::msg(
+            "附加网络目录必须是有效的网络共享路径",
+            "An additional network folder must be a valid network share path",
+            "追加ネットワークフォルダーは有効なネットワーク共有パスである必要があります",
+            "추가 네트워크 폴더는 유효한 네트워크 공유 경로여야 합니다",
+        ));
     }
     if !path.is_dir() {
         return Err(crate::profile::msg(
@@ -723,7 +841,7 @@ pub(crate) fn macos_alias_spelling(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn long_path_spelling(path: &Path) -> Option<PathBuf> {
+pub(crate) fn long_path_spelling(path: &Path) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
@@ -746,6 +864,83 @@ fn long_path_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// macOS `<sys/mount.h>` `MNT_LOCAL` flag (`0x0000_1000`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+
+/// 纯逻辑判定：根据 macOS `statfs.f_fstypename` 与 `f_flags` 判断挂载卷是否为网络文件系统。
+/// - 明确识别 `smbfs` / `nfs` / `afpfs` / `webdav` / `cifs` / `ftp` / `ncpfs` / `sshfs` / `davfs` / `acfs` / `cvfs`；
+/// - 带 `MNT_LOCAL` 的卷一律视为本机卷（APFS / HFS+ / ExFAT / MSDOS / NTFS 等）；
+/// - 其余无 `MNT_LOCAL` 标志但非已知本地虚拟/FUSE 文件系统的卷保守判为网络卷。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_macos_network_fstype(fstype: &str, flags: u32) -> bool {
+    let lower = fstype.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "smbfs"
+            | "nfs"
+            | "afpfs"
+            | "webdav"
+            | "cifs"
+            | "ftp"
+            | "ncpfs"
+            | "sshfs"
+            | "davfs"
+            | "acfs"
+            | "cvfs"
+    ) {
+        return true;
+    }
+    if flags & MACOS_MNT_LOCAL != 0 {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "devfs"
+            | "autofs"
+            | "volfs"
+            | "fdesc"
+            | "nullfs"
+            | "synthfs"
+            | "lifs"
+            | "tmpfs"
+            | "apfs"
+            | "hfs"
+            | "exfat"
+            | "msdos"
+            | "ntfs"
+            | "udf"
+            | "cd9660"
+            | "macfuse"
+            | "osxfuse"
+            | "fusefs"
+            | "fuse-t"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn statfs_probe_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut current = path;
+    loop {
+        if current.exists() {
+            return Some(current.to_path_buf());
+        }
+        let parent = current.parent()?;
+        // Never fall back across `/Volumes` or `/` onto the local root volume,
+        // otherwise an unmounted `/Volumes/MyNAS/sub` would be misclassified as local APFS.
+        if parent == Path::new("/") || parent == Path::new("/Volumes") {
+            return None;
+        }
+        current = parent;
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn is_network_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -756,7 +951,37 @@ pub(crate) fn is_network_path(path: &Path) -> bool {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn is_network_path(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(probe) = statfs_probe_path(path) else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+    is_macos_network_fstype(&macos_mount_type(&stat), stat.f_flags)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_mount_type(stat: &libc::statfs) -> String {
+    let bytes: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| ch as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn is_network_path(_path: &Path) -> bool {
     false
 }
@@ -786,7 +1011,18 @@ pub(crate) fn normalize_network_root(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn normalize_network_root(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn normalize_network_root(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
@@ -913,6 +1149,10 @@ pub(crate) fn reject_network_root_reparse(root: &Path) -> Result<(), &'static st
         .skip(1)
         .take_while(|path| path.is_absolute())
     {
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/etc" | "/tmp" | "/var")) {
+            continue;
+        }
         match ancestor.symlink_metadata() {
             Ok(metadata) if is_reparse(&metadata) => return Err(ERR_REPARSE),
             Ok(_) => (),
@@ -1508,7 +1748,9 @@ mod tests {
         let mut full_with_bad_net = AccessPolicy {
             mode: ScopeMode::Full,
             roots: BTreeMap::new(),
-            network_roots: BTreeMap::from([("bad".into(), home.join("valid"))]),
+            // A saved absolute mount point can be temporarily local on macOS.
+            // Relative paths are invalid on every platform.
+            network_roots: BTreeMap::from([("bad".into(), PathBuf::from("relative"))]),
             folder_grants: None,
             disks: Some(["drive-c".into()].into()),
             search: GrantScope::AllLocal,
@@ -1542,5 +1784,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn macos_network_fstype_distinguishes_remote_shares_from_local_volumes() {
+        for remote in ["smbfs", "SMBFS", "nfs", "afpfs", "webdav", "cifs", "sshfs"] {
+            assert!(
+                is_macos_network_fstype(remote, 0),
+                "expected {remote} to be classified as network volume"
+            );
+            // Even if flags carry MNT_LOCAL unexpectedly, explicit network fstypes stay remote.
+            assert!(is_macos_network_fstype(remote, MACOS_MNT_LOCAL));
+        }
+        for local in ["apfs", "hfs", "exfat", "msdos", "ntfs"] {
+            assert!(
+                !is_macos_network_fstype(local, MACOS_MNT_LOCAL),
+                "expected local {local} to stay local"
+            );
+        }
+        for virtual_or_local_fuse in ["devfs", "autofs", "volfs", "macfuse", "fuse-t"] {
+            assert!(
+                !is_macos_network_fstype(virtual_or_local_fuse, 0),
+                "expected {virtual_or_local_fuse} not to be misclassified as network share"
+            );
+        }
+        assert!(!is_macos_network_fstype("", 0));
+        // Unknown non-local filesystem without MNT_LOCAL fails safe as network volume.
+        assert!(is_macos_network_fstype("customnetfs", 0));
     }
 }

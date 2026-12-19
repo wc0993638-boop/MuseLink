@@ -11,8 +11,8 @@ mod handoff;
 #[path = "inspection.rs"]
 mod inspection;
 use super::model::{
-    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, PreviousAttempt, TaskDirection, TaskEndpoint,
-    TaskMessage, TaskMessageKind, UpstreamTaskContext,
+    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, MuseResult, MuseResultOutcome, PreviousAttempt,
+    TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind, UpstreamTaskContext,
 };
 pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
@@ -166,10 +166,15 @@ struct RuntimeState {
     change_seq: u64,
 }
 
+type ArchivedBytesCacheEntry = (Vec<(String, Option<PathBuf>)>, std::time::Instant, u64);
+
+const ARCHIVED_BYTES_CACHE_TTL: Duration = Duration::from_secs(60);
+
 pub struct AgentTaskRuntime {
     store: TaskStore,
     access: Arc<AccessRuntime>,
     state: Mutex<RuntimeState>,
+    archived_bytes_cache: Mutex<Option<ArchivedBytesCacheEntry>>,
     writer: Mutex<u64>,
     write_turn: Condvar,
     handoff_writer: Mutex<()>,
@@ -178,6 +183,16 @@ pub struct AgentTaskRuntime {
     audit: OnceLock<Arc<dyn TaskAuditSink>>,
     on_approval_created: OnceLock<Arc<dyn Fn(&TaskApprovalView) + Send + Sync>>,
     on_change: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    on_wait_entered: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedAutoDispatchCandidate {
+    pub task_id: String,
+    pub last_change_seq: u64,
+    pub title: String,
+    pub cwd: PathBuf,
 }
 
 impl AgentTaskRuntime {
@@ -207,6 +222,7 @@ impl AgentTaskRuntime {
         let runtime = Arc::new(Self {
             store,
             access,
+            archived_bytes_cache: Mutex::new(None),
             writer: Mutex::new(change_seq),
             write_turn: Condvar::new(),
             handoff_writer: Mutex::new(()),
@@ -236,6 +252,8 @@ impl AgentTaskRuntime {
             audit: OnceLock::new(),
             on_approval_created: OnceLock::new(),
             on_change: OnceLock::new(),
+            #[cfg(test)]
+            on_wait_entered: Mutex::new(None),
         });
         runtime.recover_dependencies();
         runtime
@@ -251,6 +269,11 @@ impl AgentTaskRuntime {
 
     pub fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.on_change.set(cb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_wait_entered_hook(&self, cb: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.on_wait_entered.lock().unwrap() = cb;
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -451,7 +474,9 @@ impl AgentTaskRuntime {
             .agent_roots_for(principal, Operation::Write)
             .unwrap_or_default();
         write_roots.iter().any(|(alias, path)| {
-            !super::super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+            !self.access.is_network_root_alias(alias)
+                && !super::super::access::is_network_path(path)
+                && read_roots.get(alias) == Some(path)
         })
     }
 
@@ -604,11 +629,46 @@ impl AgentTaskRuntime {
             archived_bytes: 0,
         };
         drop(st);
-        for (id, wt) in archived_dirs {
-            let usage = self.store.compute_task_disk_usage(&id, wt.as_deref());
-            snapshot.archived_bytes = snapshot.archived_bytes.saturating_add(usage.total_bytes);
+        if !archived_dirs.is_empty() {
+            archived_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            let cached = {
+                let guard = self.archived_bytes_cache.lock().unwrap();
+                guard.as_ref().and_then(|(dirs, at, bytes)| {
+                    if *dirs == archived_dirs && at.elapsed() < ARCHIVED_BYTES_CACHE_TTL {
+                        Some(*bytes)
+                    } else {
+                        None
+                    }
+                })
+            };
+            snapshot.archived_bytes = if let Some(bytes) = cached {
+                bytes
+            } else {
+                let mut total = 0u64;
+                for (id, wt) in &archived_dirs {
+                    let usage = self.store.compute_task_disk_usage(id, wt.as_deref());
+                    total = total.saturating_add(usage.total_bytes);
+                }
+                *self.archived_bytes_cache.lock().unwrap() =
+                    Some((archived_dirs, std::time::Instant::now(), total));
+                total
+            };
+        } else {
+            *self.archived_bytes_cache.lock().unwrap() = None;
         }
         snapshot
+    }
+
+    pub fn is_task_terminal(&self, task_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.tasks.get(task_id).is_none_or(|t| t.status.is_terminal())
+    }
+
+    pub fn is_task_still_queued(&self, task_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.tasks
+            .get(task_id)
+            .is_some_and(|t| !t.archived && t.status == AgentTaskStatus::Queued)
     }
 
     pub fn attention_counts(&self) -> (usize, usize) {
@@ -645,7 +705,41 @@ impl AgentTaskRuntime {
         list
     }
 
+    /// 轻量只读筛选等待自动派发本机 CLI 的排队任务：不执行任何 Git 子进程或磁盘体积统计。
+    pub fn list_queued_auto_dispatch_candidates(&self) -> Vec<QueuedAutoDispatchCandidate> {
+        let st = self.current_state();
+        let mut items: Vec<(String, QueuedAutoDispatchCandidate)> = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && t.direction != TaskDirection::AgentToMuse
+                    && t.status == AgentTaskStatus::Queued
+                    && t.previous_attempt.is_none()
+            })
+            .map(|t| {
+                let cwd = if !t.effective_cwd.as_os_str().is_empty() {
+                    t.effective_cwd.clone()
+                } else {
+                    t.source_cwd.clone()
+                };
+                (
+                    t.updated_at.clone(),
+                    QueuedAutoDispatchCandidate {
+                        task_id: t.task_id.clone(),
+                        last_change_seq: t.last_change_seq,
+                        title: t.spec.title.clone(),
+                        cwd,
+                    },
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
     pub fn list_space_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {
+        let checked_unmerged = self.sync_completed_unmerged_worktrees(space_id);
         let st = self.current_state();
         let records: Vec<_> = st
             .tasks
@@ -654,16 +748,105 @@ impl AgentTaskRuntime {
             .cloned()
             .collect();
         drop(st);
-        let mut list: Vec<_> = records.iter().map(|t| self.detail_view_of(t)).collect();
+        let mut list: Vec<_> = records
+            .iter()
+            .map(|t| self.detail_view_of_with_sync_hint(t, checked_unmerged.contains(&t.task_id)))
+            .collect();
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         list
     }
 
+    fn sync_completed_unmerged_worktrees(
+        &self,
+        space_id: Option<&str>,
+    ) -> std::collections::HashSet<String> {
+        let candidates: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.tasks
+                .values()
+                .filter(|t| {
+                    space_id.is_none_or(|sid| t.space_id == sid)
+                        && !t.archived
+                        && t.status == AgentTaskStatus::Completed
+                        && t.managed_worktree
+                            .as_ref()
+                            .is_some_and(|wt| !wt.merged && !wt.cleaned)
+                })
+                .map(|t| t.task_id.clone())
+                .collect()
+        };
+        let mut checked_still_unmerged = std::collections::HashSet::new();
+        for task_id in candidates {
+            if !self.sync_managed_worktree_merged(&task_id) {
+                checked_still_unmerged.insert(task_id);
+            }
+        }
+        checked_still_unmerged
+    }
+
     pub fn get_task_detail(&self, task_id: &str) -> Option<TaskDetailView> {
+        let merged_now = self.sync_managed_worktree_merged(task_id);
         let st = self.current_state();
         let record = st.tasks.get(task_id)?.clone();
         drop(st);
-        Some(self.detail_view_of(&record))
+        let checked_not_merged = !merged_now
+            && record.status == AgentTaskStatus::Completed
+            && record
+                .managed_worktree
+                .as_ref()
+                .is_some_and(|wt| !wt.merged && !wt.cleaned);
+        Some(self.detail_view_of_with_sync_hint(&record, checked_not_merged))
+    }
+
+    /// 若已验收任务的受管 Worktree 已被用户在外部手动合并（含手动解冲突后提交），自动将 `managed_worktree.merged` 同步为 `true`。
+    fn sync_managed_worktree_merged(&self, task_id: &str) -> bool {
+        let candidate = {
+            let st = self.state.lock().unwrap();
+            st.tasks.get(task_id).and_then(|record| {
+                let wt = record.managed_worktree.as_ref()?;
+                if wt.merged || wt.cleaned || record.status != AgentTaskStatus::Completed {
+                    return None;
+                }
+                let head_commit = record
+                    .latest_result
+                    .as_ref()
+                    .and_then(|res| res.git_evidence.head_commit.clone());
+                Some((wt.clone(), head_commit, record.revision))
+            })
+        };
+        let Some((wt, head_commit, expected_revision)) = candidate else {
+            return false;
+        };
+        if !git_ops::is_worktree_branch_merged(&wt, head_commit.as_deref()) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        let mut updated = false;
+        if let Some(record) = st.tasks.get_mut(task_id)
+            && record.status == AgentTaskStatus::Completed
+            && record.revision == expected_revision
+            && let Some(mwt) = record.managed_worktree.as_mut()
+            && mwt.branch == wt.branch
+            && mwt.worktree_dir == wt.worktree_dir
+            && !mwt.merged
+            && !mwt.cleaned
+        {
+            mwt.merged = true;
+            record.updated_at = now_iso();
+            let detail = format!("{} (detected external merge)", wt.branch);
+            self.push_event(
+                record,
+                "worktree_merged",
+                "system:git-sync",
+                None,
+                Some(detail),
+            );
+            updated = true;
+        }
+        if updated {
+            return self.finish(st).is_ok();
+        }
+        false
     }
 
     // ---------- Space Management ----------
@@ -783,6 +966,9 @@ impl AgentTaskRuntime {
         req: AgentTaskSubmitRequest,
         client_ip: &str,
     ) -> Result<(u16, AgentTaskStatusView), TaskError> {
+        if !self.available_for(principal) {
+            return Err(TaskError::Disabled);
+        }
         let spec = req.validate().map_err(TaskError::Invalid)?;
 
         // Verify directory authorization & reject drive roots / network shares / protected dirs.
@@ -861,6 +1047,7 @@ impl AgentTaskRuntime {
             last_change_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
+            muse_result: None,
             inherited_from_task_id: None,
             task_id: task_id.clone(),
             space_id,
@@ -973,11 +1160,23 @@ impl AgentTaskRuntime {
             if token_id.is_none() && !st.mcp_visible(record) {
                 return Err(TaskError::NotFound);
             }
-            if record.event_seq > since_event || record.status.is_terminal() || capped == 0 {
+            // 本机 Agent（MCP）可对已签收、但 Muse 尚未交回结果的逆向交接继续长轮询。
+            let awaiting_muse_result = token_id.is_none()
+                && record.direction == TaskDirection::AgentToMuse
+                && record.status == AgentTaskStatus::MuseAcked
+                && record.muse_result.is_none();
+            if record.event_seq > since_event
+                || (record.status.is_terminal() && !awaiting_muse_result)
+                || capped == 0
+            {
                 let mut view =
                     status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
                 if since_event > 0 {
                     view.messages.retain(|m| m.seq > since_event);
+                }
+                // respond_hint 是写给 Muse 的操作提示，不返回给本机 Agent（MCP）。
+                if token_id.is_none() {
+                    view.respond_hint = None;
                 }
                 return Ok(view);
             }
@@ -988,9 +1187,17 @@ impl AgentTaskRuntime {
                 if since_event > 0 {
                     view.messages.retain(|m| m.seq > since_event);
                 }
+                // respond_hint 是写给 Muse 的操作提示，不返回给本机 Agent（MCP）。
+                if token_id.is_none() {
+                    view.respond_hint = None;
+                }
                 return Ok(view);
             }
             let remaining = deadline - now;
+            #[cfg(test)]
+            if let Some(cb) = self.on_wait_entered.lock().unwrap().clone() {
+                cb(task_id);
+            }
             st = self.wait_state(st, remaining);
         }
     }
@@ -2068,6 +2275,9 @@ impl AgentTaskRuntime {
     // ---------- Managed Worktree Actions (Desktop UI) ----------
 
     pub fn merge_worktree(&self, task_id: &str) -> Result<String, TaskError> {
+        if self.sync_managed_worktree_merged(task_id) {
+            return Ok("Already merged into primary repository".to_owned());
+        }
         let (wt, title) = {
             let st = self.state.lock().unwrap();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
@@ -2076,6 +2286,9 @@ impl AgentTaskRuntime {
             })?;
             (wt, record.spec.title.clone())
         };
+        if wt.merged {
+            return Ok("Already merged into primary repository".to_owned());
+        }
         let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
             .map_err(TaskError::Conflict)?;
         let mut st = self.state.lock().unwrap();
@@ -2097,6 +2310,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn discard_worktree(&self, task_id: &str) -> Result<(), TaskError> {
+        self.sync_managed_worktree_merged(task_id);
         let wt = {
             let st = self.state.lock().unwrap();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
@@ -2406,6 +2620,7 @@ impl AgentTaskRuntime {
         include_worktree: bool,
         force_unmerged_worktree: bool,
     ) -> Result<TaskDeleteOutcome, TaskError> {
+        self.sync_managed_worktree_merged(task_id);
         let (title, managed_wt, usage) =
             {
                 let st = self.current_state();
@@ -2949,12 +3164,19 @@ impl AgentTaskRuntime {
     }
 
     fn detail_view_of(&self, record: &TaskRecord) -> TaskDetailView {
+        self.detail_view_of_with_sync_hint(record, false)
+    }
+
+    fn detail_view_of_with_sync_hint(
+        &self,
+        record: &TaskRecord,
+        already_verified_not_merged: bool,
+    ) -> TaskDetailView {
         let handoff_dir = self.store.handoff_dir(&record.task_id);
         let handoff_files = self.store.scan_handoff_files(&record.task_id);
-        let wt_unmerged = record
-            .managed_worktree
-            .as_ref()
-            .is_some_and(git_ops::worktree_has_unmerged_changes);
+        let wt_unmerged = record.managed_worktree.as_ref().is_some_and(|wt| {
+            git_ops::worktree_has_unmerged_changes_checked(wt, already_verified_not_merged)
+        });
         let wt_dir = record
             .managed_worktree
             .as_ref()
@@ -2972,6 +3194,7 @@ impl AgentTaskRuntime {
             last_change_seq: record.last_change_seq,
             muse_ack_note: record.muse_ack_note.clone(),
             muse_acked_at: record.muse_acked_at.clone(),
+            muse_result: record.muse_result.clone(),
             inherited_from_task_id: record.inherited_from_task_id.clone(),
             space_id: record.space_id.clone(),
             token_id: record.token_id.clone(),
@@ -3115,6 +3338,11 @@ fn status_view_of(
         })
         .cloned()
         .collect();
+    // 逆向交接的正文本就是交给 Muse 的内容；其他方向维持原有公开范围。
+    let handoff = record
+        .latest_result
+        .as_ref()
+        .filter(|_| record.direction == TaskDirection::AgentToMuse);
     AgentTaskStatusView {
         task_id: record.task_id.clone(),
         previous_attempt: record.previous_attempt.clone(),
@@ -3126,6 +3354,7 @@ fn status_view_of(
         last_change_seq: record.last_change_seq,
         muse_ack_note: record.muse_ack_note.clone(),
         muse_acked_at: record.muse_acked_at.clone(),
+        muse_result: record.muse_result.clone(),
         inherited_from_task_id: record.inherited_from_task_id.clone(),
         depends_on,
         space_id: record.space_id.clone(),
@@ -3142,6 +3371,10 @@ fn status_view_of(
         latest_revision_feedback: record.revisions.last().cloned(),
         drift_warnings,
         terminal_reason: record.terminal_reason.clone(),
+        respond_hint: record.muse_respond_hint(),
+        summary: handoff.map(|r| r.summary.clone()),
+        summary_truncated: handoff.map(|r| r.summary_truncated),
+        handoff_files: handoff.map(|r| r.handoff_files.clone()),
         updated_at: record.updated_at.clone(),
     }
 }
@@ -4940,6 +5173,324 @@ mod tests {
                 .iter()
                 .any(|f| f.rel_path == "notes.md")
         );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn external_manual_conflict_resolution_syncs_worktree_merged_state() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+
+        let mut req = sample_req(
+            "manual-conflict-sync-1",
+            Some(WorkspaceMode::ManagedWorktree),
+        );
+        req.require_plan_review = false;
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        rt.decide_approval(&view.task_id, true, "desktop:local", None)
+            .unwrap();
+        let w = worker();
+        let wid = w.worker_id.clone();
+        let claimed = rt.claim_task(&view.task_id, w, None).unwrap();
+        let wt_cwd = PathBuf::from(&claimed.effective_cwd);
+
+        // Agent edits README.md in worktree and commits.
+        std::fs::write(wt_cwd.join("README.md"), "agent-side change\n").unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed in {:?}", args, dir);
+        };
+        run_git(&wt_cwd, &["add", "README.md"]);
+        run_git(
+            &wt_cwd,
+            &[
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "agent change",
+            ],
+        );
+
+        rt.submit_result(
+            &view.task_id,
+            &wid,
+            ResultSubmitInput {
+                summary: "Updated README".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &view.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // Create a conflicting commit on the primary repository branch.
+        std::fs::write(project_dir.join("README.md"), "main-side conflict\n").unwrap();
+        run_git(&project_dir, &["add", "README.md"]);
+        run_git(
+            &project_dir,
+            &[
+                "-c",
+                "user.name=Owner",
+                "-c",
+                "user.email=owner@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "main conflicting edit",
+            ],
+        );
+
+        // Automated merge fails on conflict and leaves merged = false.
+        assert!(rt.merge_worktree(&view.task_id).is_err());
+        let before = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(!before.worktree_merged);
+        let branch = before.worktree_branch.clone().unwrap();
+
+        // Checking out a detached HEAD at the task commit must NOT falsely mark merged.
+        let main_branch_name = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(&project_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let wt_commit = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", &branch])
+                .current_dir(&project_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        run_git(&project_dir, &["checkout", "--detach", &wt_commit]);
+        let detached_list = rt.list_space_tasks(None);
+        let detached_item = detached_list
+            .iter()
+            .find(|t| t.task_id == view.task_id)
+            .unwrap();
+        assert!(
+            !detached_item.worktree_merged,
+            "detached HEAD at task commit must not falsely mark merged"
+        );
+        run_git(&project_dir, &["checkout", &main_branch_name]);
+
+        // User resolves the conflict manually in the primary repo and commits.
+        let merge_start = std::process::Command::new("git")
+            .args(["merge", &branch])
+            .current_dir(&project_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !merge_start.status.success(),
+            "expected real merge conflict"
+        );
+        // Mid-merge (MERGE_HEAD present) must NOT falsely mark merged.
+        let mid = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(!mid.worktree_merged);
+
+        std::fs::write(
+            project_dir.join("README.md"),
+            "resolved both main and agent changes\n",
+        )
+        .unwrap();
+        run_git(&project_dir, &["add", "README.md"]);
+        run_git(
+            &project_dir,
+            &[
+                "-c",
+                "user.name=Owner",
+                "-c",
+                "user.email=owner@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-edit",
+            ],
+        );
+
+        // Listing tasks directly (as the Tasks page does) automatically syncs merged = true.
+        let listed = rt.list_space_tasks(None);
+        let listed_item = listed.iter().find(|t| t.task_id == view.task_id).unwrap();
+        assert!(listed_item.worktree_merged);
+        assert!(!listed_item.worktree_has_unmerged);
+
+        // Opening task details stays consistent and emits `worktree_merged` only once.
+        let after = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(after.worktree_merged);
+        assert!(!after.worktree_has_unmerged);
+        let merge_event_count = after
+            .events
+            .iter()
+            .filter(|e| e.kind == "worktree_merged")
+            .count();
+        assert_eq!(merge_event_count, 1);
+
+        // Clicking merge again succeeds idempotently instead of failing.
+        assert!(rt.merge_worktree(&view.task_id).is_ok());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn merge_worktree_refuses_wrong_branch_and_detached_head() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed in {:?}", args, dir);
+        };
+        let git_rev = |dir: &Path, spec: &str| -> String {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", spec])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        let target_branch = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(&project_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let mut req = sample_req("branch-guard-merge", Some(WorkspaceMode::ManagedWorktree));
+        req.require_plan_review = false;
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        rt.decide_approval(&view.task_id, true, "desktop:local", None)
+            .unwrap();
+
+        let w = worker();
+        let wid = w.worker_id.clone();
+        let claim = rt.claim_task(&view.task_id, w, None).unwrap();
+        let wt_cwd = PathBuf::from(&claim.effective_cwd);
+        std::fs::write(wt_cwd.join("feature.txt"), "task commit\n").unwrap();
+        run_git(&wt_cwd, &["add", "feature.txt"]);
+        run_git(
+            &wt_cwd,
+            &[
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "task feature",
+            ],
+        );
+        let task_tip = git_rev(&wt_cwd, "HEAD");
+
+        rt.submit_result(
+            &view.task_id,
+            &wid,
+            ResultSubmitInput {
+                summary: "Added feature.txt".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &view.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // Switch primary repository to a clean unrelated branch.
+        let target_before = git_rev(&project_dir, &format!("refs/heads/{target_branch}"));
+        run_git(&project_dir, &["checkout", "-b", "unrelated"]);
+        let unrelated_before = git_rev(&project_dir, "refs/heads/unrelated");
+
+        // Active merge MUST be rejected and leave both branches and task state untouched.
+        let wrong_branch_err = rt
+            .merge_worktree(&view.task_id)
+            .expect_err("merge into unrelated branch must be rejected");
+        let err_debug = format!("{wrong_branch_err:?}");
+        assert!(
+            err_debug.contains(&target_branch),
+            "error should guide switching back to target branch: {err_debug}"
+        );
+        assert_eq!(
+            git_rev(&project_dir, "refs/heads/unrelated"),
+            unrelated_before
+        );
+        assert_eq!(
+            git_rev(&project_dir, &format!("refs/heads/{target_branch}")),
+            target_before
+        );
+        assert!(!rt.get_task_detail(&view.task_id).unwrap().worktree_merged);
+
+        // Detached HEAD MUST also be rejected.
+        run_git(&project_dir, &["checkout", "--detach", &target_before]);
+        assert!(rt.merge_worktree(&view.task_id).is_err());
+        assert!(!rt.get_task_detail(&view.task_id).unwrap().worktree_merged);
+
+        // Switching back to the recorded target branch succeeds and merges task_tip into target_branch.
+        run_git(&project_dir, &["checkout", &target_branch]);
+        rt.merge_worktree(&view.task_id)
+            .expect("merge on original target branch should succeed");
+        let is_ancestor = std::process::Command::new("git")
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                &task_tip,
+                &format!("refs/heads/{target_branch}"),
+            ])
+            .current_dir(&project_dir)
+            .status()
+            .unwrap();
+        assert!(is_ancestor.success());
+        assert!(rt.get_task_detail(&view.task_id).unwrap().worktree_merged);
 
         let _ = std::fs::remove_dir_all(base);
     }

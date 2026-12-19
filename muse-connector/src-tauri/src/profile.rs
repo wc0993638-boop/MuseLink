@@ -1,6 +1,7 @@
 //! 不可变运行 profile；开发入口不能用可编辑配置切换到生产资源。
 use crate::core::{config::BridgeConfig, storage, token};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -489,6 +490,8 @@ pub struct DesktopState {
     pub agent_task_auto_run_tool: Option<crate::core::cli_runner::LocalCliTool>,
     #[serde(default)]
     pub agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode,
+    #[serde(default)]
+    pub agent_task_cli_paths: BTreeMap<crate::core::cli_runner::LocalCliTool, String>,
     pub remote_approval_enabled: bool,
     pub remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode,
     pub legacy_api_enabled: bool,
@@ -526,6 +529,7 @@ impl Default for DesktopState {
             agent_task_auto_run_enabled: false,
             agent_task_auto_run_tool: None,
             agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode::default(),
+            agent_task_cli_paths: BTreeMap::new(),
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
             legacy_api_enabled: false,
@@ -1508,5 +1512,40 @@ mod tests {
         value.as_object_mut().unwrap().remove("local_port");
         let legacy: DesktopState = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.local_port, None);
+    }
+    #[test]
+    fn desktop_state_cli_paths_round_trip_and_default_empty() {
+        let legacy: DesktopState = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "desired_enabled": false,
+                "provider": {"kind": "tailscale"},
+                "start_minimized": false,
+                "device_name": "Dev",
+                "exec_enabled": false,
+                "remote_approval_enabled": false,
+                "remote_approval_mode": "remote_preferred",
+                "legacy_api_enabled": false,
+                "permission_mode": "request_approval",
+                "capabilities": []
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.agent_task_cli_paths.is_empty());
+
+        let mut updated = legacy;
+        updated.agent_task_cli_paths.insert(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            r"D:\CodexPortable\app\resources\codex.exe".into(),
+        );
+        let json = serde_json::to_string(&updated).unwrap();
+        let reloaded: DesktopState = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            reloaded
+                .agent_task_cli_paths
+                .get(&crate::core::cli_runner::LocalCliTool::Codex)
+                .map(String::as_str),
+            Some(r"D:\CodexPortable\app\resources\codex.exe")
+        );
     }
 }

@@ -245,11 +245,15 @@ export interface ConnectedMcpClient {
 }
 export type LocalCliTool = "claude" | "codex";
 export type CliPermissionMode = "workspace_auto" | "tool_default";
+export type DetectedCliSource = "auto" | "custom" | "none";
 export interface DetectedCliTool {
   tool: LocalCliTool;
   label: string;
   available: boolean;
+  source?: DetectedCliSource;
   executable?: string | null;
+  custom_path?: string | null;
+  custom_path_error?: string | null;
 }
 export interface CliRunView {
   task_id: string;
@@ -392,6 +396,13 @@ export interface TaskSpec {
   max_revisions: number;
   idempotency_key: string;
 }
+export interface MuseResult {
+  outcome: "completed" | "failed";
+  summary: string;
+  submitted_by: string;
+  submitted_at: string;
+}
+
 export interface TaskDetailView {
   previous_attempt?: PreviousAttempt | null;
   host_restarted_stale?: boolean;
@@ -402,6 +413,7 @@ export interface TaskDetailView {
   last_change_seq?: number;
   muse_ack_note?: string | null;
   muse_acked_at?: string | null;
+  muse_result?: MuseResult | null;
   inherited_from_task_id?: string | null;
   task_id: string;
   space_id: string;
@@ -580,6 +592,7 @@ export interface Snapshot {
   revision: number; server_now_ms: number; received_at?: number; received_tick?: number;
   run_id: string; profile: "development" | "production"; initialized: boolean; fresh_setup: boolean; setup_error: string | null;
   file_access_warnings?: string[];
+  file_access_network_aliases?: string[];
   file_token_version: string | null;
   file_access: FileAccessPolicy | null;
   ntfs_search_service: boolean | null;
@@ -607,7 +620,7 @@ export interface Snapshot {
   cli_runner?: CliRunnerSnapshot;
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; floating_icon_enabled?: boolean; floating_name_override?: string | null; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; floating_icon_enabled?: boolean; floating_name_override?: string | null; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };

@@ -348,14 +348,20 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
 
     match method.as_str() {
         "initialize" => {
-            let client_name = params
+            let raw_name = params
                 .get("clientInfo")
                 .and_then(|c| c.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| ua_fallback.clone());
+                .filter(|s| !s.is_empty());
+            let raw_title = params
+                .get("clientInfo")
+                .and_then(|c| c.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let client_name =
+                resolve_initialize_client_name(raw_name, raw_title).or_else(|| ua_fallback.clone());
             let client_version = params
                 .get("clientInfo")
                 .and_then(|c| c.get("version"))
@@ -733,7 +739,7 @@ fn tool_definitions() -> Value {
             "inputSchema":{"type":"object","properties":{}}
         },
         {
-            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight artifacts (inline text <= 64 KiB or local source_path <= 10 MiB copied into handoff dir for images/PDFs/files) to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible.",
+            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight artifacts (inline text <= 64 KiB or local source_path <= 10 MiB copied into handoff dir for images/PDFs/files) to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible. After the user approves it, the Muse reads the summary, acknowledges (muse_ack_note), and can return a result (muse_result); wait for both with muselink_poll_reply or read them with muselink_get_task.",
             "inputSchema":{"type":"object","required":["worker_kind","worker_id","title","summary"],"properties":{
                 "worker_kind":{"type":"string"},"worker_id":{"type":"string"},"worker_name":{"type":"string"},
                 "target_token_id":{"type":"string"},"title":{"type":"string","maxLength":120},"summary":{"type":"string","description":"Up to 16 KiB"},
@@ -810,7 +816,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "muselink_poll_reply",
-            "description": "Long-poll a task until plan review decision, clarification answer, acceptance, or revision feedback arrives.",
+            "description": "Long-poll a task until plan review decision, clarification answer, acceptance, or revision feedback arrives. For a reverse handoff you sent with muselink_handoff_to_muse, it also waits after the Muse acknowledges (status muse_acked) until the Muse returns its result in muse_result (outcome completed or failed, plus summary); pass the last event_seq as since_event.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id"],
@@ -863,25 +869,96 @@ fn tool_definitions() -> Value {
     ])
 }
 
+fn is_generic_mcp_client_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "mcp"
+            | "mcp-client"
+            | "mcp_client"
+            | "client"
+            | "unknown"
+            | "typescript-sdk"
+            | "python-sdk"
+            | "rust-sdk"
+            | "go-sdk"
+            | "modelcontextprotocol"
+    )
+}
+
+fn resolve_initialize_client_name(name: Option<&str>, title: Option<&str>) -> Option<String> {
+    match (name, title) {
+        (Some(n), Some(t)) if is_generic_mcp_client_name(n) => Some(t.to_owned()),
+        (Some(n), _) => Some(n.to_owned()),
+        (None, Some(t)) => Some(t.to_owned()),
+        (None, None) => None,
+    }
+}
+
 fn infer_client_from_user_agent(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::USER_AGENT)?.to_str().ok()?.trim();
     if raw.is_empty() {
         return None;
     }
     let lower = raw.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let compact: String = tokens.concat();
+
+    // 具体客户端 / IDE 品牌优先于底层模型厂商名（与前端 resolveAgentBrand 保持一致）
     for (needle, label) in [
         ("claude", "Claude"),
         ("codex", "Codex"),
         ("antigravity", "Antigravity"),
         ("cursor", "Cursor"),
-        ("gemini", "Gemini CLI"),
+        ("codebuddy", "CodeBuddy"),
+        ("workbuddy", "WorkBuddy"),
+        ("commandcode", "CommandCode"),
         ("opencode", "OpenCode"),
+        ("openclaw", "OpenClaw"),
         ("copilot", "Copilot"),
-        ("cline", "Cline"),
+        ("qoder", "Qoder"),
+        ("roocline", "Cline"),
+        ("hermes", "Hermes"),
+        ("ohmypi", "OMP"),
+        ("ollama", "Ollama"),
     ] {
-        if lower.contains(needle) {
+        if lower.contains(needle) || compact.contains(needle) {
             return Some(label.to_owned());
         }
+    }
+    for (token, label) in [
+        ("zcode", "ZCode"),
+        ("cline", "Cline"),
+        ("omp", "OMP"),
+        ("pi", "Pi"),
+    ] {
+        if tokens.contains(&token) {
+            return Some(label.to_owned());
+        }
+    }
+    for (needle, label) in [
+        ("gemini", "Gemini CLI"),
+        ("deepseek", "DeepSeek"),
+        ("kimi", "Kimi"),
+        ("moonshot", "Kimi"),
+        ("minimax", "MiniMax"),
+        ("grok", "Grok"),
+        ("qwen", "Qwen"),
+        ("tongyi", "Qwen"),
+        ("zhipu", "Zhipu"),
+        ("chatglm", "Zhipu"),
+        ("autoglm", "Zhipu"),
+        ("anthropic", "Anthropic"),
+    ] {
+        if lower.contains(needle) || compact.contains(needle) {
+            return Some(label.to_owned());
+        }
+    }
+    if tokens.contains(&"glm") {
+        return Some("Zhipu".to_owned());
     }
     let first = raw.split_whitespace().next().unwrap_or("");
     let product = first.split('/').next().unwrap_or("").trim();
@@ -1237,5 +1314,43 @@ mod tests {
         assert!(snap_cleared.mcp_last_seen_at.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn client_name_and_user_agent_detection_match_brands_without_short_token_collisions() {
+        assert_eq!(
+            resolve_initialize_client_name(Some("mcp-client"), Some("CodeBuddy")),
+            Some("CodeBuddy".to_owned())
+        );
+        assert_eq!(
+            resolve_initialize_client_name(Some("claude-code"), Some("Claude Code")),
+            Some("claude-code".to_owned())
+        );
+        assert_eq!(
+            resolve_initialize_client_name(None, Some("WorkBuddy")),
+            Some("WorkBuddy".to_owned())
+        );
+
+        let infer = |ua: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::USER_AGENT, ua.parse().unwrap());
+            infer_client_from_user_agent(&h)
+        };
+        assert_eq!(infer("CodeBuddy/1.2.0").as_deref(), Some("CodeBuddy"));
+        assert_eq!(infer("WorkBuddy/0.9").as_deref(), Some("WorkBuddy"));
+        assert_eq!(infer("Command-Code/1.0").as_deref(), Some("CommandCode"));
+        assert_eq!(infer("qwen-code/2.0").as_deref(), Some("Qwen"));
+        assert_eq!(infer("zhipu-glm-agent/1.0").as_deref(), Some("Zhipu"));
+        assert_eq!(infer("ollama-mcp/0.5").as_deref(), Some("Ollama"));
+        assert_eq!(infer("hermes-agent/1.0").as_deref(), Some("Hermes"));
+        assert_eq!(infer("oh-my-pi/1.0").as_deref(), Some("OMP"));
+        assert_eq!(infer("pi-coding-agent/1.0").as_deref(), Some("Pi"));
+        assert_eq!(infer("zcode/1.0").as_deref(), Some("ZCode"));
+        // Specific client/IDE names must take priority over underlying model vendor tokens.
+        assert_eq!(infer("ZCode GLM/1.0").as_deref(), Some("ZCode"));
+        // Must not falsely match short tokens `pi` or `omp` inside unrelated words.
+        assert_eq!(infer("github-copilot/1.0").as_deref(), Some("Copilot"));
+        assert_ne!(infer("api-companion/1.0").as_deref(), Some("Pi"));
+        assert_ne!(infer("api-companion/1.0").as_deref(), Some("OMP"));
     }
 }

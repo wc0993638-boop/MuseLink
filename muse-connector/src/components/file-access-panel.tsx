@@ -1,11 +1,11 @@
+import { NetworkFolderDialog, NetworkStatus, useNetworkMounts } from "@/components/network-folders";
 import { toast } from "sonner";
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { useId, useRef, useState } from "react";
-import { Check, ChevronDown, FolderOpen, Network, Trash2 } from "lucide-react";
+import { Check, ChevronDown, FolderOpen, Network, RefreshCw, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { DropdownMenu } from "radix-ui";
 import { Notice, type Confirmation } from "@/components/feedback";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CardTitle } from "@/components/ui/card";
 import { FieldError } from "@/components/ui/field";
@@ -126,14 +126,15 @@ export default function FileAccessPanel({ bridge, snapshot, guided = false, onSa
   const saved = snapshot.file_access;
   const initialRoots = saved?.roots ?? snapshot.config.roots;
   const savedKey = saved ? accessPolicyKey(saved) : JSON.stringify(Object.entries(initialRoots).sort());
-  return <AccessEditor key={savedKey} bridge={bridge} saved={saved} initialRoots={initialRoots} warnings={snapshot.file_access_warnings ?? []} platform={snapshot.platform} development={snapshot.profile === "development"} guided={guided} onSaved={onSaved} confirm={confirm} />;
+  return <AccessEditor key={savedKey} bridge={bridge} saved={saved} initialRoots={initialRoots} warnings={snapshot.file_access_warnings ?? []} networkAliases={snapshot.file_access_network_aliases ?? []} platform={snapshot.platform} development={snapshot.profile === "development"} guided={guided} onSaved={onSaved} confirm={confirm} />;
 }
 
-function AccessEditor({ bridge, saved, initialRoots, warnings, platform, development, guided, onSaved, confirm }: {
+function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, platform, development, guided, onSaved, confirm }: {
   bridge: BridgeModel;
   saved: FileAccessPolicy | null;
   initialRoots: FileAccessPolicy["roots"];
   warnings: string[];
+  networkAliases: string[];
   platform?: string;
   development: boolean;
   guided: boolean;
@@ -154,8 +155,15 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
   const autoSave = !guided && hasFileGrant(saved);
   const folders = Object.entries(roots);
   const attachedNetworkFolders = Object.entries(networkRoots);
-  const hasFolderNetworkRoots = folders.some(([, path]) => path.startsWith("\\\\"));
-  const canAddNetworkFolder = platform === "windows" && !development;
+  const [draftNetworkPaths, setDraftNetworkPaths] = useState<string[]>([]);
+  const knownNetworkAliasSet = new Set(networkAliases);
+  const isFolderNetworkRoot = (alias: string, path: string) =>
+    path.startsWith("\\\\") || knownNetworkAliasSet.has(alias) || draftNetworkPaths.includes(path);
+  const hasFolderNetworkRoots = folders.some(([alias, path]) => isFolderNetworkRoot(alias, path));
+  const canAddNetworkFolder = (platform === "windows" || platform === "macos") && !development;
+  const macNetwork = platform === "macos" && canAddNetworkFolder;
+  const volumes = useNetworkMounts(macNetwork && (!!addingNetwork || hasFolderNetworkRoots || attachedNetworkFolders.length > 0));
+  const networkPathPlaceholder = "\\\\server\\share\\folder";
   const modeChanged = saved !== null && saved.mode !== mode;
   const diskConfirmationRequired = !autoSave && modeChanged && mode === "full" && !enableAllOperations;
   const policy = editFileAccessPolicy(enableAllOperations ? null : saved, mode, roots, disks, networkRoots);
@@ -232,9 +240,13 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
   };
 
   const removeFolder = async (name: string) => {
+    const removedPath = roots[name];
     const nextRoots = Object.fromEntries(Object.entries(roots).filter(([key]) => key !== name));
     if (!autoSave) {
       setRoots(nextRoots);
+      if (removedPath) {
+        setDraftNetworkPaths(previous => previous.filter(item => item !== removedPath));
+      }
       setError(null);
       return;
     }
@@ -293,6 +305,15 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
     if (!savedResult.ok) setRoots(previousRoots);
   };
 
+  const pickNetworkFolder = async (networkMount: string) => {
+    setError(null);
+    const result = await bridge.run<string | null>(
+      t("正在选择目录"), "pick_directory", { networkMount }, undefined, false,
+    );
+    if (!result.ok) setError(result.error);
+    else if (result.data) setNetworkInput(result.data);
+  };
+
   const addNetworkFolder = async (target: "folders" | "full") => {
     const raw = networkInput.trim();
     if (!raw || busy) return;
@@ -315,6 +336,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
       return;
     }
     const resolved = result.data;
+    if (!autoSave) setDraftNetworkPaths(previous => [...previous, resolved]);
     if (target === "full") {
       if (Object.values(networkRoots).some(existing => existing.toLowerCase() === resolved.toLowerCase())) {
         if (autoSave) toast.info(t("该文件夹已在授权列表中"));
@@ -400,7 +422,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
     const carried: Record<string, string> = { ...networkRoots };
     const seen = new Set(Object.values(carried).map(path => path.toLowerCase()));
     for (const [alias, path] of Object.entries(roots)) {
-      if (!path.startsWith("\\\\") || seen.has(path.toLowerCase())) continue;
+      if (!isFolderNetworkRoot(alias, path) || seen.has(path.toLowerCase())) continue;
       const safeAlias = isReservedDiskAlias(alias) || Object.prototype.hasOwnProperty.call(carried, alias)
         ? folderAlias(path, carried, true)
         : alias;
@@ -619,15 +641,21 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                 {canAddNetworkFolder && !diskConfirmationRequired ? (
                   <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { setAddingNetwork(value => value === "full" ? false : "full"); setError(null); }}>
                     <Network data-icon="inline-start" />
-                    {t("添加网络路径")}
+                    {t("添加网络目录")}
+                  </Button>
+                ) : null}
+                {macNetwork && !diskConfirmationRequired && attachedNetworkFolders.length > 0 ? (
+                  <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void volumes.refresh()}>
+                    <RefreshCw data-icon="inline-start" />
+                    {t("刷新")}
                   </Button>
                 ) : null}
               </div>
-              {canAddNetworkFolder && !diskConfirmationRequired && addingNetwork === "full" ? (
+              {canAddNetworkFolder && !diskConfirmationRequired && !macNetwork && addingNetwork === "full" ? (
                 <div className="flex flex-wrap items-center gap-2 rounded-md border px-3 py-2">
                   <Input
                     value={networkInput}
-                    placeholder="\\server\share\folder"
+                    placeholder={networkPathPlaceholder}
                     aria-label={t("网络共享路径")}
                     autoComplete="off"
                     className="min-w-48 flex-1 font-mono text-caption"
@@ -654,8 +682,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                   tabIndex={-1}
                   className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 focus-visible:outline focus-visible:outline-ring"
                 >
-                  <span className="min-w-0 flex-1 break-all text-caption">{path}</span>
-                  <Badge variant="outline" className="shrink-0">{t("网络目录")}</Badge>
+                  <NetworkStatus path={path} network={true} volumes={macNetwork ? volumes : undefined} />
                   <Button variant="ghost" type="button" size="icon-sm" aria-label={t("移除目录 {0}", name)} disabled={busy} onClick={() => void removeAttachedNetworkFolder(name)}>
                     <Trash2 />
                   </Button>
@@ -698,15 +725,21 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                 {canAddNetworkFolder ? (
                   <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { setAddingNetwork(value => value === "folders" ? false : "folders"); setError(null); }}>
                     <Network data-icon="inline-start" />
-                    {t("添加网络路径")}
+                    {t("添加网络目录")}
+                  </Button>
+                ) : null}
+                {macNetwork && hasFolderNetworkRoots ? (
+                  <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void volumes.refresh()}>
+                    <RefreshCw data-icon="inline-start" />
+                    {t("刷新")}
                   </Button>
                 ) : null}
               </div>
-              {canAddNetworkFolder && addingNetwork === "folders" ? (
+              {canAddNetworkFolder && !macNetwork && addingNetwork === "folders" ? (
                 <div className="flex flex-wrap items-center gap-2 rounded-md border px-3 py-2">
                   <Input
                     value={networkInput}
-                    placeholder="\\server\share\folder"
+                    placeholder={networkPathPlaceholder}
                     aria-label={t("网络共享路径")}
                     autoComplete="off"
                     className="min-w-48 flex-1 font-mono text-caption"
@@ -733,10 +766,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                   tabIndex={-1}
                   className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 focus-visible:outline focus-visible:outline-ring"
                 >
-                  <span className="min-w-0 flex-1 break-all text-caption">{path}</span>
-                  {path.startsWith("\\\\") ? (
-                    <Badge variant="outline" className="shrink-0">{t("网络目录")}</Badge>
-                  ) : null}
+                  <NetworkStatus path={path} network={isFolderNetworkRoot(name, path)} volumes={macNetwork ? volumes : undefined} />
                   <Button variant="ghost" type="button" size="icon-sm" aria-label={t("移除目录 {0}", name)} disabled={busy} onClick={() => void removeFolder(name)}>
                     <Trash2 />
                   </Button>
@@ -799,7 +829,19 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
               <p className="text-caption text-muted-foreground">{t("请至少选择一个磁盘。")}</p>
             )
           ) : null}
-          {error ? <FieldError>{diagnostic(error)}</FieldError> : null}
+          {macNetwork && addingNetwork ? (
+            <NetworkFolderDialog
+              volumes={volumes}
+              value={networkInput}
+              onChange={value => { setNetworkInput(value); setError(null); }}
+              onPick={pickNetworkFolder}
+              onClose={() => { setAddingNetwork(false); setNetworkInput(""); setError(null); }}
+              onAdd={() => void addNetworkFolder(addingNetwork)}
+              error={error}
+              busy={busy}
+              autoSave={autoSave}
+            />
+          ) : error ? <FieldError>{diagnostic(error)}</FieldError> : null}
         </div>
       </fieldset>
     </form>
