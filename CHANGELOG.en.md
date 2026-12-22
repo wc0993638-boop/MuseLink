@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.15] - 2026-12-23
+
+### Added
+- **New "Allow Muse to Control This Computer Directly" switch under Command Authorization**: when on, Muse controls this computer directly (opening apps, clicking, typing, verifying by real clicks after a build) instead of controlling it remotely by writing code or scripts through the connector; when off, unsandboxed direct-control requests are rejected and pending/running unsandboxed jobs are aborted, while sandboxed commands are unaffected. The switch is persisted and defaults on.
+
 ## [v0.7.14] - 2026-12-23
 
 ### Changed

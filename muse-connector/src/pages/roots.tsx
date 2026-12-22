@@ -48,6 +48,7 @@ export default function Roots({
 
   const busy = !!bridge.busy;
   const execEnabled = snapshot.exec_enabled;
+  const directControlEnabled = snapshot.direct_control_enabled ?? snapshot.desktop.direct_control_enabled ?? true;
   const sandboxMissing = snapshot.sandbox_backend === "unsupported";
   const paused = sandboxMissing && snapshot.desktop.exec_enabled;
   const recheckSandbox = async () => {
@@ -365,6 +366,37 @@ export default function Roots({
                   </div>
                 </>
               ) : null}
+
+              {/* 3. Direct computer control switch */}
+              <Separator />
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="direct-control-switch" className="text-sm font-medium text-foreground">
+                      {t("允许 Muse 直接操控电脑")}
+                    </label>
+                    <Badge variant="outline" className={directControlEnabled ? "border-status-success text-status-success" : undefined}>
+                      {directControlEnabled ? t("直接操控") : t("已关闭")}
+                    </Badge>
+                  </div>
+                  <p className="text-caption text-muted-foreground">
+                    {t("开启后，Muse 直接操控这台电脑（打开软件、点击、输入、构建后实点验证），不通过连接器写代码或脚本远程操控。关闭后，非沙箱直接操控请求会被拒绝，沙箱内命令不受影响。")}
+                  </p>
+                </div>
+                <Switch
+                  id="direct-control-switch"
+                  checked={directControlEnabled}
+                  disabled={busy}
+                  onCheckedChange={(next) => {
+                    void bridge.run(
+                      next ? t("正在开启直接操控电脑") : t("正在关闭直接操控电脑"),
+                      "set_direct_control_enabled",
+                      { enabled: next },
+                      next ? t("直接操控电脑已开启") : t("直接操控电脑已关闭"),
+                    );
+                  }}
+                />
+              </div>
             </CardContent>
           </Card>
         </>

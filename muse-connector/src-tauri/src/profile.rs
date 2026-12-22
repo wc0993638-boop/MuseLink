@@ -480,6 +480,11 @@ pub struct DesktopState {
     pub device_name: String,
     pub device_name_update: Option<DeviceNameUpdate>,
     pub exec_enabled: bool,
+    /// 直接操控电脑开关：开启后 Muse 可直接操控这台电脑（打开软件、点击、输入、
+    /// 构建后实点验证），不通过连接器写代码/脚本远程操控；关闭后拒绝非沙箱
+    /// 直接操控请求。按现行使用默认开启，旧状态文件缺字段时也为开启。
+    #[serde(default = "default_true")]
+    pub direct_control_enabled: bool,
     #[serde(default = "default_true")]
     pub agent_tasks_enabled: bool,
     #[serde(default)]
@@ -526,6 +531,7 @@ impl Default for DesktopState {
             device_name: String::new(),
             device_name_update: None,
             exec_enabled: false,
+            direct_control_enabled: true,
             agent_tasks_enabled: true,
             agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
             agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),
