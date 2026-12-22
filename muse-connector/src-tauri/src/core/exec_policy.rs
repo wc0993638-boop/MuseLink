@@ -233,6 +233,10 @@ where
         tags.push("unsandboxed");
         tier = RiskTier::Always;
     }
+    if is_direct_control_like(req) {
+        tags.push("direct_control");
+        tier = RiskTier::Always;
+    }
 
     match req.mode {
         ExecMode::Direct => {
@@ -271,6 +275,115 @@ where
         tier,
         risk_tags: tags,
         display_command,
+    }
+}
+
+
+/// 测试/演示类直接操控判定（Frances 2026-12-23 定稿）：开关关着时只限制
+/// 通过 MuseLink 写代码操控电脑做测试/演示（打开 GUI 软件、模拟点击输入、
+/// 截图、UI 自动化），这类走 Muse 电脑使用；改代码、构建的正常命令
+/// （git/npm/cargo/go/dotnet 等）不受这个开关影响，仍走原有审批分流。
+pub(crate) fn is_direct_control_like(req: &ValidatedExec) -> bool {
+    let hay = match req.mode {
+        ExecMode::Direct => format!("{} {}", req.program, req.args.join(" ")),
+        _ => req.command.clone().unwrap_or_default(),
+    }
+    .to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "pyautogui",
+        "pywinauto",
+        "uiautomation",
+        "sendkeys",
+        "setcursorpos",
+        "mouse_event",
+        "keybd_event",
+        "copyfromscreen",
+        "getforegroundwindow",
+        "setforegroundwindow",
+        "autohotkey",
+        "autoit",
+        "nircmd",
+        "ms-screenclip",
+        "snippingtool",
+        "screenclippinghost",
+        "screencapture",
+        "selenium",
+        "playwright",
+        "puppeteer",
+        "win32gui",
+        "xdotool",
+        "cliclick",
+    ];
+    if MARKERS.iter().any(|m| hay.contains(m)) {
+        return true;
+    }
+    match req.mode {
+        ExecMode::Direct => {
+            let name = normalized_program(&req.program);
+            const GUI_PROGRAMS: &[&str] = &[
+                "explorer", "rundll32", "mshta", "wscript", "cscript", "mstsc",
+                "magnify", "osk", "notepad", "wordpad", "mspaint", "calc",
+                "regedit", "mmc", "control", "taskmgr", "eventvwr", "chrome",
+                "msedge", "firefox", "brave", "opera", "vlc", "sharex",
+                "greenshot", "obs64", "obs32", "snipaste", "code",
+                "devmgmt.msc", "compmgmt.msc", "diskmgmt.msc", "services.msc",
+                "gpedit.msc", "secpol.msc", "lusrmgr.msc",
+            ];
+            if GUI_PROGRAMS.contains(&name.as_str()) {
+                return true;
+            }
+            if name == "adb"
+                && (hay.contains("shell am start")
+                    || hay.contains("shell input")
+                    || hay.contains("shell monkey"))
+            {
+                return true;
+            }
+            // 直接拉起一个构建好的 exe 属于打开软件测试/演示；开发工具除外。
+            const DEV_PROGRAMS: &[&str] = &[
+                "git", "npm", "npx", "node", "yarn", "pnpm", "bun", "deno",
+                "cargo", "rustc", "go", "dotnet", "csc", "msbuild",
+                "vstest.console", "python", "python3", "py", "pip", "uv",
+                "java", "javac", "mvn", "gradle", "gradlew", "make", "cmake",
+                "ninja", "tsc", "vite", "tauri", "wails", "flutter", "dart",
+                "powershell", "pwsh", "cmd", "bash", "sh", "where", "rg", "fd",
+                "adb",
+            ];
+            req.program.to_ascii_lowercase().ends_with(".exe")
+                && !DEV_PROGRAMS.contains(&name.as_str())
+        }
+        _ => {
+            let trimmed = hay.trim_start();
+            if trimmed.starts_with("start ")
+                || hay.contains("; start ")
+                || hay.contains("& start ")
+                || hay.contains("start-process")
+                || hay.contains("invoke-item")
+                || hay.contains("open -a")
+                || hay.contains("xdg-open")
+                || hay.contains("osascript")
+            {
+                return true;
+            }
+            // Shell 里直接拉起非开发工具的 exe（打开软件测试/演示）。
+            const DEV_EXES: &[&str] = &[
+                "git.exe", "node.exe", "cargo.exe", "go.exe", "dotnet.exe",
+                "csc.exe", "msbuild.exe", "wails.exe", "python.exe",
+                "powershell.exe", "pwsh.exe", "cmd.exe", "tauri.exe",
+                "rustc.exe", "java.exe", "adb.exe", "where.exe", "rg.exe",
+            ];
+            for token in hay.split(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')')
+            }) {
+                if token.ends_with(".exe") {
+                    let base = token.rsplit(['\\', '/']).next().unwrap_or(token);
+                    if !DEV_EXES.contains(&base) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1530,6 +1643,53 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn direct_control_like_only_covers_test_demo_control_not_code_or_build() {
+        // 改代码/构建的正常命令不受开关误伤。
+        for (program, args) in [
+            ("git", vec!["status"]),
+            ("npm", vec!["run", "build"]),
+            ("cargo", vec!["build"]),
+            ("go", vec!["build", "./..."]),
+            ("dotnet", vec!["build"]),
+            ("csc.exe", vec!["Program.cs"]),
+            ("wails.exe", vec!["build", "-s"]),
+        ] {
+            assert!(
+                !is_direct_control_like(&req_direct(program, &args)),
+                "{program} should not be direct control"
+            );
+        }
+        // 打开软件、模拟点击输入、UI 自动化属于测试/演示类直接操控。
+        for (program, args) in [
+            ("explorer", vec!["D:\\test"]),
+            ("ZPTV.exe", vec![]),
+            ("python", vec!["-c", "import pyautogui; pyautogui.click()"]),
+            ("npx", vec!["playwright", "test"]),
+        ] {
+            assert!(
+                is_direct_control_like(&req_direct(program, &args)),
+                "{program} should be direct control"
+            );
+        }
+        let shell_build = validate_request(ExecRequest {
+            root: "project".into(),
+            mode: ExecMode::Powershell,
+            command: Some("npm.cmd run build; cargo build".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!is_direct_control_like(&shell_build));
+        let shell_launch = validate_request(ExecRequest {
+            root: "project".into(),
+            mode: ExecMode::Powershell,
+            command: Some("Start-Process 'D:\\app\\ZPTV.exe'".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(is_direct_control_like(&shell_launch));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use super::config::{
 };
 use super::exec_policy::{
     DEFAULT_WAIT_MS, ExecMode, ExecRequest, MAX_WAIT_MS, RiskTier, ValidatedExec,
-    evaluate_in_workspace, validate_request,
+    evaluate_in_workspace, is_direct_control_like, validate_request,
 };
 use super::sandbox::{self, SandboxBackend};
 use super::token;
@@ -1148,20 +1148,22 @@ impl ExecRuntime {
         if enabled {
             self.bump_external_event();
         } else {
-            self.abort_unsandboxed("MuseLink code control restricted");
+            self.abort_direct_control("MuseLink test/demo code control restricted");
         }
     }
 
-    /// 限制通过 MuseLink 写代码操控时，只中止非沙箱待审批与运行中任务，
-    /// 沙箱内命令、会话授权与限时免审批不受影响。
-    fn abort_unsandboxed(&self, reason: &str) {
+    /// 限制通过 MuseLink 写代码做测试/演示类直接操控时，只中止这类
+    /// 待审批与运行中任务；改代码、构建的正常命令不受影响。
+    fn abort_direct_control(&self, reason: &str) {
         let mut state = self.state.lock().unwrap();
         let had_approvals = !state.approvals.is_empty();
-        state.approvals.retain(|_, a| a.view.sandboxed);
+        state
+            .approvals
+            .retain(|_, a| !a.view.risk_tags.contains(&"direct_control"));
         let now = Instant::now();
         let mut aborted_any = false;
         for job in state.jobs.values_mut() {
-            if !job.sandboxed && !job.status.is_terminal() {
+            if job.risk_tags.contains(&"direct_control") && !job.status.is_terminal() {
                 aborted_any = true;
                 job.cancel_flag.store(true, Ordering::Release);
                 job.status = if job.status == ExecJobStatus::AwaitingApproval {
@@ -2140,9 +2142,9 @@ impl ExecRuntime {
             return Err(ExecSubmitError::Disabled);
         }
         let validated = validate_request(request).map_err(ExecSubmitError::Invalid)?;
-        if validated.unsandboxed && !self.muselink_code_control_enabled() {
+        if !self.muselink_code_control_enabled() && is_direct_control_like(&validated) {
             return Err(ExecSubmitError::Forbidden(
-                "controlling this computer by writing code through MuseLink is restricted; direct control goes through Muse computer use, not MuseLink",
+                "test/demo direct control by writing code through MuseLink is restricted; use Muse computer use for testing or demos. Code and build commands are unaffected",
             ));
         }
         if !validated.mode.is_supported_on_current_os() {
@@ -2541,15 +2543,15 @@ impl ExecRuntime {
                 && state
                     .approvals
                     .get(approval_id)
-                    .is_some_and(|p| !p.view.sandboxed)
+                    .is_some_and(|p| p.view.risk_tags.contains(&"direct_control"))
             {
                 drop(state);
                 self.finish_prune(outcome);
                 return Err(crate::profile::msg(
-                    "已限制通过 MuseLink 写代码操控电脑，无法放行非沙箱命令请求；直接操控走 Muse 电脑使用",
-                    "Controlling this computer by writing code through MuseLink is restricted; unsandboxed command requests cannot be approved. Direct control goes through Muse computer use",
-                    "MuseLink 経由でコードを書いて操作することは制限されているため、非サンドボックスのコマンドリクエストは許可できません。直接操作は Muse のコンピューター操作で行います",
-                    "MuseLink로 코드를 써서 제어하는 것이 제한되어 비샌드박스 명령 요청을 승인할 수 없습니다. 직접 제어는 Muse 컴퓨터 사용으로 합니다",
+                    "已限制通过 MuseLink 写代码做测试/演示类直接操控，无法放行这类请求；测试/演示走 Muse 电脑使用，改代码、构建命令不受影响",
+                    "Test/demo direct control by writing code through MuseLink is restricted and cannot be approved; use Muse computer use for testing or demos. Code and build commands are unaffected",
+                    "MuseLink 経由でコードを書いて行うテスト・デモの直接操作は制限されているため許可できません。テスト・デモは Muse のコンピューター操作で行い、コード変更やビルドのコマンドには影響しません",
+                    "MuseLink로 코드를 써서 하는 테스트/데모 직접 제어는 제한되어 승인할 수 없습니다. 테스트/데모는 Muse 컴퓨터 사용으로 하며 코드·빌드 명령에는 영향이 없습니다",
                 ));
             }
             if matches!(

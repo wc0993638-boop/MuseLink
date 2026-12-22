@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.18] - 2026-12-23
+
+### Changed
+- **Narrowed the "Allow Controlling This Computer by Writing Code Through MuseLink" restriction**: when off (the default), only test/demo direct control by writing code through MuseLink (opening apps, simulating clicks or typing, screenshots, UI automation) is restricted; use Muse computer use for that. Normal code and build commands (git, npm, cargo, go, dotnet, etc.) are no longer caught by this switch and still follow the usual approval. Turn it on to allow test/demo code-based control through MuseLink.
+
 ## [v0.7.17] - 2026-12-23
 
 ### Changed

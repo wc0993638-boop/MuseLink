@@ -381,7 +381,7 @@ export default function Roots({
                     </Badge>
                   </div>
                   <p className="text-caption text-muted-foreground">
-                    {t("关着时（默认）限制通过 MuseLink 写代码、脚本远程操控电脑，非沙箱命令请求会被拒绝；直接操控走 Muse 电脑使用，不经过 MuseLink。开着才放行通过 MuseLink 写代码操控。沙箱内命令不受影响。")}
+                    {t("关着时（默认）限制通过 MuseLink 写代码操控电脑做测试/演示类直接操控（打开软件、模拟点击输入、截图等），这类走 Muse 电脑使用；改代码、构建的正常命令不受这个开关影响，仍按原有审批。开着才放行通过 MuseLink 写代码做测试/演示类操控。")}
                   </p>
                 </div>
                 <Switch
