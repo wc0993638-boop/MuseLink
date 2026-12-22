@@ -177,7 +177,6 @@ pub struct Snapshot {
     pub agent_tokens: Vec<AgentTokenView>,
     pub exec_supported: bool,
     pub exec_enabled: bool,
-    pub direct_control_enabled: bool,
     pub exec_available: bool,
     pub sandbox_backend: crate::core::sandbox::SandboxBackend,
     pub legacy_api_enabled: bool,
@@ -422,7 +421,6 @@ impl ServiceController {
             });
         }
         let exec = ExecRuntime::new(&profile.home, desktop.exec_enabled, access.clone());
-        exec.set_direct_control_enabled(desktop.direct_control_enabled);
         exec.set_exec_concurrency_limit(exec_ceiling);
         exec.set_exec_memory_limit_mb(exec_memory_limit_mb);
         exec.attach_audit(Arc::new(ApiAuditSink(api.clone())));
@@ -850,7 +848,6 @@ impl ServiceController {
             agent_tokens,
             exec_supported: crate::core::sandbox::platform_exec_supported(),
             exec_enabled,
-            direct_control_enabled: self.exec.direct_control_enabled(),
             exec_available,
             sandbox_backend,
             legacy_api_enabled,
@@ -4149,35 +4146,6 @@ impl ServiceController {
                     "Command execution is off; pending approvals and running jobs were aborted",
                     "コマンド実行機能を無効にしました。承認待ち項目と実行中のジョブは中止されました",
                     "명령 실행 기능이 꺼졌습니다. 승인 대기 항목과 실행 중인 작업이 중단되었습니다",
-                )
-            },
-        );
-        self.status.send_modify(|_| {});
-        Ok(())
-    }
-
-    pub async fn set_direct_control_enabled(&self, enabled: bool) -> Result<(), String> {
-        let _operation = self.runtime.lock().await;
-        self.update_desktop(|state| {
-            state.direct_control_enabled = enabled;
-            Ok(true)
-        })?;
-        self.exec.set_direct_control_enabled(enabled);
-        self.logs.runtime_entry(
-            "info",
-            &if enabled {
-                msg(
-                    "直接操控电脑已开启：Muse 可直接操控这台电脑，不通过连接器写代码/脚本远程操控",
-                    "Direct computer control is on: Muse may control this computer directly, not by writing code or scripts through the connector",
-                    "直接操作をオンにしました：Muse はコネクタ経由でコードやスクリプトを書いて遠隔操作するのではなく、このコンピューターを直接操作できます",
-                    "직접 컴퓨터 제어가 켜졌습니다: Muse는 커넥터로 코드/스크립트를 써서 원격 제어하지 않고 이 컴퓨터를 직접 제어할 수 있습니다",
-                )
-            } else {
-                msg(
-                    "直接操控电脑已关闭：非沙箱直接操控请求将被拒绝，待审批与运行中的非沙箱任务已中止",
-                    "Direct computer control is off: unsandboxed direct-control requests will be rejected; pending and running unsandboxed jobs were aborted",
-                    "直接操作をオフにしました：非サンドボックスの直接操作リクエストは拒否され、承認待ちと実行中の非サンドボックスジョブは中止されました",
-                    "직접 컴퓨터 제어가 꺼졌습니다: 비샌드박스 직접 제어 요청은 거부되며, 승인 대기와 실행 중인 비샌드박스 작업은 중단되었습니다",
                 )
             },
         );

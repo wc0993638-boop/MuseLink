@@ -292,13 +292,6 @@ async fn set_exec_enabled(enabled: bool, state: tauri::State<'_, Services>) -> R
     state.set_exec_enabled(enabled).await
 }
 #[tauri::command]
-async fn set_direct_control_enabled(
-    enabled: bool,
-    state: tauri::State<'_, Services>,
-) -> Result<(), String> {
-    state.set_direct_control_enabled(enabled).await
-}
-#[tauri::command]
 async fn set_agent_tasks_enabled(
     enabled: bool,
     state: tauri::State<'_, Services>,
@@ -3390,7 +3383,6 @@ pub fn run() {
             revoke_all_agent_tokens,
             recheck_sandbox,
             set_exec_enabled,
-            set_direct_control_enabled,
             set_agent_tasks_enabled,
             set_agent_task_workspace_mode,
             set_agent_task_inbox_mode,

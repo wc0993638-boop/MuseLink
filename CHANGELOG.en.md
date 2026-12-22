@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.16] - 2026-12-23
+
+### Removed
+- **Removed the "Allow Muse to Control This Computer Directly" switch**: direct computer control goes through the desktop app's computer-use feature, not MuseLink; Command Authorization is back to its v0.7.14 form and the backend no longer rejects unsandboxed requests based on that switch.
+
 ## [v0.7.15] - 2026-12-23
 
 ### Added
