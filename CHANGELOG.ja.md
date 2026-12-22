@@ -6,68 +6,84 @@
 
 ## [Unreleased]
 
-## [v0.7.12] - 2026-12-18
+## [v0.7.14] - 2026-12-23
 
-### 修正と改善
-- **更新通知を高速化**：バックグラウンドの更新チェックを 5 秒ごとに変更し、新バージョン公開後数秒でシステム通知とフローティングカプセルの赤いバッジが表示されます。更新が見つかった後はチェックを緩め、失敗時は 2 分後に再試行します。
+### 変更
+- **上流 v0.7.2 と v0.7.3 をマージ**。ローカルポート設定、永久許可、フローティングピル、自動再接続、5 秒更新チェックを維持。
 
-## [v0.7.11] - 2026-12-18
+## [v0.7.3] - 2026-12-22
 
-### 追加
-- **切断時の自動再接続**：Tailscale ノードが落ちて接続が劣化し続けた場合、トンネルを自動で再構成します（連続チェックで確認後に実行し、1 分・2 分・5 分のバックオフで再試行、回復後にリセット）。手動で接続を一時停止／再開する必要はなく、メモリ内の承認不要（永久）許可も消えません。
+### 新機能
+- **Antigravity CLI（`agy`）のヘッドレス自動実行と専用ガバナンスに対応**（[#66](https://github.com/Aenvo/MuseLink/issues/66) · [@LeafBanks](https://github.com/LeafBanks) 提案）：「Agent に接続」画面で Antigravity（`agy`）を既定の実行ツールに設定したり、タスク詳細から「今すぐ実行」で自動起動したりできるようになりました。ワンクリックの `agy mcp add` 登録コマンドと初回ログイン案内も備え、実行はローカル CLI 側のアカウントと利用枠を使用しつつ、MuseLink がタスク承認・独立コピー隔離・タイムアウト回収・Git 証跡検収を担います。
+  - `core/cli_adapters.rs` と `core/cli_runner.rs` に `LocalCliTool::Antigravity` を追加。Windows の `%LOCALAPPDATA%\agy\bin` や Unix の `~/.local/bin` からの自動検出、OAuth ブラウザ起動を誘発しないオフライン `agy --version` 読み取り専用プローブ、`stdin` パイプ経由の引き継ぎ指示、`--mode=accept-edits`・セッション限定の `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`（ユーザー設定を書き換えず `--dangerously-skip-permissions` も既定無効）・明示的 `--print-timeout` を実装し、`post_exit_check` で未受領および受領済み滞留時のヘッドレス権限ソフト拒否（終了コード `0`）と未ログイン状態を正確に検知します。
+- **VS Code / Cursor プラグイン版 Claude Code の自動検出と許可リスト環境変数の安全な引き継ぎ**：スタンドアロン CLI ではなく VS Code・VS Code Insiders・Cursor の拡張機能として Claude Code を利用している環境（DeepSeek 等の独自エンドポイント構成を含む）でも、同梱の `native-binary` を自動検出してプラグイン元を表示し、`~/.claude/settings.json` に未設定の許可済み環境変数と選択モデルのみ起動時にメモリ経由で引き継ぎます（ディスクやログへの保存は一切なし）。
+  - `core/cli_adapters.rs`・`core/cli_runner.rs`・`service.rs` に `DetectedCliSource::EditorPlugin`（VS Code / VS Code Insiders / Cursor を横断し設定有無・セマンティックバージョン・更新日時で最適な `resources/native-binary/claude(.exe)` を選定し `AccessRuntime` の動的書き込み保護へ登録）、ゼロ依存 JSONC パーサー（配列／オブジェクト両形式の `claudeCode.environmentVariables` と `default`/`auto` 除外後の `claudeCode.selectedModel` に対応）、厳格な許可リスト（`ANTHROPIC_*`・`CLAUDE_*`・`HTTP_PROXY`・`HTTPS_PROXY`・`NO_PROXY` のみ許可し `PATH`/`NODE_OPTIONS`/`LD_PRELOAD`/`DYLD_*` を遮断、`~/.claude/settings.json` 既存キーは上書きしない）、および `protect_secret`・`output_tail` マスキングを追加。あわせて `agy` の `--settings` にユーザー既存の `permissions` をメモリ統合し、ソフト拒否／未ログイン検知を `stderr` 限定化・自動起動クールダウン化するとともに、CLI 検出を `snapshot()` 熱経路から起動時バックグラウンド事前検出へ分離しました。
 
-## [v0.7.10] - 2026-12-18
-
-### 修正と改善
-- **フローティングピルが画面端にぴったり吸着**：ウィンドウをピルと同サイズにし、端を越えたときだけ戻り、隙間なく端に密着します。
-
-## [v0.7.9] - 2026-12-18
-
-### 修正と改善
-- **フローティングピルのドラッグ修正**：ピルのどこを掴んでも手動で追従ドラッグでき、ウィンドウサイズもピルに一致して白い縁が出ません。
-
-## [v0.7.8] - 2026-12-18
-
-### 修正と改善
-- **フローティングピルを小さく、白い角を除去**：ピルがコンパクトになり、アバターはきれいに円形クロップされ、カプセルだけが残ります。
-
-## [v0.7.7] - 2026-12-18
-
-### 修正と改善
-- **フローティングアイコンに接続中の Muse の名前を表示**：固定名ではなく、現在接続中の Muse から同期された名前を自動表示します。設定で手動上書きもでき、空にすると自動に戻ります。
-
-## [v0.7.6] - 2026-12-18
-
-### 修正と改善
-- **フローティングアイコンを白いピル型に変更**：左にアバター、右に名前、四角くならず影もありません。画面の端に届いたときだけ戻ります。
-
-## [v0.7.5] - 2026-12-17
-
-### 修正と改善
-- **フローティングアイコンの影を削除、画面端から自動で戻ります**：フローティングボールに影がなくなりました。画面の端までドラッグして離すと、作業領域内へ自動で滑り戻り、画面外に半分残ることはありません。
-
-## [v0.7.4] - 2026-12-17
+### 改善
+- **管理下 CLI のハードタイムアウト回収、緊急無効化連動、およびマルチ CLI 表示を整理**：すべての管理下ローカル CLI 実行に受領前タイムアウト（180 秒）とタスク上限連動の総実行ハードタイムアウトを導入し、タイムアウト・手動停止・キャンセル・トークン緊急無効化時にプロセスツリー全体を確実に回収するようにしました。あわせてフロントエンドの 2 択ハードコードを `cliToolMeta` へ集約しています。
+  - `core/cli_runner.rs::run_managed_cli` に独立した `tokio::select!` タイムアウト分岐を追加し、`service.rs` へトークン緊急無効化によるプロセスツリー停止および受領済み `agy` ソフト拒否（終了コード `0`）の結合テストを拡充。`src/lib/cli-tools.ts` を新設し、`local-mcp-card.tsx`・`task-detail.tsx`・`tasks.tsx`・`lib.rs::pick_executable` と 4 言語 UI 文言を同期しました。
+- **ファイルアクセス範囲の可視性向上と遠隔承認フローの表記統一**：「接続」画面のトークン一覧で実際の全体範囲（フォルダー数またはディスク全体）をそのまま表示し、初回セットアップでディスク全体アクセスを保存する際の確認ダイアログと実行ログ記録を追加しました。あわせて遠隔承認コンソールとデスクトップの「権限」「Agent に接続」画面でコマンド自動実行と連携タスク承認の境界を明確化し、未設定時はタスク確認設定からワンクリックで遠隔承認画面へ移動できるようにしています。
+  - `agent-connection.tsx` で全体範囲トークンの表記を実フォルダー数または `ディスク全体` に置き換え、`file-access-panel.tsx` に初回ディスク全体保存時の `confirm` 確認、`service.rs::save_file_access_edit` に範囲変更ログ記録（ディスク全体化・拡張時は `warn`）を追加。`remote_approval_assets/app.js`・`roots.tsx`・`local-mcp-card.tsx`・`App.tsx`・4 言語 `messages.ts` の表記を統一しました。
+- **ファイルアクセス 403 拒否時の PC 側内部診断ログを追加**（[#67](https://github.com/Aenvo/MuseLink/issues/67) の調査支援）：外部への HTTP レスポンスは従来どおり統一の `403 "file access denied"` を維持しつつ（パス存在推測を防止）、PC ローカルのログに拒否理由コード・クエリ文字列の有無・安全に切り詰めた `root`/`path` 概要を記録し、セッション間差異やエンコード起因の 403 を即座に特定できるようにしました。
+  - `core/api.rs::resolve_file_request` に `log_file_access_denied` を組み込み、ローカル専用の `RuntimeLogCategory::Internal` チャンネルへ `endpoint`・`op`・`reason`（`unknown_root` / `not_authorized` / `protected_path` / `reparse_point` / `legacy_policy`）・`has_query`・`token_id` および切り詰め済み `root`/`path` を記録（`/agent/v1/logs` には非公開）し、回帰単体テストを追加しました。
+- **デスクトップ通知を全面強化：全連携ライフサイクル通知、送信元別ブランドアイコン、クリック直達に対応**：更新や承認待ちに加え、ウィンドウがバックグラウンドまたは最小化状態のとき、実行プラン承認待ち・エージェントの質問・検収待ち完了・一時停止／失敗／タイムアウト・Muse からの逆引き継ぎ結果到着でもシステム通知を送信します。Windows / Linux では送信元に応じた透過ブランドアイコン（更新は MuseLink、Muse 発は Muse、ローカル Agent 発は Claude / Codex / Antigravity / Cursor 等。単色ロゴは Windows のライトテーマ時に自動反転）を左側に表示し、クリックで対象タスクへ直接移動でき、「設定」に連携通知のオン／オフ切替も追加しました。
+  - `src-tauri/icons/notifications/` に 128×128 透過 PNG（単色ロゴのダーク／ライト反転版を含む）を同梱し、`src-tauri/src/notifications.rs` で `SystemUsesLightTheme` 判定付きの `appLogoOverride`・本番／開発別の HKCU AUMID 登録・`on_activated` コールバック付き WinRT Toast を実装。状態遷移時のみ重複なく通知する `TaskNotificationTracker` と前面フォーカス時サイレント制御を追加し、`profile.rs`・`service.rs`・`lib.rs`・`updater.rs`・`App.tsx`（コールドスタート向け `take_pending_task_focus` 補完含む）・`settings.tsx`・`use-bridge.ts`・4 言語 `messages.ts` と単体テストを整備しました。
 
 ### 修正
-- **フローティングアイコンを元のアバターに戻しました**：待機／作業アニメーションは元のアバターそのまま（円形クロップ）で、背景の切り抜きは行いません。赤い更新バッジは維持します。
+- **管理下 CLI が独立コピー作成前に主リポジトリで起動していた隔離漏れを修正し、主リポジトリへの意図しない書き込み検知と UI 表示崩れを解消**：Claude Code・Codex・Antigravity を起動する前にタスク専用の独立 Git Worktree を事前作成するよう改め、自動編集やサンドボックスの書き込み境界が主リポジトリではなく独立コピーへ直接適用されるようにしました。あわせて Claude のワンクリック MCP 登録コマンドを `--scope user` に更新し、独立コピー外で主リポジトリが変更された場合の納品時ドリフト警告を追加するとともに、英語／韓国語の実行権限ドロップダウン文字切れおよび右下トーストによる固定アクションボタンの重なりを修正しました。
+  - `core/agent_tasks/{model,git_ops,runtime}.rs`・`core/cli_runner.rs`・`core/cli_adapters.rs`・`service.rs` に `prepare_managed_worktree_for_cli`（起動前のべき等 Worktree 作成・`claim_task` でのシームレス再利用・未受領キャンセル時の空コピー回収・`check_auto_dispatch_eligible` 事前判定付き非同期自動起動）、`GitBaseline::source_preexisting_dirty_files` と `check_managed_source_repo_drift`（`ManagedWorktree` 納品時に主リポジトリへの意図しない変更を `git_evidence.drift_warnings` へ報告）、および Claude 未受領時の `--scope user` 案内を追加。フロントエンドは `local-mcp-card.tsx`（`claude mcp add --scope user` と実行権限セレクト幅拡大）・`messages.ts`（英語／韓国語ラベル調整）・`App.tsx` の `<Toaster>` 下部オフセットを更新しました。
 
-## [v0.7.3] - 2026-12-17
+## [v0.7.2] - 2026-12-22
 
-### 修正と改善
-- **フローティングアイコンはキャラクターのみ表示**：白い四角と円形の背景を削除し、待機／作業アニメーションを透明背景にしてキャラクターだけを表示します。
-  - アバターアニメーションをフレームごとに切り抜いてアルファ付き WebM に変換し、フローティングウィンドウの背景を完全透明にしました。
-- **更新通知を分かりやすく**：新しいバージョンがあるとフローティングアイコン右上に赤い更新バッジが表示され、クリックしてメインウィンドウを開くと更新案内からアップグレードできます。デスクトップ通知とメインウィンドウの案内は従来どおりです。
+### 新機能
+- **逆引き継ぎの送信を承認したら Muse への一言をコピーできるように**（[#64](https://github.com/Aenvo/MuseLink/pull/64) · [@sukesan666](https://github.com/sukesan666)）：Muse は会話で声をかけられたときか待ち受け中にしか処理しないため、送信を承認すると、デスクトップのタスク詳細とリモート承認コンソールに、短いタスク番号・`task_id`・本文の読み方と結果の返し方を書いた一言が出るようになりました。コピーして Muse との会話に貼り付けるだけで伝わります。
+  - デスクトップは `awaiting_muse_ack` の案内の下に「Muse への一言をコピー」ボタンを追加（`task-meta.ts` の `buildMuseHandoffNotice`）。リモート承認コンソールの `/approval/api/state` に `awaiting_muse_handoffs`（送信を承認済みで Muse の受領待ち、かつタスク／スペースともアーカイブされていない逆引き継ぎ、`short_code` と `token_id` 付き・最新最大 32 件）を追加し、コンソールは宛先 Muse ラベル付きのコピー・閉じる対応カードを表示します。どこで承認してもカードが出て、同じペアリング端末・`run_id` セッション内では再読み込み後も閉じた状態を維持し、Muse が受領すると自動で消えて記録を整理し、ログアウトや `run_id` 切替時に閉じた状態もリセットされます。MuseDisplay などのペアリング済みクライアントも同じ一覧を読めます。文面は画面の言語（中・英・日・韓）に合わせ、トークンやドメインは含みません。
+  - `/approval/api/state` には `recent_muse_results` も追加しました。直近 24 時間に Muse が結果を返した、タスク／スペースともアーカイブされていない逆引き継ぎ（`task_id`、`short_code`、`token_id`、題名、`completed` / `failed`、UTF-8 境界を守って 600 バイトまでに切った要約、返した時刻、最新最大 30 件を昇順返却）を返し、MuseDisplay などのペアリング済みクライアントが正確に振り分けて結果到着を知らせられます。結果の全文はこれまでどおりタスク詳細で読めます。
+- **2 カラム構成の変更履歴ダイアログと段階的スクロール読み込み**：アプリ内の「変更履歴」を月別グループ分けされた左側のバージョン一覧と、枠線なしのセマンティック分類バッジ（セキュリティ / 追加 / 改善 / 修正 / リリース）・縦タイムライン表示へ刷新しました。初期表示の段階的レンダリングと最下部到達時の自動追加、過去バージョン選択時の自動展開ジャンプおよびスクロール連動ハイライトに対応し、バージョンごとの「詳細を表示 / 詳細を折りたたむ」（2 段目の技術詳細も縦線上に整列）を維持しています。更新がある場合は緑の「最新バージョン」バッジ、クリックまたはスクロールで消える側欄ドット、右下の「今すぐ更新」ボタンを表示し、最新状態では不要なフッターを非表示にします。
+  - `src/index.css` に紫色の改善バッジ用セマンティックトークン（`--status-improve`・`--improve-surface`・`--improve-foreground`）と視認性を高めたスクロールバートークン（`--scrollbar-thumb-strong`・`--scrollbar-thumb-strong-hover`）を追加し、`src/components/changelog-dialog.tsx` で `IntersectionObserver`＋スクロールしきい値フォールバックによる段階的描画、`localStorage` による未読ドット消去の永続化、狭幅時のバージョン選択ドロップダウン、単一バージョン `mode="release"` のコンパクト表示を実装して `src/lib/messages.ts` の 4 言語文言を同期しました。
+- **構造化引き継ぎメモ・反復引き継ぎ上限ガードと連携画面の操作性改善**：連携タスクで検証済みの無効な方針、リポジトリ外の操作記録、未検証項目、次の手順を残せるようになり、複数回の Agent 引き継ぎを経ても過去の記録が上書きされなくなりました。引き継ぎ回数が上限に達すると自動で一時停止してデスクトップからの手動確認のみ再開でき（直前の引き継ぎ内容と手動メモの双方を保持）、短いタスク番号（`#1`）、古い切り替えダイアログの競合検知、幅変更できるタスクスペース欄、空のデフォルトスペース末尾配置、鮮明なベクタードット背景とカーソル基準ズームも整備しました。
+  - `core/agent_tasks/{model,store,collaboration,runtime,handoff}.rs` でタスク単位の有界累積記録（`failed_attempts` 上限 10 件・重複統合および超過省略カウント `failed_attempts_dropped`、`side_effects` 上限 12 件・大文字小文字を区別した対象重複判定と `reversible == false` 優先保持・省略件数警告、`handoff_count` / `max_handoffs` 既定 4 回で `EscalatedToUser` へ移行し `desktop:local` のみ再開可・手戻り上限を変更しない）と最新スナップショット `PreviousAttempt`（`user_note`・`next_step`・`unverified`・`pointers`・`head_commit`・`auto_drafted`、再開時は Git 証跡を一括同期し手動メモを独立保持）を分離し、単調増加の短いタスクコードを `short-code-seq.json` に原子永続化（API・MCP・UI 全体で `#N` に統一し旧 `T-N` 解析互換、`u64::MAX` 重複防止）しました。
+  - 既存の `muselink_release_task` と `muselink_submit_result` MCP ツールへ任意フィールドを追加（ツール総数は増やさず配列上限・制御文字除去後の非空・200 文字識別子上限を事前検証し、不正時は状態を変更せず明示エラーを返却）し、`claim_task` の `boundary_notice` へ報告前の Git 実態確認と省略警告を追加。`requeue_agent_task` に `expected_change_seq` 検証と検証後 CLI 停止順を導入し、`task-detail.tsx`・`task-sidebar.tsx`・`task-canvas.tsx`・`task-meta.ts`・`pages/tasks.tsx`・`index.css`・`i18n.tsx` および 4 言語 UI に既定折りたたみの「引き継ぎメモ」（自己申告明示と不可逆操作のみの警告）、切り替えダイアログの最新状態同期、ツール名付きの外部ウィンドウ停止案内、`#4D4D52` リサイズ境界線、16px SVG ベクタードット背景と基準点ズームを反映済みです。
 
-## [v0.7.2] - 2026-12-17
+### 改善
+- **連携タスク詳細ヘッダーの表示整理と確認質問の誤操作防止**：タスク詳細（一覧ビューおよびキャンバスドロワー）で短いタスク番号（`#5` など）をタイトル先頭へインライン配置してサイドバー・キャンバスカードと統一し、サブタイトル末尾に常時表示していた「自己申告・未検証」を外してツールチップと API メタデータへ集約しました。あわせて Agent からの確認質問の選択肢を「単一選択ハイライト＋送信を確定」の 2 段階操作に変更し、ワンクリック誤送信を防ぎつつ下部入力欄からの自由返信も案内します。
+  - `src/components/tasks/task-detail.tsx` で一覧 `<h2>` とドロワー `<h3>` の先頭コード表記・長文折り返しを整え、`src/lib/messages.ts` の不要文言整理と 4 言語 `README*.md` の境界説明を同期。確認選択肢を `role="radiogroup"` / `role="radio"` の選択フローへ改め、再クリック・`Esc` 解除、タスク／状態／未回答一覧変化時の自動リセット、下部入力開始時の選択解除、送信失敗時の選択保持に対応しました。
 
-### 追加
-- **デスクトップフローティングアイコン**：デスクトップに常駐するアバターボール。待機／作業のアニメーションが実際の活動に合わせて切り替わり、ステータスドットが接続と永久許可を表示します。クリックでメインウィンドウを開き、ドラッグで移動（位置を記憶）、右クリックで開く／接続を一時停止／終了、設定でオフにできます。
-  - 透明で常に最前面の `float` ウィンドウと `float_icon.rs` を追加。状態は実際のスナップショット（コマンド実行、承認待ち、ファイル活動、連携タスク）に基づきます。アバター動画は base64 テキストで保存しビルド時にデコード、欠けた場合は静的アイコンにフォールバックします。
+### 修正
+- **トークン取り消し／無効化時の書き込み競合によるアクティブタスク残留と、アーカイブ済み／無効化済みタスクの誤承認を修正**：トークンの取り消し・無効化・連携権限回収時にタスクファイルが一時的にロックされていても、キャンセル保存失敗を黙殺せず、影響を受けない他タスクを個別キャンセルしたうえで、ロック解除後の再試行・権限再有効化前チェック・サービス再起動時に残留アクティブタスクを自動補償キャンセルします（返却済みの履歴結果は保持）。あわせてアーカイブ済みタスク／スペースおよび連携機能オフ時の承認操作を拒否します。
+  - `core/agent_tokens.rs`・`core/access_runtime.rs`・`core/agent_tasks/model.rs` に永続ローテーション世代 `rotation_epoch` / `token_rotation_epoch` と `token_task_revocation_reason_for_task` を追加し（ローテーション時にトークン保存と一体で原子永続化するため、タスクメタデータと台帳が同時にロックされた後の再起動でも旧世代タスクだけを確実に補償キャンセルし新タスクを保護）、`core/agent_tasks/{store,runtime}.rs` に永続補償台帳 `pending-revocations.json`（同期・追記・整理・再有効化前のたびにディスク形式を再検証し、不在・一時読取不可・破損を厳格区別、起動時・実行中どちらの破損でも元ファイルとメモリ未保存項目を保持して回復を遮断し整理保存失敗も明示返却）、単体タスク厳格再読込 `load_single_task`、およびディスク走査 `list_disk_task_ids`（起動時の読込漏れタスクを検出・補償）を導入しました。`revoke_token_tasks` / `revoke_rotated_token_tasks` / `revoke_all_tasks` を `Result<usize, TaskError>` 返却へ改め、一括保存失敗時は依存伝播を切り離した個別フォールバック（ロックされた子孫が書き込み可能な祖先を巻き戻さない）と、全体／トークン単位のべき等整合 `reconcile_revoked_tokens` / `reconcile_revoked_token` および終了前同期 `flush_pending_revocations` を実装しました。`service.rs` の起動時整合・終了／更新前フラッシュ・再試行補償・対象トークン単位の再有効化前ガード・安全後処理・警告ログ統合、および `collect_pending_approvals` / `decide_approval` のアーカイブ・無効化承認遮断と Windows ファイルロック回帰テストも整備済みです。
+- **タスク永続化のロールバック、インプレース引き継ぎの差分ベースライン、アーカイブ済みスペースと稼働上限の一貫性を強化**：タスクメタデータの書き込み失敗時にメモリ状態とイベント連番がずれる問題を解消し、インプレース実行で複数 Agent が同一ファイルを編集して引き継いでも最終レビューの差分一覧から漏れないようにしました。あわせてアーカイブ済みスペースの可視性とアクティブタスク上限を、起票・アーカイブ・復元・上限再開・自動起動全体で統一しています。
+  - `core/agent_tasks/{runtime,store}.rs` の `flush` に確定スナップショット（`committed_*`）と逆順補償ログによる全件ロールバックを導入し、複数タスクの `meta.json`・`events.jsonl`・`spaces.json`・`idempotency-index.json` のいずれかが失敗した場合にディスクとメモリを完全復元（watch 通知とコールバックはロック解放後へ移動し、起動復元時も `events.jsonl` 最大連番と整合）。`claim_task` と `git_ops.rs::resolve_handoff_baseline` でインプレース／同一ディレクトリ外部ワークツリーの引き継ぎ時に初期 Git ベースラインを引き継ぎ（履歴書き換え後も初期の既存差分除外を保持）、`collect_git_evidence` で `rev-parse HEAD` や `git log` 失敗時にも不完全フラグを立てるようにしました。
+  - `RuntimeState::is_effectively_archived` と `ensure_active_capacity_for` を共通化し、アーカイブ済みスペースへの明示起票を拒否するとともに自動起動候補・トレイ件数から除外。待機タスクやスペースのアーカイブ時に稼働枠を解放し、エスカレーション再開や復元時にも `max_active_tasks` / `max_inbox_handoffs` を一貫適用しました。
 
-## [v0.7.1] - 2026-12-17
+## [v0.7.1] - 2026-12-18
 
-### マージ
-- 上流 v0.7.0 をマージし、本 fork の永久許可、変更可能なローカルポート、独自の更新署名キー／更新元を保持。バージョンを v0.7.1 に更新。
+### セキュリティ修正
+- **トークンの連携タスク権限をオフにしても一部タスク API を呼び出せた認可漏れを修正**：フォルダーの読み書き権限を残したまま特定トークンの「連携タスク」権限を明示的にオフにした場合でも、タスク起票・状態取得・結果取得・引き継ぎファイル読取・返信・キャンセルの全エンドポイントを一貫して拒否するよう修正しました。連携タスク権限のみを取り消した際にも該当トークンの進行中タスクを即時キャンセルし、ロングポーリング復帰前に権限を再検証します。
+  - `core/api.rs` に `ApiState::agent_tasks_for` を追加して全 9 個の `/agent/v1/agent-tasks*` エンドポイントへ統一適用し、`agent_task_status` の待機復帰後に `access_guard` 下でトークンと `available_for` を再検証（失効時はキャッシュ内容を返さず 401 を返却）。`core/agent_tasks/runtime.rs` の `available_for` をネットワークエイリアス判定へ揃え `submit_task` に多層チェックを追加、`service.rs::update_agent_token` で `scopes.agent_tasks` 単独無効化時にも `revoke_token_tasks` を実行するよう修正しました。
+
+### 追加・改善
+- **ローカル CLI 実行ツールのカスタム実行ファイルパス指定に対応**（[#61](https://github.com/Aenvo/MuseLink/issues/61) · [@AiLee77](https://github.com/AiLee77) 提案）：「Agent 接続」ページの自動実行エリアに「カスタムパス」パネルを追加し、ポータブル版 Codex（Codex Desktop ポータブル版の `resources\codex.exe` 等）や `PATH` 外に配置された Claude Code / Codex CLI を直接選択・検証して利用できるようになりました。いつでもワンクリックで自動検出へ戻せます。
+  - `profile.rs` に `DesktopState.agent_task_cli_paths`（デスクトップ設定専用で `/agent/v1`・`/approval` からは変更不可）を追加。`cli_runner.rs` に静的パス検証（絶対パス必須、ネットワーク共有パスおよび非実行ファイルを拒否）と 4 秒上限のウィンドウ非表示・読み取り専用プローブ（`codex exec --help` / `claude --version`、Windows `ChildJob` / Unix `setsid`+`killpg` 回収）を実装し、デスクトップ GUI ランチャーの誤選択や応答停止を防止するとともに、カスタムパス無効時は `PATH` へ暗黙フォールバックせず明示エラーを通知します。
+  - `access_runtime.rs` の動的書き込み保護を外部検索用とカスタム CLI 用に分離しつつ `service.rs` の保存処理を直列化し、元パス・Windows 長パス表記・シンボリックリンクの実体先をすべて保護対象へ自動登録（実体解決不可やネットワーク共有先は fail-closed 拒否）。Windows バッチ起動は `cmd.exe /D /S /C` の正規クォートとメタ文字遮断へ刷新し、空白含むパスと引用符付き引数を安全に透過させました。`pick_executable` のツール別タイトル・Windows フィルター・4 言語文言も整備済みです。
+- **macOS マウント済みネットワークボリュームの選択 UI・状態表示・WebDAV 書き込みと隔離に対応**：macOS でマウントされた SMB / NFS / AFP / WebDAV 等のリモートボリュームを「権限」画面から選択し、マウント状態と Finder 再接続案内を確認できるようになりました。書き込み可能な WebDAV 共有での新規作成・上書きに対応しつつ、コマンド実行の既定禁止・常駐スキャン抑止・アンマウントや同名ローカルディレクトリ出現時の許可保持と隔離を徹底しています。
+  - `core/access.rs` に macOS 向け `libc::statfs` の境界付き `f_fstypename` と `MNT_LOCAL` 判定を実装（APFS・HFS+・ExFAT やローカル FUSE ボリュームはローカル維持、アンマウント時も `/Volumes` へフォールバックしない）。`core/access_runtime.rs` で `network_roots` と `folder_network_aliases` のネットワーク出自を永続保持（アンマウント先に同名ローカルディレクトリが現れても再起動や他フォルダー保存で許可を失わず、読取・書込・検索・逆引き継ぎ・`exec` を fail-closed 拒否し、再マウントで自動復帰）、ロック内判定は非ブロッキングの `getfsstat(MNT_NOWAIT)` 最深マウント照合へ統一して応答停止を防止しました。
+  - `core/handle/unix.rs` で macOS WebDAV のアトミック書き込みを修正（`fstatfs` で WebDAV を確認し `F_FULLFSYNC` が `ENOTTY` を返した場合のみ同 fd で `fsync` し、書込ロック解除後に検証済み親ディレクトリから `O_NOFOLLOW` で開き直し同一性を再検証してから `renameat`）。`lib.rs` と `network-folders.tsx` に `list_network_mounts`・`open_network_finder`・共有選択ダイアログを追加しました。
+- **手動でマージ競合を解消した後の管理 Worktree 状態自動同期を修正**：管理下の Git Worktree マージで競合が発生し、ターミナル側で手動解消・コミットした場合に、MuseLink がタスクブランチの対象ブランチ取り込み済みを自動検出して一覧と詳細の双方へ同期するよう改善し、アーカイブや削除時に未マージと誤判定されないようにしました。あわせて能動マージ前にも主リポジトリが対象ブランチ上であることを検証します。
+  - `ManagedWorktreeState` に `target_branch` を記録し、`core/agent_tasks/git_ops.rs` の `is_worktree_branch_merged` と `merge_managed_worktree_with_title` で `MERGE_HEAD`・`REBASE_HEAD`・`CHERRY_PICK_HEAD`・`REVERT_HEAD`・`rebase-merge`・`rebase-apply` 進行中（単一 `--git-dir` 取得＋ローカル存在確認）および detached HEAD を遮断、能動マージ前に現在ブランチと `target_branch` の一致とマージ後の祖先関係を検証。一覧／詳細での同期結果再利用と自動起動の軽量キュー抽出で不要な Git 起動を削減し、`pages/tasks.tsx` の選択同期へ組み込みました。
+- **エントリ自己チェック接続失敗（`stage=connect`）時のループバック切り分けヒントを補強**（[#39](https://github.com/Aenvo/MuseLink/issues/39)）：接続段階で失敗した際に、まず `ping 127.0.0.1` でローカルループバックを確認するよう案内し、Windows 環境では管理者権限で Windows ファイアウォールをオフ→オンにして WFP フィルターテーブルを再構築する対処手順もあわせて表示します。
+  - `lib.rs` に `stage_connect_error_message` を切り出し、4 言語メッセージとユニットテストを追加しました。
+- **ローカル Agent ブランドアイコン拡充・24px 枠なし表示とクライアント識別精度の向上**：「Agent 接続」および連携タスク画面に CodeBuddy・WorkBuddy・CommandCode・Hermes・Ollama・OMP・Pi・Qwen・ZCode・Zhipu・Anthropic の 11 ブランドアイコンを追加し、接続済み一覧のアイコンを 24px の枠なし表示へ拡大（サイドバーも枠・背景色を撤去）して識別精度とダークテーマ視認性を高めました。
+  - `core/mcp_server.rs` で汎用 SDK 名の場合に `clientInfo.title` へフォールバックするよう対応し、`User-Agent` のトークン識別表を拡張。フロントエンドとバックエンド双方でクライアント／IDE 名を下位モデル提供元名より優先しつつトークン境界一致へ統一（`copilot` や `api` が `pi`、`ZCode GLM` が `zhipu` に誤一致するのを防止）し、`antigravity.svg`・`hermes.svg` を含む複雑な多色 SVG を静的アセット化して ID 競合とフィルター再合成負荷を解消しました。
+- **ローカル CLI 自動実行の互換性強化とスナップショット性能最適化**：Claude Code・Codex のヘッドレス権限互換、未受領終了の検知、原子的な同時実行上限と終了タスク連動回収を強化しつつ、状態ポーリング時の重複ディスク走査とロック内システムコールを解消しました。
+  - `core/cli_runner.rs`・`service.rs`・`local-mcp-card.tsx` で Claude `WorkspaceAuto` に `--allowedTools mcp__muselink__*`、Codex `WorkspaceAuto` および既定設定スニペットに `-c approval_policy=never` と `muselink` 限定の `default_tools_approval_mode = "approve"` を付与。終了コード `0` 後も受領状態を再検証（未受領なら失敗扱いで承認・設定ガイドを表示）し、`NO_COLOR=1`/`FORCE_COLOR=0`・ANSI 除去・`stdin` キャンセル対応・パイプ読取タイムアウトを追加、自動起動の同時上限（`MAX_CONCURRENT_AUTO_RUNS = 2`）を単一クリティカルセクションで原子的に保証し一時失敗時は上限付きで再試行します。
+  - `core/agent_tasks/runtime.rs` で `archived_bytes` を 60 秒キャッシュして毎回のスナップショットでの再帰走査を排除し、`core/access_runtime.rs` で `network_root_aliases` を事前キャッシュしてロック内での macOS `statfs` 呼び出しを除去、`service.rs` の SCM 確認・ログ容量計算にも世代番号付き 15 秒キャッシュ（ログ消去時は即時失効し並行旧結果の書き戻しを防止）を導入しました。
+- **逆引き継ぎの結果を Muse がローカル Agent に返せるように**（[#63](https://github.com/Aenvo/MuseLink/pull/63) · [@sukesan666](https://github.com/sukesan666)）：ローカル Agent から届いた逆引き継ぎを終えたら（または完了できなかったら）、Muse が同じタスクに結果の要約を返せます。ローカル Agent は結果を待つことができ、デスクトップのタスク詳細にも表示されます。
+  - `POST /agent/v1/agent-tasks/{task_id}/muse-result` を追加（`{"summary","outcome":"completed"|"failed"}`。要約は最大 16 KiB、提出は 1 回のみ、同じ内容の再送は冪等、未受領なら受領も同時に実施）。結果は `muse_result` として状態・詳細・MCP の `muselink_get_task` / `muselink_poll_reply` に現れ、`muselink_poll_reply` は受領後も結果が届くまで待機します。タスクの状態（`muse_acked`）と依存関係の判定、トークンの公開範囲は変更なし。四言語の Muse 接続案内と MCP ツール説明も更新。Muse の対応待ちの逆引き継ぎには、一覧と状態に次に呼ぶ API を示す `respond_hint` を付け、接続案内が古い Muse でも従えるようにしました。
+
+### 改善・修正
+- **逆引き継ぎの本文を Muse がタスク一覧から直接読めるように**（[#62](https://github.com/Aenvo/MuseLink/pull/62) · [@sukesan666](https://github.com/sukesan666)）：あなたの承認を経てローカル Agent から Muse に届いた逆引き継ぎの本文と添付ファイル一覧が、タスク一覧・単一タスクの状態・受領（ack）の返答に含まれるようになり、Muse が「本文は承認コンソールでしか読めない」と誤解しなくなりました。四言語の Muse 向け接続案内にも「本文と添付を読み、受領してから作業する」流れを明記しました。
+  - `agent_to_muse` 方向のタスクのみが対象：`GET /agent/v1/agent-tasks` の各項目に `summary`（4 KiB 超は切り詰めて `summary_truncated` を付与）と `handoff_files`（相対パス）を追加し、`GET /agent/v1/agent-tasks/{task_id}` と `POST .../ack` には全文の `summary`・`summary_truncated`・`handoff_files`（サイズと SHA-256 付き）を追加。Muse → Agent 方向の結果本文は従来どおり feed の `result_summary`（レビュー待ち時）と `/result` のみで提供し、公開範囲とトークン判定は変更なし。
 
 ## [v0.7.0] - 2026-12-17
 
@@ -84,17 +100,6 @@
   - `tray.rs` に `TrayRenderState`／`TrayRenderCache` の差分比較を導入し、変化のない巡回では `run_on_main_thread` のスケジュールとプラットフォーム API 呼び出し自体を省略（更新成功した項目のみキャッシュ反映）。`lib.rs` では原子的な `MainWindowVisibility` でメインウィンドウの表示状態を追跡し、Tokio ワーカーからのネイティブ可視状態ポーリングを排除しつつ、`open_main` またはフォーカス復帰時に最新の `bridge-snapshot` を即時再送します。
 - **Tauri 2.13 ランタイム整合と安定性強化**：フロントエンドと Rust 側を Tauri `2.13` に統一し、アプリ終了時にローカル MCP サーバーと管理下子プロセスを確実に回収するよう強化しました。フォルダー許可モードでの逆引き継ぎ権限判定、リモート承認コンソールの二重 PIN 入力フォーカス保持、4 言語のタイムライン／状態表記も修正しています。
   - `service.rs::shutdown()` で `stop_local_mcp().await` の完了を待機するようにし、`remote_approval_assets/app.js` の `renderPending()` 変数参照修正と Playwright 回帰テストを追加。`cli_runner.rs` の Codex CLI 引数を `exec --sandbox workspace-write --skip-git-repo-check -` へ合わせ、`access_runtime.rs` の逆引き継ぎ元解決を `Operation::Read` とタスク管理 worktree 境界へ統一しました。
-
-## [v0.6.10] - 2026-12-17
-
-### 修正
-- 承認確認のカウントダウンを削除し、リスク確認後すぐに確認ボタンが有効になります。
-
-## [v0.6.9] - 2026-12-17
-
-### 修正
-- 永久許可（サンドボックス / 完全許可）の入力確認を削除し、チェックのみで開始可能に。
-- 両ティアに永久許可を追加。取り消すまで期限切れになりません。
 
 ## [v0.6.6] - 2026-12-15
 

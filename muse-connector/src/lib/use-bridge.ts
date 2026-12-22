@@ -116,10 +116,34 @@ export interface TaskMessage {
   body: string;
   created_at: string;
 }
+export interface FailedAttempt {
+  approach: string;
+  outcome?: string;
+  reason_ruled_out?: string;
+  recorded_by?: string | null;
+  recorded_at?: string | null;
+}
+export interface SideEffectRecord {
+  action: string;
+  target?: string;
+  reversible?: boolean | null;
+  recorded_by?: string | null;
+  recorded_at?: string | null;
+}
+export interface ContextPointer {
+  path: string;
+  note?: string;
+}
 export interface PreviousAttempt {
   worker?: WorkerIdentity | null;
   reason: string;
   progress_summary?: string | null;
+  user_note?: string | null;
+  next_step?: string | null;
+  unverified?: string[];
+  pointers?: ContextPointer[];
+  head_commit?: string | null;
+  auto_drafted?: boolean;
   released_by: string;
   released_at: string;
   changed_files: string[];
@@ -243,14 +267,15 @@ export interface ConnectedMcpClient {
   last_seen_at: string;
   request_count: number;
 }
-export type LocalCliTool = "claude" | "codex";
+export type LocalCliTool = "claude" | "codex" | "antigravity";
 export type CliPermissionMode = "workspace_auto" | "tool_default";
-export type DetectedCliSource = "auto" | "custom" | "none";
+export type DetectedCliSource = "auto" | "editor_plugin" | "custom" | "none";
 export interface DetectedCliTool {
   tool: LocalCliTool;
   label: string;
   available: boolean;
   source?: DetectedCliSource;
+  source_detail?: string | null;
   executable?: string | null;
   custom_path?: string | null;
   custom_path_error?: string | null;
@@ -364,6 +389,9 @@ export interface TaskResult {
   handoff_files?: HandoffFileEntry[];
   verification_runs: Array<{ command: string; exit_code: number; summary: string }>;
   checklist: Array<{ criterion: string; status: "passed" | "failed" | "blocked"; evidence: string }>;
+  failed_attempts?: FailedAttempt[];
+  unverified?: string[];
+  side_effects?: SideEffectRecord[];
   summary: string;
   summary_truncated: boolean;
   full_log_rel_path?: string | null;
@@ -405,6 +433,14 @@ export interface MuseResult {
 
 export interface TaskDetailView {
   previous_attempt?: PreviousAttempt | null;
+  short_code?: string | null;
+  failed_attempts?: FailedAttempt[];
+  failed_attempts_dropped?: number;
+  side_effects?: SideEffectRecord[];
+  side_effects_dropped?: number;
+  irreversible_side_effects_dropped?: number;
+  handoff_count?: number;
+  max_handoffs?: number;
   host_restarted_stale?: boolean;
   direction?: TaskDirection;
   from?: TaskEndpoint;
@@ -620,7 +656,7 @@ export interface Snapshot {
   cli_runner?: CliRunnerSnapshot;
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; floating_icon_enabled?: boolean; floating_name_override?: string | null; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; floating_icon_enabled?: boolean; task_notifications_enabled?: boolean; floating_name_override?: string | null; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };

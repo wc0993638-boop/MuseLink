@@ -473,6 +473,8 @@ pub struct DesktopState {
     pub float_x: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_y: Option<i32>,
+    #[serde(default = "default_true")]
+    pub task_notifications_enabled: bool,
     #[serde(default = "default_language")]
     pub language: Language,
     pub device_name: String,
@@ -519,6 +521,7 @@ impl Default for DesktopState {
             floating_name_override: None,
             float_x: None,
             float_y: None,
+            task_notifications_enabled: true,
             language: default_language(),
             device_name: String::new(),
             device_name_update: None,
@@ -1285,6 +1288,7 @@ mod tests {
         assert!(DesktopState::default().close_to_tray);
         assert!(DesktopState::default().update_notifications_enabled);
         assert!(DesktopState::default().floating_icon_enabled);
+        assert!(DesktopState::default().task_notifications_enabled);
         std::fs::write(
             profile.state_path(),
             r#"{"close_to_tray":false,"provider":{"kind":"cloudflare_quick"}}"#,
@@ -1295,6 +1299,7 @@ mod tests {
         assert!(legacy.update_notifications_enabled);
         assert!(legacy.floating_icon_enabled);
         assert_eq!(legacy.float_x, None);
+        assert!(legacy.task_notifications_enabled);
         assert_eq!(legacy.provider.kind, ProviderKind::Tailscale);
         std::fs::write(
             profile.state_path(),

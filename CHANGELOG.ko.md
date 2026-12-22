@@ -6,68 +6,84 @@
 
 ## [Unreleased]
 
-## [v0.7.12] - 2026-12-18
+## [v0.7.14] - 2026-12-23
 
-### 수정 및 개선
-- **업데이트 알림 속도 향상**: 백그라운드 업데이트 확인을 5초마다 실행해 새 버전 출시 후 몇 초 안에 시스템 알림과 플로팅 캡슐의 빨간 배지가 표시됩니다. 업데이트를 찾으면 확인 속도를 늦추고, 실패 시 2분 후 재시도합니다.
+### 변경
+- **업스트림 v0.7.2와 v0.7.3 병합**. 로컬 포트 설정, 영구 승인, 플로팅 알약, 자동 재연결, 5초 업데이트 확인 유지.
 
-## [v0.7.11] - 2026-12-18
+## [v0.7.3] - 2026-12-22
 
-### 추가
-- **연결 끊김 시 자동 재연결**: Tailscale 노드가 끊겨 연결이 계속 저하되면 터널을 자동으로 다시 구성합니다(연속 점검으로 확인한 뒤 실행, 1분·2분·5분 백오프로 재시도, 복구 후 초기화). 수동으로 연결을 일시 중지/재개할 필요가 없으며, 메모리의 승인 없는(영구) 권한도 지워지지 않습니다.
+### 추가됨
+- **Antigravity CLI(`agy`) 헤드리스 자동 실행 및 전용 거버넌스 지원** ([#66](https://github.com/Aenvo/MuseLink/issues/66), [@LeafBanks](https://github.com/LeafBanks) 제안): 이제 **Agent 연결** 페이지에서 Antigravity(`agy`)를 기본 실행 도구로 지정하거나 작업 상세에서 **지금 실행**으로 자동 기동할 수 있으며, 원클릭 `agy mcp add` 등록 명령과 최초 로그인 안내를 제공합니다. 실행은 로컬 CLI의 계정과 할당량을 사용하며 MuseLink는 작업 승인, 독립 복사본 격리, 시간 초과 회수 및 Git 증거 검수를 담당합니다.
+  - `core/cli_adapters.rs`와 `core/cli_runner.rs`에 `LocalCliTool::Antigravity`를 추가해 Windows `%LOCALAPPDATA%\agy\bin` 및 Unix `~/.local/bin` 자동 감지, OAuth 브라우저 창을 띄우지 않는 오프라인 `agy --version` 읽기 전용 프로브, `stdin` 파이프 작업 지시 전달, `--mode=accept-edits`·세션 한정 `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`(사용자 `settings.json`을 수정하지 않으며 `--dangerously-skip-permissions`는 기본 비활성)·명시적 `--print-timeout`을 구현했고, `post_exit_check`에서 미수령 및 수령 후 정체 시의 헤드리스 권한 소프트 거부(종료 코드 `0`)와 미로그인 상태를 정확히 판별합니다.
+- **VS Code / Cursor 플러그인 버전 Claude Code 자동 감지 및 허용 목록 환경 변수 안전 상속**: 독립 `claude` CLI 대신 VS Code·VS Code Insiders·Cursor 확장 프로그램으로 Claude Code를 사용하는 환경(DeepSeek 등 사용자 지정 엔드포인트 포함)에서도 내장 `native-binary`를 자동 감지해 플러그인 출처를 표시하고, `~/.claude/settings.json`에 없는 허용 목록 환경 변수와 선택 모델만 프로세스 시작 시 메모리를 통해 안전하게 전달합니다(디스크·로그 저장 금지).
+  - `core/cli_adapters.rs`·`core/cli_runner.rs`·`service.rs`에 `DetectedCliSource::EditorPlugin`(VS Code·VS Code Insiders·Cursor 전반에서 설정 존재 여부·시맨틱 버전·수정 시각 기준으로 최적의 `resources/native-binary/claude(.exe)`를 선택하고 `AccessRuntime` 동적 쓰기 보호에 등록), 무의존 JSONC 파서(배열·객체 두 형식의 `claudeCode.environmentVariables`와 `default`/`auto` 자리표시자를 제외한 `claudeCode.selectedModel` 지원), 엄격한 허용 목록(`ANTHROPIC_*`·`CLAUDE_*`·`HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`만 허용하고 `PATH`/`NODE_OPTIONS`/`LD_PRELOAD`/`DYLD_*` 차단, `~/.claude/settings.json` 기존 키는 덮어쓰지 않음), `protect_secret` 및 `output_tail` 마스킹을 구현했습니다. 또한 `agy` 세션 `--settings`에 기존 사용자 `permissions` 규칙을 메모리에서 병합해 덮어쓰기를 방지하고, 소프트 거부·미로그인 판별을 `stderr` 전용으로 좁히며 자동 실행 쿨다운과 `snapshot()` 무-I/O 캐시·시작 백그라운드 사전 감지를 적용했습니다.
 
-## [v0.7.10] - 2026-12-18
-
-### 수정 및 개선
-- **플로팅 알약이 화면 가장자리에 딱 붙음**: 창 크기를 알약과 똑같이 맞춰 가장자리를 넘을 때만 되돌아오고, 투명한 간격 없이 가장자리에 밀착합니다.
-
-## [v0.7.9] - 2026-12-18
-
-### 수정 및 개선
-- **플로팅 알약 드래그 수정**: 알약 어디를 잡아도 수동으로 따라 드래그되며, 창 크기가 알약과 일치해 흰 가장자리가 없습니다.
-
-## [v0.7.8] - 2026-12-18
-
-### 수정 및 개선
-- **플로팅 알약 축소, 흰 모서리 제거**: 알약이 더 작아지고 아바타가 깔끔하게 원형으로 잘려 캡슐만 남습니다.
-
-## [v0.7.7] - 2026-12-18
-
-### 수정 및 개선
-- **플로팅 아이콘에 연결된 Muse 이름 표시**: 고정 이름 대신 현재 연결된 Muse에서 동기화된 이름을 자동 표시합니다. 설정에서 직접 바꿀 수 있고, 비우면 자동으로 돌아갑니다.
-
-## [v0.7.6] - 2026-12-18
-
-### 수정 및 개선
-- **플로팅 아이콘을 흰색 알약 모양으로 변경**: 왼쪽 아바타, 오른쪽 이름, 네모나지 않고 그림자도 없습니다. 화면 가장자리에 닿을 때만 돌아옵니다.
-
-## [v0.7.5] - 2026-12-17
-
-### 수정 및 개선
-- **플로팅 아이콘 그림자 제거, 화면 가장자리에서 자동 복귀**: 플로팅 볼에 더 이상 그림자가 없습니다. 화면 가장자리로 드래그해 놓으면 작업 영역 안으로 자동으로 미끄러져 돌아와 화면 밖에 반쯤 남지 않습니다.
-
-## [v0.7.4] - 2026-12-17
+### 개선
+- **관리형 CLI 프로세스 하드 타임아웃 회수, 긴급 비활성화 연동 및 다중 CLI UI 정비**: 모든 관리형 로컬 CLI 실행에 수령 전 단기 타임아웃(180초)과 작업 제한 시간 연동 총 실행 하드 타임아웃을 추가해 시간 초과·수동 중지·취소·토큰 긴급 비활성화 시 프로세스 트리 전체를 즉시 정리하며, 프런트엔드의 이분 하드코드를 `cliToolMeta`로 통합했습니다.
+  - `core/cli_runner.rs::run_managed_cli`에 독립 `tokio::select!` 타임아웃 분기를 추가하고 `service.rs`에 토큰 긴급 비활성화 시 활성 CLI 프로세스 트리 종료 및 수령 후 `agy` 소프트 거부(종료 코드 `0`) 통합 회귀 테스트를 보강했으며, `src/lib/cli-tools.ts`를 신설해 `local-mcp-card.tsx`·`task-detail.tsx`·`tasks.tsx`·`lib.rs::pick_executable` 및 4개 언어 문구를 동기화했습니다.
+- **파일 권한 범위 가시성 강화 및 원격 승인 흐름 문구 정비**: **연결** 페이지 토큰 목록에 실제 전역 범위(폴더 수 또는 `전체 디스크`)를 바로 표시하고, 최초 설정에서 전체 디스크 권한을 저장할 때 확인 대화 상자와 실행 로그 기록을 추가했습니다. 또한 원격 승인 웹 콘솔과 데스크톱 **권한**·**Agent 연결** 페이지에서 명령 자동 실행과 협업 작업 승인의 경계를 명확히 구분하고, 미설정 시 작업 확인 설정에서 모바일 원격 승인 화면으로 바로 이동할 수 있도록 했습니다.
+  - `agent-connection.tsx`에서 전역 범위 토큰 표시를 실제 폴더 개수 또는 `전체 디스크`로 교체하고, `file-access-panel.tsx`에 최초 전체 디스크 저장 확인, `service.rs::save_file_access_edit`에 권한 범위 변경 로그(`전체 디스크` 전환·확장 시 `warn`)를 추가했으며, `remote_approval_assets/app.js`·`roots.tsx`·`local-mcp-card.tsx`·`App.tsx` 및 4개 언어 `messages.ts` 문구를 동기화했습니다.
+- **파일 접근 403 거부 시 PC 전용 내부 진단 로그 추가** ([#67](https://github.com/Aenvo/MuseLink/issues/67) 조사 지원): 외부 HTTP 응답은 기존과 동일하게 `403 "file access denied"`를 유지해 경로 존재 추측을 방지하면서도, PC 로컬 로그에는 거부 사유 코드·쿼리 문자열 수신 여부·안전하게 절단된 `root`/`path` 요약을 남겨 세션별 편차나 인코딩 이슈로 인한 403 원인을 빠르게 파악할 수 있습니다.
+  - `core/api.rs::resolve_file_request`에 `log_file_access_denied`를 연동해 로컬 전용 `RuntimeLogCategory::Internal` 채널로 `endpoint`·`op`·`reason`(`unknown_root` / `not_authorized` / `protected_path` / `reparse_point` / `legacy_policy`)·`has_query`·`token_id` 및 절단된 `root`/`path`를 기록(`/agent/v1/logs`에는 노출되지 않음)하고 회귀 단위 테스트를 추가했습니다.
+- **데스크톱 시스템 알림 고도화: 전체 협업 단계 알림, 발신 주체별 브랜드 아이콘 및 클릭 바로가기 지원**: 업데이트와 수신 승인 외에도 창이 백그라운드에 있거나 최소화된 상태에서 실행 계획 승인 대기, 에이전트 질문, 검수 대기 완료, 일시 중지·실패·시간 초과, Muse 역방향 인계 결과 도착 시 시스템 알림을 보냅니다. Windows/Linux 알림 왼쪽에는 발신 주체에 맞는 투명 배경 브랜드 아이콘(업데이트는 MuseLink, Muse 메시지는 Muse, 로컬 Agent는 Claude / Codex / Antigravity / Cursor 등, 단색 로고는 Windows 라이트 테마에서 자동 반전)을 표시하며 클릭 시 해당 작업으로 바로 이동하고, **설정**에서 협업 작업 알림을 켜고 끌 수 있습니다.
+  - `src-tauri/icons/notifications/`에 128×128 투명 PNG(단색 로고의 다크/라이트 반전판 포함)를 내장하고 `src-tauri/src/notifications.rs`에서 `SystemUsesLightTheme` 자동 선택, `appLogoOverride`, 운영/개발 분리 HKCU AUMID 등록 및 `on_activated` 클릭 콜백을 갖춘 WinRT Toast를 구현했습니다. 상태 전이 시에만 중복 없이 알림을 보내는 `TaskNotificationTracker`와 전경 포커스 방해 금지 로직을 추가하고 `profile.rs`·`service.rs`·`lib.rs`·`updater.rs`·`App.tsx`(콜드 스타트용 `take_pending_task_focus` 보완 포함)·`settings.tsx`·`use-bridge.ts`·4개 언어 `messages.ts` 및 단위 테스트를 연동했습니다.
 
 ### 수정
-- **플로팅 아이콘을 원래 아바타로 복원**: 대기/작업 애니메이션이 원래 아바타 그대로(원형 크롭) 돌아왔으며 배경 제거는 하지 않습니다. 빨간 업데이트 배지는 유지됩니다.
+- **관리형 CLI가 독립 복사본 생성 전에 주 저장소에서 시작되던 격리 결함을 수정하고 주 저장소 의도치 않은 쓰기 감지 및 UI 레이아웃 개선**: 이제 Claude Code·Codex·Antigravity를 실행하기 전에 작업 전용 독립 Git Worktree를 먼저 생성해 자동 편집과 샌드박스 쓰기 경계가 주 저장소가 아닌 독립 복사본에 직접 적용되도록 수정했습니다. 또한 Claude 원클릭 MCP 등록 명령을 사용자 범위(`--scope user`)로 갱신하고, 독립 복사본 외부에서 주 저장소가 변경된 경우 납품 시 드리프트 경고를 표시하도록 보강했으며, 영어/한국어 실행 권한 드롭다운 글자 잘림과 우측 하단 토스트가 고정 작업 버튼을 가리던 문제를 해결했습니다.
+  - `core/agent_tasks/{model,git_ops,runtime}.rs`·`core/cli_runner.rs`·`core/cli_adapters.rs`·`service.rs`에 `prepare_managed_worktree_for_cli`(실행 전 멱등 Worktree 사전 생성, `claim_task` 무중단 재사용, 미수령 취소 시 빈 복사본 정리, `check_auto_dispatch_eligible` 사전 필터링 기반 비동기 자동 실행), `GitBaseline::source_preexisting_dirty_files`와 `check_managed_source_repo_drift`(`ManagedWorktree` 납품 시 주 저장소 의도치 않은 변경을 `git_evidence.drift_warnings`에 기록), 그리고 Claude 미수령 시 `--scope user` 안내를 추가했습니다. 프런트엔드는 `local-mcp-card.tsx`(`claude mcp add --scope user` 및 실행 권한 셀렉트 너비 확대), `messages.ts` 영어/한국어 라벨 정비, `App.tsx` `<Toaster>` 하단 오프셋을 적용했습니다.
 
-## [v0.7.3] - 2026-12-17
+## [v0.7.2] - 2026-12-22
 
-### 수정 및 개선
-- **플로팅 아이콘은 캐릭터만 표시**: 흰색 사각형과 원형 배경을 제거하고 대기/작업 애니메이션을 투명 배경으로 바꿔 캐릭터만 표시합니다.
-  - 아바타 애니메이션을 프레임별로 오려 알파 WebM으로 변환했고 플로팅 창 배경을 완전 투명하게 했습니다.
-- **업데이트 알림 강화**: 새 버전이 있으면 플로팅 아이콘 오른쪽 위에 빨간 업데이트 배지가 표시되며, 클릭해 메인 창을 열면 업데이트 안내에서 업그레이드할 수 있습니다. 데스크톱 알림과 메인 창 안내는 그대로입니다.
+### 추가됨
+- **역방향 인계 전송을 승인하면 Muse에게 보낼 알림을 복사할 수 있습니다** ([#64](https://github.com/Aenvo/MuseLink/pull/64), [@sukesan666](https://github.com/sukesan666) 기여): Muse는 대화에서 알려 주거나 대기 중일 때만 인계를 처리하므로, 전송을 승인하면 데스크톱 작업 상세와 원격 승인 콘솔에 짧은 작업 번호, `task_id`, 본문 읽기·결과 반환 방법을 담은 알림 문구가 표시됩니다. 복사해 Muse와의 대화에 붙여 넣으면 됩니다.
+  - 데스크톱은 `awaiting_muse_ack` 안내 아래에 「Muse에게 보낼 알림 복사」 버튼을 추가했습니다(`task-meta.ts`의 `buildMuseHandoffNotice`). 원격 승인 콘솔의 `/approval/api/state`에 `awaiting_muse_handoffs`(전송이 승인되어 Muse 수령을 기다리며 작업·스페이스 모두 보관되지 않은 역방향 인계, `short_code`와 `token_id` 포함, 최신 최대 32건 유지)를 추가했고, 콘솔은 대상 Muse 라벨이 표시된 복사·닫기 가능한 알림 카드를 보여 줍니다. 어디에서 승인해도 카드가 나타나며 같은 페어링 기기·`run_id` 세션에서는 새로고침 후에도 닫힘 상태를 유지하고, Muse가 수령하면 자동으로 사라지며 기록을 정리하고, 로그아웃이나 `run_id` 전환 시 닫힘 상태도 초기화됩니다. MuseDisplay 같은 페어링된 클라이언트도 같은 목록을 읽을 수 있습니다. 문구는 화면 언어(중국어, 영어, 일본어, 한국어)를 따르며 토큰이나 도메인은 포함하지 않습니다.
+  - `/approval/api/state`에 `recent_muse_results`도 추가했습니다. 최근 24시간 안에 Muse가 결과를 돌려준, 작업·스페이스 모두 보관되지 않은 역방향 인계(`task_id`, `short_code`, `token_id`, 제목, `completed` / `failed`, UTF-8 경계를 지켜 600바이트로 자른 요약, 반환 시각, 최신 최대 30건을 오름차순 유지)를 제공하여 MuseDisplay 같은 페어링된 클라이언트가 정확히 라우팅하고 결과 도착을 알려 줄 수 있습니다. 전체 결과는 기존처럼 작업 상세에서 읽습니다.
+- **2단 분할 변경 로그 대화 상자 및 점진적 스크롤 로딩 개편**: 앱 내 「변경 로그」를 월별 그룹 버전 사이드바와 테두리 없는 시맨틱 분류 배지(보안 / 추가 / 개선 / 수정 / 릴리스)·세로 타임라인 레이아웃으로 개편했습니다. 초기 배치 렌더링과 하단 도달 시 자동 추가 로딩, 이전 버전 클릭 시 자동 확장 이동 및 스크롤 연동 강조를 지원하며 버전별 「세부 정보 펼치기 / 세부 정보 접기」(하위 기술 항목도 보조 타임라인 선 위에 정렬)를 유지합니다. 업데이트 가능한 새 버전이 있으면 초록색 「최신 버전」 배지, 클릭 또는 스크롤 시 사라지는 사이드바 알림 점, 우측 하단 「지금 업데이트」 버튼을 표시하고 최신 상태에서는 불필요한 하단 바를 숨깁니다.
+  - `src/index.css`에 보라색 개선 배지 토큰(`--status-improve`, `--improve-surface`, `--improve-foreground`)과 시인성이 높은 스크롤바 토큰(`--scrollbar-thumb-strong`, `--scrollbar-thumb-strong-hover`)을 추가하고, `src/components/changelog-dialog.tsx`에 `IntersectionObserver`+스크롤 임계값 폴백 기반 점진적 렌더링, `localStorage` 기반 읽음 상태 영속화, 좁은 화면용 버전 선택 드롭다운, 단일 버전 `mode="release"` 레이아웃을 구현했으며 `src/lib/messages.ts`의 4개 언어 문구를 동기화했습니다.
+- **구조화된 인계 메모, 반복 인계 상한 보호 및 협업 화면 사용성 개선**: 협업 작업에서 검증된 무효 방안, 저장소 외부 작업 기록, 미검증 항목, 다음 단계를 남길 수 있으며 여러 차례 Agent가 바뀌어도 이전 기록이 덮어씌워지지 않습니다. 반복 인계가 상한에 도달하면 자동 인계를 멈추고 데스크톱 수동 확인으로만 재개할 수 있으며(직전 인계 스냅샷과 수동 인계 메모를 모두 보존), 짧은 작업 번호(`#1`), 오래된 전환 대화 상자 충돌 검증, 너비 조절 가능한 작업 스페이스 사이드바, 빈 기본 스페이스 하단 자동 정렬, 선명한 벡터 도트 그리드와 커서/중앙 기준 줌도 함께 개선했습니다.
+  - `core/agent_tasks/{model,store,collaboration,runtime,handoff}.rs`에서 작업 단위 유계 누적 기록(`failed_attempts` 최대 10건 중복 병합 및 초과 생략 카운터 `failed_attempts_dropped`, `side_effects` 최대 12건 대소문자 구분 대상 중복 판별·`reversible == false` 우선 보존·생략 경고 카운터, `handoff_count` / `max_handoffs` 기본 4회 도달 시 `EscalatedToUser`로 전환하고 `desktop:local`만 수동 재개 가능·재작업 상한 유지)과 최신 스냅샷 `PreviousAttempt`(`user_note`·`next_step`·`unverified`·`pointers`·`head_commit`·`auto_drafted`, 재개 시 Git 증거 일괄 갱신 및 수동 메모 분리 저장)를 분리하고, 단조 증가 짧은 작업 코드를 `short-code-seq.json`에 원자적으로 영속화(API·MCP·UI 전반을 `#N`으로 통일하고 기존 `T-N` 파싱 호환, `u64::MAX` 중복 방지)했습니다.
+  - 기존 `muselink_release_task` 및 `muselink_submit_result` MCP 도구에 선택 필드를 확장(도구 개수를 유지하면서 배열 상한·제어 문자 제거 후 비어 있음 여부·200자 식별자 상한을 사전 검증하고 초과 시 상태를 변경하지 않고 명시적 오류 반환)하고 `claim_task`의 `boundary_notice`에 보고 전 Git 상태 검증과 생략 경고를 추가했습니다. `requeue_agent_task`에 `expected_change_seq` 낙관적 동시성 검증과 검증 후 CLI 중지 순서를 적용했으며, `task-detail.tsx`·`task-sidebar.tsx`·`task-canvas.tsx`·`task-meta.ts`·`pages/tasks.tsx`·`index.css`·`i18n.tsx`와 4개 언어 UI에 기본 접힘 「인계 메모」(Agent 자체 보고 명시 및 비가역 작업만 경고), 전환 대화 상자의 최신 상태 동기화, 감지된 도구명을 포함한 별도 창 중지 안내, `#4D4D52` 리사이즈 테두리, 16px SVG 벡터 도트 그리드와 기준점 줌을 반영했습니다.
 
-## [v0.7.2] - 2026-12-17
+### 개선
+- **협업 작업 상세 헤더 정리 및 확인 질문 오클릭 방지**: 작업 상세(목록 보기 및 캔버스 서랍)에서 짧은 작업 번호(`#5` 등)를 제목 앞에 인라인으로 배치해 사이드바·캔버스 카드와 통일하고, 부제목 끝에 항상 붙던 「자체 보고·미검증」 접미어를 제거해 툴팁과 API 메타데이터로 정리했습니다. 또한 Agent 확인 질문의 프리셋 옵션을 「단일 선택 강조 + 전송 확인」 2단계로 변경해 실수 클릭으로 즉시 상태가 바뀌는 것을 방지하고, 하단 입력창에서 직접 답변할 수 있음도 안내합니다.
+  - `src/components/tasks/task-detail.tsx`에서 목록 `<h2>`와 서랍 `<h3>`의 인라인 코드 접두사 및 긴 제목 줄바꿈을 정비하고 `src/lib/messages.ts`의 미사용 키 정리와 4개 언어 `README*.md` 보안 경계 문구를 동기화했습니다. 확인 옵션을 `role="radiogroup"` / `role="radio"` 선택 흐름으로 전환해 재클릭/`Esc` 해제, 작업·상태·미답변 목록 변경 시 자동 초기화, 하단 직접 입력 시 선택 해제, 전송 실패 시 선택 유지를 지원합니다.
 
-### 추가
-- **데스크톱 플로팅 아이콘**: 데스크톱에 상주하는 아바타 볼로, 대기/작업 애니메이션이 실제 활동에 따라 전환되고 상태 점이 연결과 영구 권한을 표시합니다. 클릭하면 메인 창이 열리고, 드래그로 이동(위치 기억), 우클릭 메뉴에서 열기/연결 일시 중지/종료, 설정에서 끌 수 있습니다.
-  - 투명하고 항상 위에 있는 `float` 창과 `float_icon.rs`를 추가했습니다. 상태는 실제 스냅샷(명령 실행, 승인 대기, 파일 활동, 협업 작업)을 따릅니다. 아바타 동영상은 base64 텍스트로 저장해 빌드 시 디코딩하며, 없으면 정적 아이콘으로 대체됩니다.
+### 수정
+- **토큰 취소/비활성화 시 쓰기 충돌로 인한 활성 작업 잔류 및 보관·비활성 상태 작업 승인 문제 수정**: 토큰을 취소·비활성화하거나 협업 권한을 회수할 때 작업 파일이 일시적으로 잠겨 있더라도 취소 저장 실패를 무시하지 않고, 잠기지 않은 다른 작업은 개별 취소한 뒤 잠금 해제 후 재시도·권한 재활성화 전 점검·서비스 재시작 시 남은 활성 작업을 자동 보상 취소합니다(이미 반환된 결과 이력은 유지). 또한 보관된 작업·스페이스 및 협업 기능 꺼짐 상태에서의 승인 요청을 차단합니다.
+  - `core/agent_tokens.rs`·`core/access_runtime.rs`·`core/agent_tasks/model.rs`에 영속 교체 세대 `rotation_epoch` / `token_rotation_epoch` 및 `token_task_revocation_reason_for_task`를 추가하고(토큰 교체 시 토큰 저장소와 함께 원자적으로 기록되어 작업 메타데이터와 원장이 동시에 잠긴 뒤 재시작해도 교체 전 잔류 작업만 정확히 보상 취소하고 교체 후 새 작업을 보존), `core/agent_tasks/{store,runtime}.rs`에 영속 보상 원장 `pending-revocations.json`(동기화·기록·정리·재활성화 전 점검마다 디스크 형식을 재검증해 부재·일시 읽기 불가·손상을 엄격히 구분하고 시작 시·실행 중 손상 모두 원본 파일과 메모리 미저장 항목을 보존한 채 복구를 차단하며 정리 저장 실패도 명시 반환), 단일 작업 엄격 재로드 `load_single_task`, 디스크 작업 디렉터리 스캔 `list_disk_task_ids`(시작 시 누락된 작업 감지·보상)를 도입했습니다. `revoke_token_tasks` / `revoke_rotated_token_tasks` / `revoke_all_tasks`가 `Result<usize, TaskError>`를 반환하도록 변경해 일괄 저장 실패 시 의존 전파를 분리한 개별 폴백(잠긴 하위 작업이 쓰기 가능한 상위 작업을 되돌리지 않음)과 전역·토큰별 멱등 정합성 점검 `reconcile_revoked_tokens` / `reconcile_revoked_token` 및 종료 전 플러시 `flush_pending_revocations`를 구현했습니다. `service.rs`의 시작 시 점검·종료/업데이트 전 플러시·재시도 보상·대상 토큰별 재활성화 전 차단·안전 정리 보장·경고 로그 병합과 `collect_pending_approvals` / `decide_approval` 차단 및 Windows 파일 잠금 회귀 테스트를 보강했습니다.
+- **작업 저장 롤백, 제자리(In-place) 인계 Diff 기준선 및 보관 스페이스·활성 상한 일관성 강화**: 작업 메타데이터 쓰기가 실패할 때 메모리 상태와 이벤트 순번이 어긋나던 문제를 수정하고, 제자리 모드에서 여러 Agent가 같은 파일을 이어 수정해도 최종 검토 Diff 목록에서 누락되지 않도록 개선했습니다. 또한 보관된 스페이스 가시성과 활성 작업 상한 판정을 등록·보관·복원·재개·자동 실행 전반에 걸쳐 통일했습니다.
+  - `core/agent_tasks/{runtime,store}.rs`의 `flush`에 커밋 스냅샷(`committed_*`)과 역순 보상 로그 기반 전체 롤백을 구현해 다중 작업 `meta.json`·`events.jsonl`·`spaces.json`·`idempotency-index.json` 중 어느 하나라도 실패하면 디스크와 메모리를 모두 복원(watch 알림과 콜백은 상태 락 해제 후 실행하고 시작 복구 시 `events.jsonl` 최대 순번과 동기화)했습니다. `claim_task`와 `git_ops.rs::resolve_handoff_baseline`에서 제자리·동일 디렉터리 외부 워크트리 인계 시 초기 Git 기준선을 유지(히스토리 재작성 후에도 초기 기존 변경 필터 보존)하고, `collect_git_evidence`에서 `rev-parse HEAD` 및 `git log` 실패도 불완전 수집으로 표시하도록 보강했습니다.
+  - `RuntimeState::is_effectively_archived`와 `ensure_active_capacity_for`를 공통화해 보관된 스페이스를 명시한 작업 등록을 차단하고 자동 실행 후보·트레이 집계에서 제외했으며, 대기 작업이나 스페이스를 보관하면 활성 정원이 즉시 반환되고 에스컬레이션 재개·보관 복원 시에도 `max_active_tasks` / `max_inbox_handoffs` 상한을 일관 적용합니다.
 
-## [v0.7.1] - 2026-12-17
+## [v0.7.1] - 2026-12-18
 
-### 병합
-- 업스트림 v0.7.0을 병합하고 이 fork의 영구 권한, 변경 가능한 로컬 포트, 자체 업데이트 서명 키/엔드포인트를 유지했습니다. 버전을 v0.7.1로 올렸습니다.
+### 보안 수정
+- **토큰의 협업 작업 권한을 꺼도 일부 작업 API를 호출할 수 있던 권한 검증 누락 수정**: 로컬 폴더 읽기/쓰기 권한을 유지한 채 특정 Muse 토큰의 「협업 작업」 권한을 명시적으로 끈 경우에도 작업 등록, 상태 조회, 결과 조회, 인계 파일 읽기, 응답, 취소 등 모든 협업 엔드포인트를 일관되게 차단하도록 수정했습니다. 협업 권한만 단독 해제할 때도 해당 토큰의 진행 중인 작업을 즉시 취소하며 롱폴링 반환 전 권한을 재검증합니다.
+  - `core/api.rs`에 `ApiState::agent_tasks_for`를 추가해 9개 `/agent/v1/agent-tasks*` 엔드포인트 전체에 일괄 적용하고, `agent_task_status` 롱폴링 대기 종료 후 `access_guard` 하에서 토큰 신원과 `available_for`를 재검증(권한 해제 시 캐시 본문 없이 401 반환)하도록 보강했습니다. `core/agent_tasks/runtime.rs`의 `available_for`를 네트워크 별칭 검사와 정렬하고 `submit_task`에 심층 검사를 추가했으며, `service.rs::update_agent_token`에서 `scopes.agent_tasks` 단독 비활성화 시에도 `revoke_token_tasks`를 호출하도록 수정했습니다.
+
+### 추가 및 개선
+- **로컬 CLI 실행 도구의 사용자 지정 실행 파일 경로 지원** ([#61](https://github.com/Aenvo/MuseLink/issues/61), [@AiLee77](https://github.com/AiLee77) 제안): 「Agent 연결」 페이지의 자동 실행 영역에 「사용자 지정 경로」 패널을 추가해 포터블 Codex(예: Codex Desktop 포터블 패키지의 `resources\codex.exe`)나 시스템 `PATH` 밖에 설치된 Claude Code / Codex CLI를 직접 선택·검증하고 언제든 자동 감지로 복원할 수 있습니다.
+  - `profile.rs`에 `DesktopState.agent_task_cli_paths`(데스크톱 로컬 설정 전용, `/agent/v1`·`/approval` 쓰기 불가)를 추가하고, `cli_runner.rs`에 정적 경로 검증(절대 경로 필수, 네트워크 공유 경로 및 비실행 파일 차단)과 4초 무창 읽기 전용 프로브(`codex exec --help` / `claude --version`, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 회수)를 구현해 데스크톱 GUI 런처 오선택이나 응답 없는 프로그램을 차단하며, 사용자 지정 경로가 유효하지 않을 때 `PATH`로 암묵적 폴백하지 않고 명확히 안내합니다.
+  - `access_runtime.rs`의 동적 쓰기 보호를 외부 검색과 사용자 지정 CLI 소스로 분리하고 `service.rs` 저장 흐름을 직렬화했으며, 원본 경로·Windows 긴 경로 표기·심볼릭 링크 실제 대상을 모두 쓰기 보호에 등록했습니다(대상 해석 실패나 네트워크 공유 경로는 fail-closed 차단). Windows 배치 실행은 `cmd.exe /D /S /C` 표준 따옴표 래핑과 메타문자 차단을 적용해 공백 포함 경로와 인자를 안정적으로 전달하며, `pick_executable`의 도구별 대화 상자 제목·Windows 실행 파일 필터 및 4개 언어 UI 문구를 동기화했습니다.
+- **macOS 마운트된 네트워크 볼륨 선택 UI·상태 표시·WebDAV 쓰기 및 격리 지원**: macOS에 마운트된 SMB / NFS / AFP / WebDAV 등 원격 볼륨을 「권한」 화면에서 바로 선택하고 마운트 상태와 Finder 재연결 안내를 확인할 수 있습니다. 쓰기 가능한 WebDAV 공유의 파일 생성·덮어쓰기를 지원하며, 기본 명령 실행 차단·상주 스캔 제외·언마운트 및 동명 로컬 디렉터리 출현 시 권한 유지와 격리를 적용했습니다.
+  - `core/access.rs`에 macOS용 `libc::statfs` 경계 검사 기반 `f_fstypename` 및 `MNT_LOCAL` 판별을 구현(APFS·HFS+·ExFAT 및 로컬 FUSE 볼륨은 로컬 유지, 언마운트 시 `/Volumes`로 폴백 금지)하고, `core/access_runtime.rs`에서 `network_roots`와 `folder_network_aliases`의 네트워크 출처 바인딩을 지속 유지(언마운트 경로에 동명 로컬 디렉터리가 생겨도 재시작·타 폴더 저장 시 권한을 잃지 않으며 읽기·쓰기·검색·역방향 인계·`exec`를 fail-closed 차단하고 재마운트 시 자동 복구)하며, 락 내부 판별은 비차단 `getfsstat(MNT_NOWAIT)` 최심 마운트 조회로 통일해 UI 멈춤을 방지했습니다.
+  - `core/handle/unix.rs`에서 macOS WebDAV 원자적 쓰기를 수정(`fstatfs`로 WebDAV를 확인하고 `F_FULLFSYNC`가 `ENOTTY`를 반환한 경우에만 동일 fd로 `fsync` 후, 쓰기 잠금 해제 뒤 검증된 부모 디렉터리 핸들에서 `O_NOFOLLOW`로 다시 열어 동일성을 검증하고 `renameat` 실행)했으며, `lib.rs`와 `network-folders.tsx`에 `list_network_mounts`·`open_network_finder`·공유 선택 대화 상자를 추가했습니다.
+- **수동 병합 충돌 해결 후 관리형 Worktree 상태 자동 동기화 수정**: 관리형 Git Worktree 자동 병합에서 충돌이 발생한 뒤 사용자가 터미널에서 수동으로 충돌을 해결하고 커밋하면, MuseLink가 해당 작업 브랜치가 대상 브랜치에 병합되었음을 자동 감지해 목록과 상세 화면을 모두 동기화하여 보관/정리 시 미병합으로 오판하지 않습니다. 능동 병합 시에도 주 저장소가 기록된 대상 브랜치에 있는지 먼저 검증합니다.
+  - `ManagedWorktreeState`에 `target_branch`를 기록하고 `core/agent_tasks/git_ops.rs`의 `is_worktree_branch_merged`와 `merge_managed_worktree_with_title`에서 `MERGE_HEAD`·`REBASE_HEAD`·`CHERRY_PICK_HEAD`·`REVERT_HEAD`·`rebase-merge`·`rebase-apply` 중간 상태(단일 `--git-dir` 조회 + 로컬 존재 확인)와 detached HEAD를 차단하며, 능동 병합 전 현재 브랜치 일치 확인과 병합 후 조상 관계 검증을 수행합니다. 목록/상세 동기화 결과 재사용과 자동 실행의 경량 대기 후보 목록 조회로 중복 Git 호출을 대폭 줄이고 프런트엔드 `pages/tasks.tsx` 선택 동기화에 연동했습니다.
+- **진입점 자가 진단 연결 실패(`stage=connect`) 루프백 점검 안내 보강** ([#39](https://github.com/Aenvo/MuseLink/issues/39)): 연결 단계에서 실패할 때 먼저 `ping 127.0.0.1`로 로컬 루프백을 확인하도록 안내하고, Windows에서는 관리자 권한으로 Windows 방화벽을 껐다가 다시 켜 WFP 필터 테이블을 재구성하는 해결 방법도 함께 제시합니다.
+  - `lib.rs`에 `stage_connect_error_message`를 분리해 4개 언어 안내 문구와 단위 테스트를 추가했습니다.
+- **로컬 Agent 브랜드 아이콘 확장·24px 테두리 없는 표시 및 클라이언트 식별 정확도 개선**: 「Agent 연결」 및 협업 작업 화면에 CodeBuddy, WorkBuddy, CommandCode, Hermes, Ollama, OMP, Pi, Qwen, ZCode, Zhipu, Anthropic 등 11종 브랜드 아이콘을 추가하고, 연결된 Agent 목록 아이콘을 24px 테두리·배경 없는 형태로 확대(사이드바 아이콘도 함께 정리)해 식별 정확도와 다크 테마 시인성을 높였습니다.
+  - `core/mcp_server.rs`에서 범용 SDK 이름일 때 `clientInfo.title`로 폴백하도록 보강하고 `User-Agent` 토큰 매핑을 확장했으며, 프런트엔드와 백엔드 모두 구체적 클라이언트/IDE 브랜드를 하위 모델 제공사명보다 우선하면서 토큰 경계 매칭으로 통일(`copilot`·`api`가 `pi`, `ZCode GLM`이 `zhipu`로 오인되는 문제 차단)하고 `antigravity.svg`·`hermes.svg` 등 다색/복합 SVG를 정적 에셋으로 분리해 그라데이션 ID 충돌과 반복 필터 합성 부담을 없앴습니다.
+- **로컬 CLI 실행 호환성 강화 및 상태 스냅샷 성능 최적화**: Claude Code와 Codex의 비대화형 권한 호환성, 미수령 종료 검증, 원자적 동시 실행 상한 및 종료 작업 연동 회수를 강화하고, 상태 폴링 중 반복 디스크 스캔과 락 내부 시스템 호출을 제거했습니다.
+  - `core/cli_runner.rs`, `service.rs`, `local-mcp-card.tsx`에서 Claude `WorkspaceAuto`에 `--allowedTools mcp__muselink__*`, Codex `WorkspaceAuto` 및 기본 설정 스니펫에 `-c approval_policy=never`와 `muselink` 서버 전용 `default_tools_approval_mode = "approve"`를 적용했습니다. 종료 코드 `0` 이후에도 작업 수령 여부를 재확인(미수령 시 실패로 전환하고 MCP 승인/설정 안내 표시)하고 `NO_COLOR=1`/`FORCE_COLOR=0`·ANSI 제거·`stdin` 취소 지원·파이프 종료 타임아웃을 추가했으며, 자동 실행 동시 상한(`MAX_CONCURRENT_AUTO_RUNS = 2`)을 단일 임계 영역에서 원자적으로 보장하고 일시적 시작 실패에 제한 횟수 재시도를 제공합니다.
+  - `core/agent_tasks/runtime.rs`에서 `archived_bytes`를 60초 TTL로 캐싱해 매 스냅샷의 재귀 디스크 집계를 제거하고, `core/access_runtime.rs`에서 `network_root_aliases`를 사전 캐싱해 락 내부 macOS `statfs` 호출 위험을 없앴으며, `service.rs`의 SCM 조회 및 로그 용량 집계에도 세대 번호 기반 15초 캐시(로그 삭제 시 즉시 무효화 및 동시 구버전 스냅샷 덮어쓰기 방지)를 추가했습니다.
+- **Muse가 역방향 인계 결과를 로컬 Agent에 돌려줄 수 있도록 개선** ([#63](https://github.com/Aenvo/MuseLink/pull/63), [@sukesan666](https://github.com/sukesan666) 기여): 로컬 Agent가 보낸 역방향 인계를 마치면(또는 완료하지 못하면) Muse가 같은 작업에 결과 요약을 돌려줄 수 있습니다. 로컬 Agent는 결과를 기다릴 수 있고, 데스크톱 작업 상세에도 표시됩니다.
+  - `POST /agent/v1/agent-tasks/{task_id}/muse-result`를 추가했습니다(`{"summary","outcome":"completed"|"failed"}`, 요약 최대 16 KiB, 한 번만 제출 가능, 같은 내용 재전송은 멱등, 수령 전이면 수령 확인도 함께 처리). 결과는 `muse_result`로 상태, 상세, MCP `muselink_get_task` / `muselink_poll_reply`에 나타나며, `muselink_poll_reply`는 수령 확인 후에도 결과가 올 때까지 기다립니다. 작업 상태(`muse_acked`), 의존성 판정, 토큰 공개 범위는 바뀌지 않았고, 4개 언어 Muse 연결 안내와 MCP 도구 설명도 갱신했습니다. Muse 처리 대기 중인 역방향 인계에는 목록과 상태에 다음에 호출할 API를 알려 주는 `respond_hint`를 붙여, 연결 안내가 오래된 Muse도 따를 수 있도록 했습니다.
+
+### 개선 및 수정
+- **Muse가 작업 목록에서 역방향 인계 본문을 바로 읽을 수 있도록 개선** ([#62](https://github.com/Aenvo/MuseLink/pull/62), [@sukesan666](https://github.com/sukesan666) 기여): 사용자 승인을 거쳐 로컬 Agent가 Muse에 보낸 역방향 인계의 본문과 첨부 파일 목록이 이제 작업 목록, 단일 작업 상태, 수령 확인(ack) 응답에 포함되어, Muse가 본문을 승인 콘솔에서만 볼 수 있다고 오해하지 않습니다. 4개 언어 Muse 연결 안내에도 「본문과 첨부를 읽고, 수령을 확인한 뒤 작업」하는 흐름을 명시했습니다.
+  - `agent_to_muse` 방향 작업에만 적용: `GET /agent/v1/agent-tasks` 각 항목에 `summary`(4 KiB 초과 시 잘라 내고 `summary_truncated` 표시)와 `handoff_files`(상대 경로)를 추가하고, `GET /agent/v1/agent-tasks/{task_id}`와 `POST .../ack`에는 전체 `summary`, `summary_truncated`, `handoff_files`(크기와 SHA-256 포함)를 추가했습니다. Muse → Agent 방향의 결과 본문은 기존대로 피드의 `result_summary`(검토 대기 시)와 `/result`로만 제공되며, 공개 범위와 토큰 판정은 바뀌지 않았습니다.
 
 ## [v0.7.0] - 2026-12-17
 
@@ -84,17 +100,6 @@
   - `tray.rs`에 `TrayRenderState` / `TrayRenderCache` 차분 비교를 도입해 변경이 없는 주기에서는 `run_on_main_thread` 예약과 플랫폼 위젯 호출 자체를 생략하고 갱신에 성공한 항목만 캐시에 반영하도록 했습니다. `lib.rs`에서는 원자적 `MainWindowVisibility`로 메인 창 표시 상태를 추적해 Tokio 워커의 주기적 네이티브 창 상태 조회를 제거하고, `open_main` 또는 숨김 해제 포커스 복원 시 최신 `bridge-snapshot`을 즉시 재전송합니다.
 - **Tauri 2.13 런타임 정렬 및 안정성 강화**: 프런트엔드와 Rust 의존성을 Tauri `2.13`으로 통일하고 앱 종료 시 로컬 MCP 서버와 관리 하위 프로세스를 깔끔하게 정리하도록 강화했습니다. 폴더 권한 모드의 역방향 인계 권한 검사, 원격 승인 콘솔 이중 PIN 입력 포커스 유지, 4개 언어 타임라인/상태 문구도 함께 수정했습니다.
   - `service.rs::shutdown()`에서 `stop_local_mcp().await` 완료를 대기하도록 보강하고, `remote_approval_assets/app.js`의 `renderPending()` 변수 참조 오류 수정 및 Playwright 회귀 테스트를 추가했습니다. `cli_runner.rs`의 Codex CLI 인수를 `exec --sandbox workspace-write --skip-git-repo-check -`로 맞추고 `access_runtime.rs`의 역방향 인계 소스 검증을 `Operation::Read`와 작업 소유 worktree 경계로 통일했습니다.
-
-## [v0.6.10] - 2026-12-17
-
-### 수정
-- 승인 확인 카운트다운을 제거하여 위험 확인 후 확인 버튼이 즉시 활성화됩니다.
-
-## [v0.6.9] - 2026-12-17
-
-### 수정
-- 영구 권한(샌드박스 / 전체)의 입력 확인을 제거하고 체크만으로 시작 가능.
-- 두 등급 모두 영구 권한 추가. 취소할 때까지 만료되지 않습니다.
 
 ## [v0.6.6] - 2026-12-15
 

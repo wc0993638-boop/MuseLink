@@ -18,6 +18,7 @@ use super::model::{
 
 const SPACES_FILE: &str = "spaces.json";
 const IDEMPOTENCY_FILE: &str = "idempotency-index.json";
+const PENDING_REVOCATIONS_FILE: &str = "pending-revocations.json";
 const TASKS_DIR: &str = "tasks";
 const WORKTREES_DIR: &str = "worktrees";
 const HANDOFF_SUBDIR: &str = "handoff";
@@ -44,6 +45,30 @@ struct IdempotencyFile {
     entries: HashMap<String, IdempotencyEntry>,
 }
 
+/// 持久化待补偿撤销记录：当令牌撤销/停用/收回权限/轮换因个别任务文件占用而未能完成取消落盘时，
+/// 按精确 `task_id` 记录撤销意图，跨重启与解锁后可精确重载并补偿取消，不误伤轮换后的新任务。
+/// 当任务在启动阶段漏载且撤销瞬间仍被独占占用、暂时未知其归属令牌时，`verify_token_match = true`，
+/// 解锁重载后会先核对真实 `record.token_id` 与本记录 `token_id`（空串表示全局撤销）是否匹配。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PendingTaskRevocation {
+    pub task_id: String,
+    pub token_id: String,
+    pub reason: String,
+    pub event_kind: String,
+    #[serde(default)]
+    pub verify_token_match: bool,
+    /// 仅针对令牌轮换场景：记录触发撤销时的最新令牌代次，仅取消 `token_rotation_epoch < max_rotation_epoch`
+    /// 的轮换前遗留任务，避免任何边界时序误伤轮换后新建任务。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rotation_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PendingRevocationsFile {
+    version: u32,
+    entries: Vec<PendingTaskRevocation>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TaskStore {
     root: PathBuf,
@@ -67,6 +92,17 @@ impl TaskStore {
     pub(crate) fn save_cursor(&self, cursor: u64) -> Result<(), String> {
         self.ensure_base_dirs()?;
         atomic_write_json(&self.root.join("cursor.json"), &cursor)
+    }
+
+    pub(crate) fn load_short_code_seq(&self) -> u64 {
+        fs::read(self.root.join("short-code-seq.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(0)
+    }
+    pub(crate) fn save_short_code_seq(&self, seq: u64) -> Result<(), String> {
+        self.ensure_base_dirs()?;
+        atomic_write_json(&self.root.join("short-code-seq.json"), &seq)
     }
 
     pub(crate) fn worktree_path_for(&self, task_id: &str) -> PathBuf {
@@ -348,6 +384,92 @@ impl TaskStore {
         atomic_write_json(&self.root.join(SPACES_FILE), &payload)
     }
 
+    /// 严格区分账本文件不存在（`Ok(Vec::new())`）与暂不可读/格式损坏（`Err(_)`），
+    /// 绝不把读取或解析失败静默折叠为空集合，避免后续写入覆盖磁盘既有待补偿记录。
+    pub(crate) fn load_pending_revocations(&self) -> Result<Vec<PendingTaskRevocation>, String> {
+        let path = self.root.join(PENDING_REVOCATIONS_FILE);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        };
+        serde_json::from_str::<PendingRevocationsFile>(&raw)
+            .map(|f| f.entries)
+            .map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    }
+
+    pub(crate) fn save_pending_revocations(
+        &self,
+        entries: &[PendingTaskRevocation],
+    ) -> Result<(), String> {
+        self.ensure_base_dirs()?;
+        let payload = PendingRevocationsFile {
+            version: 1,
+            entries: entries.to_vec(),
+        };
+        atomic_write_json(&self.root.join(PENDING_REVOCATIONS_FILE), &payload)
+    }
+
+    /// 列出磁盘 `tasks/` 目录下的所有任务目录 ID（不读取 `meta.json`），
+    /// 用于在撤销或对账时发现启动阶段因独占占用而未能加载进内存的任务。
+    pub(crate) fn list_disk_task_ids(&self) -> Result<Vec<String>, String> {
+        let tasks_dir = self.root.join(TASKS_DIR);
+        let read_dir = match fs::read_dir(&tasks_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "failed to list task directories in {}: {e}",
+                    tasks_dir.display()
+                ));
+            }
+        };
+        let mut ids = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "failed to read task directory entry in {}: {e}",
+                    tasks_dir.display()
+                )
+            })?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && !name.is_empty()
+                && !name.starts_with('.')
+            {
+                ids.push(name.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// 精确读取单个任务的 `meta.json`（及可选 `git-baseline.json`），严格区分：
+    /// - `Ok(None)`：任务文件已不存在（可安全移除待补偿记录）；
+    /// - `Err(_)`：文件被独占占用、权限错误或内容损坏（绝不可视为“无残留”）。
+    pub(crate) fn load_single_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(TaskRecord, Option<GitBaseline>)>, String> {
+        let dir = self.task_dir(task_id);
+        let meta_path = dir.join("meta.json");
+        let raw = match fs::read_to_string(&meta_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("failed to read {}: {e}", meta_path.display())),
+        };
+        let record = serde_json::from_str::<TaskRecord>(&raw)
+            .map_err(|e| format!("failed to parse {}: {e}", meta_path.display()))?;
+        let baseline_path = dir.join("git-baseline.json");
+        let baseline = fs::read_to_string(&baseline_path)
+            .ok()
+            .and_then(|b_raw| serde_json::from_str::<GitBaseline>(&b_raw).ok());
+        Ok(Some((record, baseline)))
+    }
+
     fn load_idempotency(&self) -> HashMap<String, IdempotencyEntry> {
         let path = self.root.join(IDEMPOTENCY_FILE);
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -410,6 +532,7 @@ impl TaskStore {
         atomic_write_json(&dir.join("result.json"), result)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn append_event(&self, task_id: &str, event: &TaskEvent) -> Result<(), String> {
         let dir = self.task_dir(task_id);
         fs::create_dir_all(&dir).map_err(|e| format!("failed to create task dir: {e}"))?;
@@ -423,6 +546,61 @@ impl TaskStore {
         writeln!(file, "{line}").map_err(|e| format!("failed to append events.jsonl: {e}"))
     }
 
+    pub(crate) fn append_events_rollbackable(
+        &self,
+        task_id: &str,
+        events: &[TaskEvent],
+    ) -> Result<Option<EventsUndo>, String> {
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let dir = self.task_dir(task_id);
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create task dir: {e}"))?;
+        let mut buf = String::new();
+        for event in events {
+            let line = serde_json::to_string(event)
+                .map_err(|e| format!("failed to serialize task event: {e}"))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        let path = dir.join("events.jsonl");
+        let existed = path.exists();
+        let orig_len = if existed {
+            fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("failed to open events.jsonl: {e}"))?;
+        if let Err(e) = file.write_all(buf.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            EventsUndo {
+                path,
+                existed,
+                orig_len,
+            }
+            .rollback();
+            return Err(format!("failed to append events.jsonl: {e}"));
+        }
+        Ok(Some(EventsUndo {
+            path,
+            existed,
+            orig_len,
+        }))
+    }
+
+    pub(crate) fn remove_uncommitted_task_dir(&self, task_id: &str) {
+        let dir = self.task_dir(task_id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) fn remove_task_aux_file(&self, task_id: &str, file_name: &str) {
+        let _ = fs::remove_file(self.task_dir(task_id).join(file_name));
+    }
+
     pub(crate) fn read_events(&self, task_id: &str) -> Vec<TaskEvent> {
         let path = self.task_dir(task_id).join("events.jsonl");
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -431,6 +609,25 @@ impl TaskStore {
         raw.lines()
             .filter_map(|line| serde_json::from_str::<TaskEvent>(line).ok())
             .collect()
+    }
+}
+
+pub(crate) struct EventsUndo {
+    path: PathBuf,
+    existed: bool,
+    orig_len: u64,
+}
+
+impl EventsUndo {
+    pub(crate) fn rollback(self) {
+        if self.existed {
+            if let Ok(file) = OpenOptions::new().write(true).open(&self.path) {
+                let _ = file.set_len(self.orig_len);
+                let _ = file.sync_all();
+            }
+        } else {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

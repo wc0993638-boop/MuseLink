@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, type Context, type ReactNode } from "react";
 import { english, japanese, korean } from "@/lib/messages";
 
 export type Language = "zh-CN" | "en" | "ja" | "ko";
@@ -18,7 +18,15 @@ export function detectBrowserLanguage(): Language {
   return "en";
 }
 
-const LanguageContext = createContext<Language>("en");
+// Persist Context identity across Vite HMR module reloads (e.g. when messages.ts updates)
+// so already-mounted providers and hot-reloaded consumers never split across two contexts.
+const LANGUAGE_CONTEXT_KEY = Symbol.for("muselink.languageContext");
+type GlobalWithLanguageContext = typeof globalThis & {
+  [LANGUAGE_CONTEXT_KEY]?: Context<Language>;
+};
+const LanguageContext: Context<Language> =
+  (globalThis as GlobalWithLanguageContext)[LANGUAGE_CONTEXT_KEY] ??
+  ((globalThis as GlobalWithLanguageContext)[LANGUAGE_CONTEXT_KEY] = createContext<Language>("en"));
 const catalogs: Record<Exclude<Language, "zh-CN">, Record<Message, string>> = { en: english, ja: japanese, ko: korean };
 const diagnosticPatterns = [
   [/^读取连接器状态失败：([\s\S]+)$/, "读取连接器状态失败：{0}"],
@@ -66,6 +74,9 @@ const diagnosticPatterns = [
   [/^approved for delivery to Muse$/, "已同意发送给 Muse"],
   [/^released to local MCP inbox$/, "已放行至本机 Agent 任务队列"],
   [/^denied by user$/, "已被用户拒绝"],
+  [/^task state or assignee changed; review the latest status and confirm again$/, "任务状态或执行者已变化，请核对最新状态后再确认"],
+  [/^task escalated to user; requires manual desktop confirmation to resume$/, "此任务已转人工介入，请在桌面端手动确认后恢复"],
+  [/^handoff counter reached maximum limit; create a follow-up task instead$/, "交接次数已达上限，请新建后续任务继续"],
 ] as const satisfies readonly (readonly [RegExp, Message])[];
 
 export function LanguageProvider({ language, children }: { language: Language; children: ReactNode }) {
@@ -96,7 +107,7 @@ function canonicalDiagnosticKey(message: string): Message | null {
 export function useLanguage() {
   const language = useContext(LanguageContext);
   const t = useCallback<Translate>((message, ...values) => {
-    const pattern = language === "zh-CN" ? message : catalogs[language][message];
+    const pattern = language === "zh-CN" ? message : (catalogs[language][message] ?? message);
     return values.length ? pattern.replace(/\{(\d+)\}/g, (placeholder, index) => String(values[Number(index)] ?? placeholder)) : pattern;
   }, [language]);
 

@@ -43,7 +43,7 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 
 ## 核心亮点
 
-- **本机 Agent 协作（Beta）**：Muse 通过本地受控待领箱与仅限本机回环的 MCP 把任务派给你电脑上已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等），桌面/IDE 里的 Agent 主动认领（或由本机 CLI 一键托管启动）并在隔离 Git Worktree 中执行；支持交互式 DAG 依赖画布与级联熔断、方案确认与追问互动、中途换 Agent 接手、最高 10 MiB 图片/文件双向交接；完成后以客观 Diff 与 Git 证据回交审查，反向交接在你批准前对 Muse 严格不可见。Worker 身份为客户端自报、未经验证，界面中明确标注。
+- **本机 Agent 协作（Beta）**：Muse 通过本地受控待领箱与仅限本机回环的 MCP 把任务派给你电脑上已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等），桌面/IDE 里的 Agent 主动认领（或由本机 CLI 一键托管启动）并在隔离 Git Worktree 中执行；支持交互式 DAG 依赖画布与级联熔断、方案确认与追问互动、中途换 Agent 接手、最高 10 MiB 图片/文件双向交接；完成后以客观 Diff 与 Git 证据回交审查，反向交接在你批准前对 Muse 严格不可见；Worker 身份由本机客户端自报、未经验证，验收以独立采集的 Git 证据为准。
 
 - **跨网远程直连，按暴露面选入口**：无需公网固定 IP 或端口映射，提供三种加密 HTTPS 入口——Tailscale Funnel（默认，公网可达，靠令牌鉴权）、Tailscale Serve（仅 Tailnet 内网，入口不出公网）与自有域名 Cloudflare 命名隧道（公网可达，靠令牌鉴权）。不想把入口暴露到公网，就选 Serve，入口只在自己的 Tailnet 里。两种 Tailscale 入口互不误开：Serve 模式不会接管已开启的公网 Funnel，Funnel 模式也不会把已有的 Serve 配置自动升成公网。
 - **多设备按名调度**：同时部署在家用台式机、办公笔记本、Mac 与 Linux 主机上；每台设备独立命名、独立连接器，在 Muse 中按设备名精准点名不串台，支持在线改名与回执同步。
@@ -151,7 +151,7 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 3. 生成 Muse 专用令牌并准备好所选连接方式：Funnel 按指引授权公网入口，Serve 需确认运行 Muse 的云电脑已加入同一 Tailnet，Cloudflare 在「连接」页配置域名与命名隧道；随后开启连接并验证入口。
 4. 保存这台电脑的设备名称，再把接入说明发给 Muse。确认 Muse 使用该名称创建或更新连接器，把专用令牌粘贴到 Muse 发来的安全卡片。
 5. 在授权范围内挑一份无敏感内容的文件试读，核对 Muse 返回的内容。
-6. **（可选）接入本机编程 Agent 协作**：点击左侧栏底部的「连接 Agent」，复制配置或 CLI 命令将本机 Claude Code、Codex、Antigravity 或 Cursor 接入 `127.0.0.1` 本地 MCP；之后在 Muse 中直接派发任务，在「协作」页确认放行、审阅 Git Diff 并安全合并回主目录。
+6. **（可选）接入本机编程 Agent 协作**：点击左侧栏底部的「连接 Agent」，复制配置或 CLI 命令将本机支持 MCP 的 Agent（如 Claude Code、Codex、Antigravity、Cursor 等）接入 `127.0.0.1` 本地 MCP（Claude Code、Codex 与 Antigravity `agy` 支持自动托管拉起与「自定义路径」验证，VS Code / Cursor 插件版 Claude Code 亦可自动检出）；之后在 Muse 中直接派发任务，在「协作」页确认放行、审阅 Git Diff 并安全合并回主目录。
 
 接入多台电脑时，每台电脑使用不同的设备名称、独立的连接器和专用令牌。请在 Muse 中点名要访问的设备，例如「在笔记本上找 `hello.txt`」。在「连接」页可以修改设备名称。已接入的设备改名后，复制改名说明并粘贴给 Muse。收到 Muse 的回执后，待更新状态会自动清除。也可以在 Muse 确认新名称后，回到「连接」页手动确认。
 
@@ -163,9 +163,10 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 
 ## 权限与连接边界
 
-- **本机 Agent 协作与回环 MCP 隔离（Beta）**：本地 MCP 服务严格仅绑定 `127.0.0.1` 并采用独立 `mcp_` 令牌，不经公网隧道暴露；仅授予 `agent_tasks` 权限且具备可读写本地根目录的 Muse 令牌可派发协作任务。代码修改默认隔离在受管 Git Worktree 独立副本中，已验收副本合并回原分支前会复核敏感路径并严格保护原项目主目录未提交改动；Worker 身份由本机客户端自报且未经验证（界面明确标注），验收以 MuseLink 独立采集的 Git 证据为准；反向交接（Agent → Muse）在经你本机或远程审批确认前对 Muse 严格不可见，本地只读源校验允许已授权目录与任务自有工作树/交接目录（排除 `.git`、凭证与 `record.json`），严格拦截路径穿越与越权访问；跨设备远程审批台（`/approval`）已与远程命令开关解耦，可独立用于审批协作任务与反向交接。
+- **本机 Agent 协作与回环 MCP 隔离（Beta）**：本地 MCP 服务严格仅绑定 `127.0.0.1` 并采用独立 `mcp_` 令牌，不经公网隧道暴露；仅授予 `agent_tasks` 权限且具备可读写本地根目录的 Muse 令牌可派发协作任务。代码修改默认隔离在受管 Git Worktree 独立副本中，已验收副本合并回原分支前会复核敏感路径并严格保护原项目主目录未提交改动；Worker 身份由本机客户端自报且未经验证（接口字段与悬停提示注明），验收以 MuseLink 独立采集的 Git 证据为准；反向交接（Agent → Muse）在经你本机或远程审批确认前对 Muse 严格不可见，本地只读源校验允许已授权目录与任务自有工作树/交接目录（排除 `.git`、凭证与 `record.json`），严格拦截路径穿越与越权访问；跨设备远程审批台（`/approval`）已与远程命令开关解耦，可独立用于审批协作任务与反向交接。
 
 - **文件与敏感路径保护**：Muse 的操作受已保存的授权范围和当前系统账户权限约束。目录选择按文件系统目录对象去重，大小写敏感卷上同名异大小写的目录可分别授权。默认排除凭证私钥目录、含令牌配置与浏览器凭证库（如 `~/.muse-bridge`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.docker`、`~/.kube`、`~/.azure`、gcloud、`~/.npmrc`、`~/.pypirc`、macOS `~/Library/Keychains` 及 Chrome / Edge / Firefox 凭证容器），并对系统目录、启动项、Shell Profile、`.gitconfig` 与程序自身目录（含 macOS `.app` 包）启用默认写保护；文件读取与原子写入通过已校验的内核句柄完成。Windows 文件夹模式与管理本机磁盘模式均支持授权局域网 SMB/UNC 网络共享目录（映射盘符自动归一化为规范 UNC 路径，仅开放文件读写与按需搜索（同时包含本机与网络目录的混合搜索支持游标翻页并在索引或范围变更时要求重新查询，子目录令牌结果严格隔离），禁止命令执行，不纳入 Everything 持续监控，单根离线时仅该网络目录返回 503 而不阻塞启动或影响本机磁盘；注意 SMB 客户端无法检测共享服务器端的符号链接或阻止共享主机侧并发修改）。
+- **macOS 网络卷**：文件夹模式和本机磁盘模式均支持已挂载的 SMB、NFS、WebDAV 等共享。网络目录仅支持授权范围内的读写和按需搜索，禁止执行命令；卸载后会保留授权，同名本地目录不能继承该授权或用作反向交接来源，在原路径重新挂载共享后即可恢复访问。在「权限」→「添加网络目录」中可直接选择已挂载共享内的文件夹，或输入挂载路径（如 `/Volumes/Share/Design`）；若列表为空，可点「打开访达」按 ⌘K 连接服务器，返回后确认目录并保存。挂载状态来自系统挂载表，不代表服务器此刻必然可读写。
 - **每工作区独立写受限沙箱**：命令执行支持 Windows、Linux 与 macOS 且默认关闭，需在「文件权限」开启并至少授权一个可读写的项目范围后才会向 Muse 公布命令工具（开启后请重新复制接入说明发给 Muse）。Windows 采用 `CreateRestrictedToken(WRITE_RESTRICTED)` + 每工作区 SHA-256 派生 SID + `JobObject` 硬限制，锁定工作区内 `.git/hooks` 与 `.git/config` 不可写并在运行期间以不可继承守卫句柄阻止重命名/删除 `.git` 及 hooks（注意受限令牌仍含 `Everyone`/`RESTRICTED` SID，对二者可写的位置同样可写）；Linux 优先采用 `bubblewrap`（只读根文件系统、仅工作区与隔离临时目录可写、`--unshare-pid --die-with-parent`、锁死 `.git/hooks` 只读并遮蔽 `~/.muse-bridge` / `~/.ssh` 等敏感目录），在未装 `bwrap` 或非特权 userns 受限时自动回退至内核原生 Landlock LSM（Kernel ≥ 5.13）；macOS 基于系统内置 `/usr/bin/sandbox-exec`（Seatbelt）动态生成写受限配置（默认拒绝全盘写入、仅放行当前工作区与单任务临时目录、锁死 `.git/hooks` 与 `.git/config` 不可写并禁止重命名/删除或覆写 `.git`、拦截 `LaunchAgents`/`LaunchDaemons` 写入，并遮蔽 `~/.muse-bridge`、`~/.ssh`、`~/Library/Keychains` 等敏感目录）；Linux 与 macOS 均配合独立进程组（`setsid`/`killpg`）清理整棵子进程树；所有平台均禁止直接对盘符或 `/` 根目录执行、剥离内部与凭证类环境变量、沙箱不可用时严格失败收口（绝不静默降级无沙箱）。
   - 沙箱检测失败时，命令执行会暂停。可在「文件权限」中重新检测，或重启 MuseLink。检测通过后，只有原先开启的命令执行会自动恢复。
 - **三档风险分流、跨设备远程审批与限时免审批**：

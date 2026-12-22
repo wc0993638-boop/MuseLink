@@ -66,6 +66,15 @@ fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
     files
 }
 
+/// 采集指定 Git 工作区当前的脏文件清单（含未跟踪文件）；非 Git 仓库或 git 不可用时返回 `None`。
+pub fn capture_dirty_files(cwd: &Path) -> Option<Vec<String>> {
+    let out = git_cmd(cwd, &["status", "--porcelain=v1", "-uall"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_porcelain_paths(&out.stdout).into_iter().collect())
+}
+
 /// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
 pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     let captured_at = now_iso();
@@ -78,11 +87,7 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     };
     let branch = git_stdout_trimmed(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let base_commit = git_stdout_trimmed(cwd, &["rev-parse", "--short=12", "HEAD"]);
-    let preexisting_dirty_files = git_cmd(cwd, &["status", "--porcelain=v1", "-uall"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_porcelain_paths(&o.stdout).into_iter().collect())
-        .unwrap_or_default();
+    let preexisting_dirty_files = capture_dirty_files(cwd).unwrap_or_default();
 
     GitBaseline {
         git_available: true,
@@ -90,8 +95,49 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
         branch,
         base_commit,
         preexisting_dirty_files,
+        source_preexisting_dirty_files: None,
         captured_at,
     }
+}
+
+/// 校验既有基线是否仍归属于同一工作区仓库且基线提交仍有效，供原地/外部工作区交接复用任务初始基线。
+pub fn baseline_matches_workspace(cwd: &Path, baseline: &GitBaseline) -> bool {
+    if !baseline.git_available {
+        return false;
+    }
+    let Some(repo_root) = git_stdout_trimmed(cwd, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    if baseline.repo_root.as_deref() != Some(repo_root.as_str()) {
+        return false;
+    }
+    if let Some(base) = baseline.base_commit.as_deref() {
+        let rev = format!("{base}^{{commit}}");
+        if git_stdout_trimmed(cwd, &["rev-parse", "--verify", "--end-of-options", &rev]).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// 同目录接力解析基线：
+/// - 若原基线仓库与基线提交均仍有效，直接沿用；
+/// - 若同一仓库发生历史改写（如 amend/rebase 导致旧 `base_commit` 失效），刷新 `base_commit`/`branch`
+///   但保留任务启动时的 `preexisting_dirty_files`，避免把前任 Agent 未提交改动误归类为“任务前已有脏文件”。
+pub fn resolve_handoff_baseline(cwd: &Path, original: Option<&GitBaseline>) -> GitBaseline {
+    if let Some(orig) = original {
+        if baseline_matches_workspace(cwd, orig) {
+            return orig.clone();
+        }
+        if orig.git_available {
+            let mut fresh = capture_baseline(cwd);
+            if fresh.git_available && fresh.repo_root == orig.repo_root {
+                fresh.preexisting_dirty_files = orig.preexisting_dirty_files.clone();
+            }
+            return fresh;
+        }
+    }
+    capture_baseline(cwd)
 }
 
 /// 在受控目录创建独立 Git Worktree；若原 `source_cwd` 是仓库子目录，则保持相同的子目录相对路径。
@@ -242,9 +288,18 @@ pub fn collect_git_evidence(
 
     let branch = git_stdout_trimmed(effective_cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let head_commit = git_stdout_trimmed(effective_cwd, &["rev-parse", "--short=12", "HEAD"]);
-    let current_dirty = git_cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
+    let status_out = git_cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
         .ok()
-        .filter(|o| o.status.success())
+        .filter(|o| o.status.success());
+    let mut collection_complete = status_out.is_some();
+    // 已有基线提交的仓库（或 HEAD 损坏且无法解析符号引用时），rev-parse HEAD 失败视为采集不完整。
+    if head_commit.is_none()
+        && (baseline.base_commit.is_some()
+            || git_stdout_trimmed(effective_cwd, &["symbolic-ref", "-q", "HEAD"]).is_none())
+    {
+        collection_complete = false;
+    }
+    let current_dirty = status_out
         .map(|o| parse_porcelain_paths(&o.stdout))
         .unwrap_or_default();
 
@@ -270,6 +325,8 @@ pub fn collect_git_evidence(
                     });
                 }
             }
+        } else {
+            collection_complete = false;
         }
         if let Ok(names_out) = git_cmd(effective_cwd, &["diff", "--name-only", &range])
             && names_out.status.success()
@@ -280,14 +337,30 @@ pub fn collect_git_evidence(
                     committed_files.insert(p);
                 }
             }
+        } else {
+            collection_complete = false;
         }
-        if let Some(stat) = git_stdout_trimmed(effective_cwd, &["diff", "--stat", &range]) {
-            diff_stat_parts.push(stat);
+        if let Ok(stat_out) = git_cmd(effective_cwd, &["diff", "--stat", &range])
+            && stat_out.status.success()
+        {
+            let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
+            if !stat.is_empty() {
+                diff_stat_parts.push(stat);
+            }
+        } else {
+            collection_complete = false;
         }
     }
 
-    if let Some(wt_stat) = git_stdout_trimmed(effective_cwd, &["diff", "--stat"]) {
-        diff_stat_parts.push(format!("(uncommitted)\n{wt_stat}"));
+    if let Ok(wt_out) = git_cmd(effective_cwd, &["diff", "--stat"])
+        && wt_out.status.success()
+    {
+        let wt_stat = String::from_utf8_lossy(&wt_out.stdout).trim().to_owned();
+        if !wt_stat.is_empty() {
+            diff_stat_parts.push(format!("(uncommitted)\n{wt_stat}"));
+        }
+    } else {
+        collection_complete = false;
     }
 
     // Separate task changes from preexisting dirty files.
@@ -340,6 +413,37 @@ pub fn collect_git_evidence(
         out_of_scope_paths_touched,
         diff_stat: diff_stat_parts.join("\n"),
         drift_warnings,
+        collection_complete,
+    }
+}
+
+/// 托管隔离副本模式纵深防线：比对主仓库当前脏文件与任务创建副本时的初始快照，
+/// 若主仓库在任务执行期间被意外写入（如外部 Agent 绕过隔离副本直接写回原目录），立即追加漂移警告。
+pub fn check_managed_source_repo_drift(
+    evidence: &mut GitEvidence,
+    source_cwd: &Path,
+    baseline: &GitBaseline,
+) {
+    if evidence.workspace_mode != WorkspaceMode::ManagedWorktree {
+        return;
+    }
+    let Some(ref preexisting) = baseline.source_preexisting_dirty_files else {
+        return;
+    };
+    let Some(current_dirty) = capture_dirty_files(source_cwd) else {
+        return;
+    };
+    let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
+    let unexpected: Vec<String> = current_dirty
+        .into_iter()
+        .filter(|p| !pre_set.contains(p.as_str()))
+        .collect();
+    if !unexpected.is_empty() {
+        evidence.drift_warnings.push(format!(
+            "Primary repository modified outside isolated worktree ({}): {}",
+            unexpected.len(),
+            unexpected.join(", ")
+        ));
     }
 }
 

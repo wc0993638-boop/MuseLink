@@ -159,7 +159,7 @@ impl AgentTaskRuntime {
     }
 
     fn handoff_receipt(&self, t: &TaskRecord) -> Value {
-        json!({"task_id":t.task_id,"space_id":t.space_id,"status":t.status,
+        json!({"task_id":t.task_id,"short_code":t.short_code,"space_id":t.space_id,"status":t.status,
             "target_token_id":t.token_id,"target_label":t.token_label,
             "handoff_dir":self.store.handoff_dir(&t.task_id),
             "handoff_files":t.latest_result.as_ref().map(|r|&r.handoff_files),"created_at":t.created_at})
@@ -245,15 +245,7 @@ impl AgentTaskRuntime {
             if !st.enabled {
                 return Err(TaskError::Disabled);
             }
-            if st
-                .tasks
-                .values()
-                .filter(|t| t.direction == TaskDirection::AgentToMuse && t.status.is_active())
-                .count()
-                >= st.max_inbox_handoffs
-            {
-                return Err(TaskError::Busy("too many pending Muse handoffs; acknowledge or archive existing handoffs first".into()));
-            }
+            st.ensure_active_capacity_for(0, 1)?;
             st.validate_dependencies(&id, &target.token_id, &spec.depends_on)?;
             if spec.parent_task_id.as_ref().is_some_and(|p| {
                 !st.tasks
@@ -263,9 +255,10 @@ impl AgentTaskRuntime {
                 return Err(TaskError::Invalid("unknown parent task".into()));
             }
             if spec.space.as_ref().is_some_and(|name| {
-                st.spaces.iter().any(|s| {
-                    s.archived && (s.space_id == *name || s.name.eq_ignore_ascii_case(name))
-                })
+                let lower = name.to_lowercase();
+                st.spaces
+                    .iter()
+                    .any(|s| s.archived && (s.space_id == *name || s.name.to_lowercase() == lower))
             }) {
                 return Err(TaskError::Conflict("space is archived".into()));
             }
@@ -300,6 +293,7 @@ impl AgentTaskRuntime {
                 TaskError::Internal(e)
             }
         })?;
+        let target_rotation_epoch = self.access.token_rotation_epoch(&target.token_id);
         let mut st = self.current_state();
         validate(&st)?;
         let direction = TaskDirection::AgentToMuse;
@@ -310,7 +304,7 @@ impl AgentTaskRuntime {
         } else {
             (AgentTaskStatus::AwaitingApproval, None)
         };
-        let space_id = self.resolve_or_create_space_locked(&mut st, &spec);
+        let space_id = self.resolve_or_create_space_locked(&mut st, &spec)?;
         let now = now_iso();
         let result = TaskResult {
             task_id: id.clone(),
@@ -324,6 +318,9 @@ impl AgentTaskRuntime {
             handoff_files,
             verification_runs: vec![],
             checklist: vec![],
+            failed_attempts: vec![],
+            unverified: vec![],
+            side_effects: vec![],
             summary,
             summary_truncated: false,
             full_log_rel_path: None,
@@ -331,13 +328,23 @@ impl AgentTaskRuntime {
             submitted_at: now.clone(),
         };
         let actor = format!("worker:{}", worker.worker_id);
+        let short_code = st.allocate_short_code();
         let mut task = TaskRecord {
             previous_attempt: None,
+            short_code,
+            failed_attempts: vec![],
+            failed_attempts_dropped: 0,
+            side_effects: vec![],
+            side_effects_dropped: 0,
+            irreversible_side_effects_dropped: 0,
+            handoff_count: 0,
+            max_handoffs: DEFAULT_MAX_HANDOFFS,
             host_restarted_stale: false,
             task_id: id.clone(),
             space_id,
             token_id: target.token_id.clone(),
             token_label: target.label.clone(),
+            token_rotation_epoch: target_rotation_epoch,
             direction,
             from: Some(TaskEndpoint::agent(Some(&worker))),
             to: Some(TaskEndpoint::Muse {

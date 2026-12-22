@@ -76,6 +76,42 @@ export function needsUserAttention(
   return ATTENTION_STATUSES.has(status) || (hostRestartedStale && !isTerminal(status));
 }
 
+export function formatTaskShortCode(shortCode?: string | null): string | null {
+  const trimmed = shortCode?.trim();
+  if (!trimmed) return null;
+  const match = /^T-(\d+)$/i.exec(trimmed);
+  return match ? `#${match[1]}` : trimmed;
+}
+
+/** 当前任务是否可能仍有独立窗口中运行的外部 Agent（已结束任务或 MuseLink 托管进程除外） */
+export function mayHaveActiveExternalAgent(
+  task: Pick<TaskDetailView, "status">,
+  managedCliActive: boolean,
+): boolean {
+  if (managedCliActive) return false;
+  return (
+    task.status === "claimed" ||
+    task.status === "planning" ||
+    task.status === "awaiting_plan_review" ||
+    task.status === "running" ||
+    task.status === "needs_input" ||
+    task.status === "awaiting_review"
+  );
+}
+
+/** 识别可能仍在独立窗口运行的外部 Agent 名称（未上报则返回 null） */
+export function getExternalAgentLabel(
+  task: Pick<TaskDetailView, "worker" | "previous_attempt">,
+): string | null {
+  const raw =
+    task.worker?.worker_name?.trim() ||
+    task.worker?.worker_kind?.trim() ||
+    task.previous_attempt?.worker?.worker_name?.trim() ||
+    task.previous_attempt?.worker?.worker_kind?.trim() ||
+    "";
+  return raw || null;
+}
+
 export function formatEndpointLabel(
   t: Translate,
   endpoint: TaskEndpoint | undefined,
@@ -178,6 +214,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("要求返工修改");
     case "escalated_to_user":
       return t("达到返工上限，转人工处理");
+    case "handoff_limit_reached":
+      return t("达到交接次数上限，转人工处理");
     case "cancelled":
       return t("已取消");
     case "expired":
@@ -196,10 +234,13 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("已移动任务空间");
     case "archived":
       return t("已归档任务");
+    case "restored":
+      return t("已还原任务");
     case "space_restored":
       return t("已恢复任务空间");
     case "worker_released":
     case "claim_released":
+    case "claim_requeued":
     case "requeued":
       return t("已释放认领，重新入队");
     case "worker_update":
@@ -232,7 +273,7 @@ export function formatEventKind(t: Translate, kind: string): string {
 
 export function formatEventActor(t: Translate, actor: string): string {
   if (actor === "desktop:local" || actor.startsWith("user:")) return t("你");
-  if (actor.startsWith("remote:")) return t("远程审批台");
+  if (actor.startsWith("remote:") || actor.startsWith("remote_web:")) return t("远程审批台");
   if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
   if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
   if (actor.startsWith("system:")) return t("系统");
@@ -253,6 +294,7 @@ export function formatEventDetail(
       return t("未能完成");
     case "workspace_mode=ManagedWorktree":
       return t("独立副本");
+    case "workspace_mode=Inplace":
     case "workspace_mode=InPlace":
       return t("原目录修改");
     case "workspace_mode=ExternalWorktree":
@@ -265,8 +307,13 @@ export function formatEventDetail(
       return t("超过确认时限，已自动过期");
     case "awaiting local or remote approval before delivery to Muse":
       return t("等待本地或远程确认后送达 Muse");
-    default:
+    default: {
+      const handoffLimit = /^max handoffs \((\d+)\) reached; escalated to user$/i.exec(trimmed);
+      if (handoffLimit) {
+        return t("任务已达到最大交接次数上限（{0} 次），已暂停自动转手，请确认是否继续或人工介入。", handoffLimit[1]);
+      }
       return diagnostic(detail);
+    }
   }
 }
 
@@ -286,14 +333,26 @@ export function buildAgentPickupPrompt(
   spaceLabel: string,
 ): string {
   const isResume = Boolean(task.previous_attempt);
+  const worktreePreserved = Boolean(task.previous_attempt?.worktree_preserved);
+  const hasNotes =
+    Boolean(task.failed_attempts && task.failed_attempts.length > 0) ||
+    Boolean(task.side_effects && task.side_effects.length > 0);
+  const displayCode = formatTaskShortCode(task.short_code);
+  const codePrefix = displayCode ? `${displayCode} ` : "";
   const cwdHint = task.effective_cwd || task.source_cwd;
   if (language === "en") {
     return [
-      `Please claim and complete MuseLink task \`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
+      `Please claim and complete MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
       `- Space: ${spaceLabel}`,
       cwdHint ? `- Working directory: ${cwdHint}` : null,
       isResume
-        ? "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. Inspect `previous_attempt` and existing changes after calling `muselink_claim_task` before continuing."
+        ? worktreePreserved
+          ? hasNotes
+            ? "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and existing changes before continuing."
+            : "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. Inspect `previous_attempt` and existing changes after calling `muselink_claim_task` before continuing."
+          : hasNotes
+            ? "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and verify the actual working directory and existing changes before continuing."
+            : "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt` and verify the actual working directory and existing changes before continuing."
         : "- Call `muselink_claim_task` directly with this `task_id`, follow `require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
     ]
       .filter(Boolean)
@@ -301,11 +360,17 @@ export function buildAgentPickupPrompt(
   }
   if (language === "ja") {
     return [
-      `\`muselink\` MCP サーバー経由で MuseLink タスク \`${task.task_id}\`（「${task.spec.title}」）を受注して進めてください。`,
+      `\`muselink\` MCP サーバー経由で MuseLink タスク ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」）を受注して進めてください。`,
       `- スペース: ${spaceLabel}`,
       cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
       isResume
-        ? "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt` と既存変更を確認してから続行してください。"
+        ? worktreePreserved
+          ? hasNotes
+            ? "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects` と既存変更を確認してから続行してください。"
+            : "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt` と既存変更を確認してから続行してください。"
+          : hasNotes
+            ? "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects`、および実際の作業ディレクトリと既存変更を確認してから続行してください。"
+            : "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt` と実際の作業ディレクトリ・既存変更を確認してから続行してください。"
         : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
     ]
       .filter(Boolean)
@@ -313,22 +378,34 @@ export function buildAgentPickupPrompt(
   }
   if (language === "ko") {
     return [
-      `\`muselink\` MCP 서버를 통해 MuseLink 작업 \`${task.task_id}\`("${task.spec.title}")을 수락하고 진행해 주세요.`,
+      `\`muselink\` MCP 서버를 통해 MuseLink 작업 ${codePrefix}\`${task.task_id}\`("${task.spec.title}")을 수락하고 진행해 주세요.`,
       `- 스페이스: ${spaceLabel}`,
       cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
       isResume
-        ? "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+        ? worktreePreserved
+          ? hasNotes
+            ? "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+            : "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+          : hasNotes
+            ? "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
+            : "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
         : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
     ]
       .filter(Boolean)
       .join("\n");
   }
   return [
-    `请通过 \`muselink\` MCP 接取并完成 MuseLink 任务 \`${task.task_id}\`（「${task.spec.title}」）。`,
+    `请通过 \`muselink\` MCP 接取并完成 MuseLink 任务 ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」）。`,
     `- 所属空间：${spaceLabel}`,
     cwdHint ? `- 目标目录：${cwdHint}` : null,
     isResume
-      ? "- 说明：这是前任会话交棒的任务，已保留原有独立副本与半成品改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息与现有变更再继续完成。"
+      ? worktreePreserved
+        ? hasNotes
+          ? "- 说明：这是前任会话交接的任务，已保留原有独立副本与未完成改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息与现有变更再继续完成。"
+          : "- 说明：这是前任会话交接的任务，已保留原有独立副本与未完成改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息与现有变更再继续完成。"
+        : hasNotes
+          ? "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
+          : "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
       : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
   ]
     .filter(Boolean)
@@ -677,4 +754,22 @@ export function trashCopy(t: Translate, platform?: string | null) {
       ? t("移至系统废纸篓可随时找回；批量清空会自动跳过含未合并改动的任务。")
       : t("移至系统回收站可随时找回；批量清空会自动跳过含未合并改动的任务。"),
   };
+}
+
+/** 逆向交接确认发送后，生成可粘贴到 Muse 对话中的提醒，让 Muse 去读取并交回结果 */
+export function buildMuseHandoffNotice(language: Language, task: TaskDetailView): string {
+  const id = task.task_id;
+  const title = task.spec.title.replace(/\s+/g, " ").trim() || id;
+  const displayCode = formatTaskShortCode(task.short_code);
+  const codeSegment = displayCode ? ` ${displayCode}` : "";
+  if (language === "en") {
+    return `A reverse handoff${codeSegment} "${title}" (task_id: ${id}) has arrived in MuseLink. Read it with GET /agent/v1/agent-tasks/${id}, do the work, and return the result with POST /agent/v1/agent-tasks/${id}/muse-result.`;
+  }
+  if (language === "ja") {
+    return `MuseLink に逆引き継ぎ${codeSegment}「${title}」（task_id: ${id}）が届いています。GET /agent/v1/agent-tasks/${id} で本文を読んで対応し、終わったら POST /agent/v1/agent-tasks/${id}/muse-result で結果を返してください。`;
+  }
+  if (language === "ko") {
+    return `MuseLink에 역방향 인계${codeSegment} 「${title}」(task_id: ${id})가 도착했습니다. GET /agent/v1/agent-tasks/${id}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/${id}/muse-result로 결과를 돌려주세요.`;
+  }
+  return `MuseLink 收到了反向交接${codeSegment}「${title}」（task_id: ${id}）。请用 GET /agent/v1/agent-tasks/${id} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/${id}/muse-result 交回结果。`;
 }

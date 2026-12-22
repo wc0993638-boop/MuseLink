@@ -14,8 +14,10 @@ use crate::core::{
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
         AutoStartError, CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot,
-        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS, diagnose_unclaimed_zero_exit,
-        probe_custom_cli_executable, protected_cli_write_paths, validate_custom_cli_path,
+        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS,
+        diagnose_claimed_stalled_zero_exit, diagnose_unclaimed_zero_exit,
+        probe_custom_cli_executable, protected_cli_write_paths,
+        protected_cli_write_paths_with_detected, validate_custom_cli_path,
     },
     config::BridgeConfig,
     exec_runtime::{
@@ -264,6 +266,7 @@ pub struct ServiceController {
     connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
     cli_path_save_lock: Mutex<()>,
+    auto_dispatch_lock: std::sync::Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -451,6 +454,33 @@ impl ServiceController {
             "공유 폴더를 선택하세요",
         );
         access.attach_runtime_logs(logs.clone());
+        match agent_tasks.reconcile_revoked_tokens() {
+            Ok(0) => {}
+            Ok(count) => {
+                logs.runtime_entry(
+                    "info",
+                    &msgf(
+                        "启动对账已清理 {} 条失效令牌遗留的活跃协作任务",
+                        "Startup reconciliation cancelled {} active collaboration task(s) from revoked or disabled tokens",
+                        "起動時の整合チェックにより、無効化されたトークンに残っていたアクティブな連携タスク {} 件をキャンセルしました",
+                        "시작 정합성 점검에서 비활성화되거나 취소된 토큰에 남아 있던 활성 협업 작업 {}건을 취소했습니다",
+                        &[&count],
+                    ),
+                );
+            }
+            Err(err) => {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "启动对账清理失效令牌的活跃协作任务失败：{}",
+                        "Startup reconciliation could not finish cancelling active tasks for revoked tokens: {}",
+                        "起動時の整合チェックで無効化トークンのアクティブタスクをキャンセルできませんでした: {}",
+                        "시작 정합성 점검에서 취소된 토큰의 활성 작업을 정리하지 못했습니다: {}",
+                        &[&err],
+                    ),
+                );
+            }
+        }
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
         access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
         if let Some(err) = setup_error
@@ -532,6 +562,7 @@ impl ServiceController {
             connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
             cli_path_save_lock: Mutex::new(()),
+            auto_dispatch_lock: std::sync::Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -567,7 +598,12 @@ impl ServiceController {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
                     ctrl.reconcile_terminal_cli_runs();
-                    ctrl.schedule_auto_cli_dispatch();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.schedule_auto_cli_dispatch();
+                        })
+                        .await;
+                    });
                 }
             }));
         }
@@ -576,7 +612,10 @@ impl ServiceController {
             controller.cli_runner.set_on_finished(Arc::new(move || {
                 if let Some(ctrl) = weak_cli.upgrade() {
                     tauri::async_runtime::spawn(async move {
-                        ctrl.schedule_auto_cli_dispatch();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.schedule_auto_cli_dispatch();
+                        })
+                        .await;
                     });
                 }
             }));
@@ -588,11 +627,47 @@ impl ServiceController {
                     let ctrl = weak_check.upgrade()?;
                     if ctrl.agent_tasks.is_task_still_queued(task_id) {
                         Some(diagnose_unclaimed_zero_exit(tool, output_tail))
+                    } else if ctrl.agent_tasks.is_task_claimed_without_submission(task_id) {
+                        diagnose_claimed_stalled_zero_exit(tool, output_tail)
                     } else {
                         None
                     }
                 },
             ));
+        }
+        {
+            let weak_unclaimed = Arc::downgrade(&controller);
+            controller
+                .cli_runner
+                .set_unclaimed_check(Arc::new(move |task_id| {
+                    weak_unclaimed
+                        .upgrade()
+                        .is_some_and(|ctrl| ctrl.agent_tasks.is_task_still_queued(task_id))
+                }));
+        }
+        {
+            let weak_secret = Arc::downgrade(&controller);
+            controller
+                .cli_runner
+                .set_secret_protector(Arc::new(move |secret| {
+                    if let Some(ctrl) = weak_secret.upgrade() {
+                        ctrl.api.audit().protect_secret(secret);
+                        ctrl.logs.protect_secret(secret);
+                    }
+                }));
+        }
+        // Pre-warm local CLI detection off the startup critical path and fold any detected
+        // editor plugin binaries into AccessRuntime dynamic write protection once ready.
+        {
+            let weak_warm = Arc::downgrade(&controller);
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(ctrl) = weak_warm.upgrade() {
+                        let _ = ctrl.refresh_local_cli_tools();
+                    }
+                })
+                .await;
+            });
         }
         {
             let weak = Arc::downgrade(&controller);
@@ -882,14 +957,42 @@ impl ServiceController {
         let enabled = update.enabled;
         let allows_rw = update.scopes.read && update.scopes.write;
         let allows_agent_tasks = update.scopes.agent_tasks;
-        let view = tokio::task::spawn_blocking(move || {
+        let (view, task_cleanup_err) = tokio::task::spawn_blocking(move || {
+            let was_ineligible = access.token_task_revocation_reason(&token_id).is_some();
+            if enabled
+                && allows_rw
+                && allows_agent_tasks
+                && (was_ineligible || agent_tasks.has_pending_revocations_for(&token_id))
+            {
+                if let Err(err) = agent_tasks.reconcile_revoked_token(&token_id) {
+                    logs.runtime_entry(
+                        "warning",
+                        &msgf(
+                            "恢复 Muse 令牌权限前清理遗留活跃任务失败：{}",
+                            "Could not finish cancelling leftover active tasks before re-enabling the Muse token: {}",
+                            "Muse トークンの権限を再有効化する前に残留アクティブタスクをキャンセルできませんでした: {}",
+                            "Muse 토큰 권한을 다시 활성화하기 전에 남아 있는 활성 작업을 취소하지 못했습니다: {}",
+                            &[&err],
+                        ),
+                    );
+                    return Err(msg(
+                        "该令牌此前停用或收回权限时尚有活跃任务未完成取消落盘，请解除任务文件占用后重试",
+                        "Leftover active tasks from an earlier disable or scope revocation could not be saved as cancelled; release any file lock and retry before re-enabling",
+                        "以前の無効化または権限回収時に未保存のまま残ったアクティブタスクをキャンセルできませんでした。ファイルのロックを解除してから再試行してください",
+                        "이전 비활성화 또는 권한 회수 시 저장되지 못한 활성 작업을 취소하지 못했습니다. 파일 잠금을 해제한 뒤 다시 시도해 주세요",
+                    ));
+                }
+            }
             let tid = token_id.clone();
+            let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let revoke_err_cb = revoke_err.clone();
             let view = access.update_agent_token_and_reconcile(
                 &token_id,
                 update,
                 global_exec,
                 move || {
-                    if !enabled {
+                    let result = if !enabled {
                         exec.abort_token(
                             &tid,
                             &msg(
@@ -899,28 +1002,54 @@ impl ServiceController {
                                 "Muse 토큰이 비활성화되었습니다",
                             ),
                         );
-                        agent_tasks.revoke_token_tasks(&tid, "token disabled");
+                        agent_tasks.revoke_token_tasks(&tid, "token disabled")
                     } else {
-                        if !allows_rw {
-                            agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled");
+                        let res = if !allows_rw {
+                            agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled")
                         } else if !allows_agent_tasks {
-                            agent_tasks.revoke_token_tasks(&tid, "agent_tasks scope disabled");
-                        }
+                            agent_tasks.revoke_token_tasks(&tid, "agent_tasks scope disabled")
+                        } else {
+                            Ok(0)
+                        };
                         exec.reconcile_access();
+                        res
+                    };
+                    if let Err(err) = result {
+                        *revoke_err_cb.lock().unwrap() = Some(err.to_string());
                     }
                 },
             )?;
-            logs.runtime_entry(
-                "info",
-                &msgf(
-                    "已更新 Muse 专用令牌配置（{}）",
-                    "Updated the Muse token configuration ({})",
-                    "Muse トークンの設定を更新しました（{}）",
-                    "Muse 토큰 구성을 업데이트했습니다({})",
-                    &[&view.token_hint],
-                ),
-            );
-            Ok::<AgentTokenView, String>(view)
+            let task_cleanup_err = if let Some(err) = revoke_err.lock().unwrap().take() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "已更新 Muse 专用令牌配置（{}），但取消关联活跃任务落盘失败：{}",
+                        "Updated the Muse token ({}), but failed to persist cancellation of active tasks: {}",
+                        "Muse トークン（{}）を更新しましたが、関連アクティブタスクのキャンセル保存に失敗しました: {}",
+                        "Muse 토큰({})을 업데이트했지만 관련 활성 작업 취소 저장에 실패했습니다: {}",
+                        &[&view.token_hint, &err],
+                    ),
+                );
+                Some(msg(
+                    "令牌权限变更已生效，但部分关联活跃任务取消落盘失败；请解除文件占用后重试或重启 MuseLink",
+                    "The token update took effect, but cancelling some active tasks could not be saved; release any file lock and retry or restart MuseLink",
+                    "トークン権限の変更は反映されましたが、一部の関連アクティブタスクのキャンセル保存に失敗しました。ファイルのロックを解除して再試行するか MuseLink を再起動してください",
+                    "토큰 권한 변경은 적용되었지만 일부 관련 활성 작업의 취소 저장에 실패했습니다. 파일 잠금을 해제하고 다시 시도하거나 MuseLink를 재시작해 주세요",
+                ))
+            } else {
+                logs.runtime_entry(
+                    "info",
+                    &msgf(
+                        "已更新 Muse 专用令牌配置（{}）",
+                        "Updated the Muse token configuration ({})",
+                        "Muse トークンの設定を更新しました（{}）",
+                        "Muse 토큰 구성을 업데이트했습니다({})",
+                        &[&view.token_hint],
+                    ),
+                );
+                None
+            };
+            Ok::<(AgentTokenView, Option<String>), String>((view, task_cleanup_err))
         })
         .await
         .map_err(|_| {
@@ -936,6 +1065,9 @@ impl ServiceController {
         }
         self.reset_agent_public_result();
         self.status.send_modify(|_| {});
+        if let Some(err) = task_cleanup_err {
+            return Err(err);
+        }
         Ok(view)
     }
 
@@ -953,6 +1085,9 @@ impl ServiceController {
         let token_id = id.to_owned();
         let issued = tokio::task::spawn_blocking(move || {
             let tid = token_id.clone();
+            let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let revoke_err_cb = revoke_err.clone();
             let issued = access.rotate_agent_token_and_reconcile(
                 &token_id,
                 global_exec,
@@ -960,7 +1095,7 @@ impl ServiceController {
                     api.audit().protect_secret(secret);
                     logs.protect_secret(secret);
                 },
-                move || {
+                move |new_rotation_epoch| {
                     exec.abort_token(
                         &tid,
                         &msg(
@@ -970,19 +1105,38 @@ impl ServiceController {
                             "Muse 토큰이 교체되었습니다",
                         ),
                     );
-                    agent_tasks.revoke_token_tasks(&tid, "token rotated");
+                    if let Err(err) = agent_tasks.revoke_rotated_token_tasks(
+                        &tid,
+                        new_rotation_epoch,
+                        "token rotated",
+                    ) {
+                        *revoke_err_cb.lock().unwrap() = Some(err.to_string());
+                    }
                 },
             )?;
-            logs.runtime_entry(
-                "info",
-                &msgf(
-                    "已轮换 Muse 专用令牌（新标识：{}），旧令牌立即失效",
-                    "Rotated the Muse token (new ID: {}); the old token is invalid immediately",
-                    "Muse トークンをローテーションしました（新しい ID: {}）。古いトークンは直ちに無効になります",
-                    "Muse 토큰을 교체했습니다(새 ID: {}). 이전 토큰은 즉시 무효화됩니다",
-                    &[&issued.token.token_hint],
-                ),
-            );
+            if let Some(err) = revoke_err.lock().unwrap().take() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "已轮换 Muse 专用令牌（新标识：{}），但取消旧令牌活跃任务落盘失败：{}",
+                        "Rotated the Muse token (new ID: {}), but failed to persist cancellation of previous active tasks: {}",
+                        "Muse トークンをローテーションしました（新しい ID: {}）が、旧トークンのアクティブタスクのキャンセル保存に失敗しました: {}",
+                        "Muse 토큰을 교체했습니다(새 ID: {})만 이전 활성 작업 취소 저장에 실패했습니다: {}",
+                        &[&issued.token.token_hint, &err],
+                    ),
+                );
+            } else {
+                logs.runtime_entry(
+                    "info",
+                    &msgf(
+                        "已轮换 Muse 专用令牌（新标识：{}），旧令牌立即失效",
+                        "Rotated the Muse token (new ID: {}); the old token is invalid immediately",
+                        "Muse トークンをローテーションしました（新しい ID: {}）。古いトークンは直ちに無効になります",
+                        "Muse 토큰을 교체했습니다(새 ID: {}). 이전 토큰은 즉시 무효화됩니다",
+                        &[&issued.token.token_hint],
+                    ),
+                );
+            }
             Ok::<IssuedAgentToken, String>(issued)
         })
         .await
@@ -1007,8 +1161,12 @@ impl ServiceController {
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
         let token_id = id.to_owned();
-        let removed = tokio::task::spawn_blocking(move || {
+        let (removed, retried_cancelled, task_cleanup_err) = tokio::task::spawn_blocking(move || {
             let tid = token_id.clone();
+            let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let revoke_err_cb = revoke_err.clone();
+            let agent_tasks_cb = agent_tasks.clone();
             let removed = access.revoke_agent_token_and_reconcile(&token_id, move || {
                 exec.abort_token(
                     &tid,
@@ -1019,20 +1177,55 @@ impl ServiceController {
                         "Muse 토큰이 취소되었습니다",
                     ),
                 );
-                agent_tasks.revoke_token_tasks(&tid, "token revoked");
+                if let Err(err) = agent_tasks_cb.revoke_token_tasks(&tid, "token revoked") {
+                    *revoke_err_cb.lock().unwrap() = Some(err.to_string());
+                }
             })?;
-            if removed {
+            let mut retried_cancelled = 0usize;
+            if !removed {
+                // Idempotent retry path: token was already removed earlier, still retry
+                // cancelling any leftover active tasks whose persistence previously failed.
+                match agent_tasks.revoke_token_tasks(&token_id, "token revoked") {
+                    Ok(count) => retried_cancelled = count,
+                    Err(err) => *revoke_err.lock().unwrap() = Some(err.to_string()),
+                }
+            }
+            let task_cleanup_err = if let Some(err) = revoke_err.lock().unwrap().take() {
                 logs.runtime_entry(
-                    "info",
-                    &msg(
-                        "已撤销指定的 Muse 专用令牌",
-                        "Revoked the specified Muse token",
-                        "指定された Muse トークンを取り消しました",
-                        "지정한 Muse 토큰을 취소했습니다",
+                    "warning",
+                    &msgf(
+                        "Muse 专用令牌已撤销，但取消关联活跃任务落盘失败：{}",
+                        "The Muse token was revoked, but cancelling its active tasks could not be saved: {}",
+                        "Muse トークンは取り消されましたが、関連アクティブタスクのキャンセル保存に失敗しました: {}",
+                        "Muse 토큰은 취소되었지만 관련 활성 작업 취소 저장에 실패했습니다: {}",
+                        &[&err],
                     ),
                 );
-            }
-            Ok::<bool, String>(removed)
+                Some(msg(
+                    "令牌已撤销，但部分关联活跃任务取消落盘失败；请解除文件占用后重试或重启 MuseLink",
+                    "The token was revoked, but cancelling some active tasks could not be saved; release any file lock and retry or restart MuseLink",
+                    "トークンは取り消されましたが、一部の関連アクティブタスクのキャンセル保存に失敗しました。ファイルのロックを解除して再試行するか MuseLink を再起動してください",
+                    "토큰은 취소되었지만 일부 관련 활성 작업의 취소 저장에 실패했습니다. 파일 잠금을 해제하고 다시 시도하거나 MuseLink를 재시작해 주세요",
+                ))
+            } else {
+                if removed {
+                    logs.runtime_entry(
+                        "info",
+                        &msg(
+                            "已撤销指定的 Muse 专用令牌",
+                            "Revoked the specified Muse token",
+                            "指定された Muse トークンを取り消しました",
+                            "지정한 Muse 토큰을 취소했습니다",
+                        ),
+                    );
+                }
+                None
+            };
+            Ok::<(bool, usize, Option<String>), String>((
+                removed,
+                retried_cancelled,
+                task_cleanup_err,
+            ))
         })
         .await
         .map_err(|_| {
@@ -1043,12 +1236,20 @@ impl ServiceController {
                 "Muse 토큰 취소가 완료되지 않았습니다",
             )
         })??;
-        if !removed {
-            return Ok(());
+        let mut clear_err = None;
+        if removed {
+            self.connection_switch.abort_token(id, "token revoked");
+            clear_err = self.after_tokens_cleared_if_empty().await.err();
+            self.status.send_modify(|_| {});
+        } else if retried_cancelled > 0 {
+            self.status.send_modify(|_| {});
         }
-        self.connection_switch.abort_token(id, "token revoked");
-        self.after_tokens_cleared_if_empty().await?;
-        self.status.send_modify(|_| {});
+        match (clear_err, task_cleanup_err) {
+            (Some(c), Some(t)) => return Err(format!("{c}; {t}")),
+            (Some(c), None) => return Err(c),
+            (None, Some(t)) => return Err(t),
+            (None, None) => {}
+        }
         Ok(())
     }
 
@@ -1058,7 +1259,10 @@ impl ServiceController {
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
-        tokio::task::spawn_blocking(move || {
+        let task_cleanup_err = tokio::task::spawn_blocking(move || {
+            let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let revoke_err_cb = revoke_err.clone();
             access.revoke_all_agent_tokens_and_reconcile(move || {
                 exec.abort_all(&msg(
                     "Muse 专用令牌已全部撤销",
@@ -1066,18 +1270,40 @@ impl ServiceController {
                     "すべての Muse トークンが取り消されました",
                     "모든 Muse 토큰이 취소되었습니다",
                 ));
-                agent_tasks.revoke_all_tasks("all tokens revoked");
+                if let Err(err) = agent_tasks.revoke_all_tasks("all tokens revoked") {
+                    *revoke_err_cb.lock().unwrap() = Some(err.to_string());
+                }
             })?;
-            logs.runtime_entry(
-                "info",
-                &msg(
-                    "已撤销全部 Muse 专用令牌",
-                    "Revoked all Muse tokens",
-                    "すべての Muse トークンを取り消しました",
-                    "모든 Muse 토큰을 취소했습니다",
-                ),
-            );
-            Ok::<(), String>(())
+            let task_cleanup_err = if let Some(err) = revoke_err.lock().unwrap().take() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "已撤销全部 Muse 专用令牌，但取消关联活跃任务落盘失败：{}",
+                        "Revoked all Muse tokens, but cancelling active tasks could not be saved: {}",
+                        "すべての Muse トークンを取り消しましたが、関連アクティブタスクのキャンセル保存に失敗しました: {}",
+                        "모든 Muse 토큰을 취소했지만 관련 활성 작업 취소 저장에 실패했습니다: {}",
+                        &[&err],
+                    ),
+                );
+                Some(msg(
+                    "全部令牌已撤销，但部分关联活跃任务取消落盘失败；请解除文件占用后重试或重启 MuseLink",
+                    "All tokens were revoked, but cancelling some active tasks could not be saved; release any file lock and retry or restart MuseLink",
+                    "すべてのトークンを取り消しましたが、一部の関連アクティブタスクのキャンセル保存に失敗しました。ファイルのロックを解除して再試行するか MuseLink を再起動してください",
+                    "모든 토큰이 취소되었지만 일부 관련 활성 작업의 취소 저장에 실패했습니다. 파일 잠금을 해제하고 다시 시도하거나 MuseLink를 재시작해 주세요",
+                ))
+            } else {
+                logs.runtime_entry(
+                    "info",
+                    &msg(
+                        "已撤销全部 Muse 专用令牌",
+                        "Revoked all Muse tokens",
+                        "すべての Muse トークンを取り消しました",
+                        "모든 Muse 토큰을 취소했습니다",
+                    ),
+                );
+                None
+            };
+            Ok::<Option<String>, String>(task_cleanup_err)
         })
         .await
         .map_err(|_| {
@@ -1089,8 +1315,14 @@ impl ServiceController {
             )
         })??;
         self.connection_switch.abort_pending("tokens revoked");
-        self.after_tokens_cleared_if_empty().await?;
+        let clear_err = self.after_tokens_cleared_if_empty().await.err();
         self.status.send_modify(|_| {});
+        match (clear_err, task_cleanup_err) {
+            (Some(c), Some(t)) => return Err(format!("{c}; {t}")),
+            (Some(c), None) => return Err(c),
+            (None, Some(t)) => return Err(t),
+            (None, None) => {}
+        }
         Ok(())
     }
 
@@ -1378,6 +1610,13 @@ impl ServiceController {
             })
             .await?;
         }
+        let prev_mode = saved.as_ref().map(|p| p.mode);
+        let prev_disks = saved.as_ref().and_then(|p| p.disks.clone());
+        let next_mode = policy.mode;
+        let next_roots_count = policy.roots.len();
+        let next_network_count = policy.network_roots.len();
+        let next_disks = policy.disks.clone();
+
         let access = self.access.clone();
         let exec = self.exec.clone();
         tokio::task::spawn_blocking(move || {
@@ -1393,6 +1632,41 @@ impl ServiceController {
                 "파일 권한 저장이 완료되지 않았습니다",
             )
         })??;
+        let prev_label = match prev_mode {
+            Some(ScopeMode::Full) => "full",
+            Some(ScopeMode::Folders) => "folders",
+            None => "none",
+        };
+        let disk_expanded = next_mode == ScopeMode::Full
+            && prev_mode == Some(ScopeMode::Full)
+            && match (&prev_disks, &next_disks) {
+                (Some(_), None) => true,
+                (Some(old), Some(new)) => new.iter().any(|d| !old.contains(d)),
+                _ => false,
+            };
+        let log_level = if next_mode == ScopeMode::Full
+            && (prev_mode != Some(ScopeMode::Full) || disk_expanded)
+        {
+            "warn"
+        } else {
+            "info"
+        };
+        let log_detail = match next_mode {
+            ScopeMode::Full => {
+                let disks_label = match &next_disks {
+                    None => "all".to_owned(),
+                    Some(list) => list.iter().cloned().collect::<Vec<_>>().join(","),
+                };
+                format!(
+                    "File access scope updated: mode=full (prev={prev_label}), disks={disks_label}, network_folders={next_network_count}"
+                )
+            }
+            ScopeMode::Folders => format!(
+                "File access scope updated: mode=folders (prev={prev_label}), folders={next_roots_count}"
+            ),
+        };
+        self.logs
+            .runtime_event(RuntimeLogCategory::Service, log_level, &log_detail);
         self.reset_agent_public_result();
         if self.initialized.load(Ordering::Relaxed)
             || initialization_files_absent(&self.profile)
@@ -2733,6 +3007,7 @@ impl ServiceController {
         update_notifications_enabled: Option<bool>,
         floating_icon_enabled: Option<bool>,
         floating_name_override: Option<String>,
+        task_notifications_enabled: Option<bool>,
     ) -> Result<(), String> {
         let _operation = self.runtime.lock().await;
         self.update_desktop(|state| {
@@ -2755,6 +3030,9 @@ impl ServiceController {
                 } else {
                     Some(trimmed.chars().take(24).collect())
                 };
+            }
+            if let Some(value) = task_notifications_enabled {
+                state.task_notifications_enabled = value;
             }
             Ok(true)
         })?;
@@ -3126,10 +3404,10 @@ impl ServiceController {
         if auto_run_enabled {
             let Some(chosen) = resolved_tool else {
                 return Err(msg(
-                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
-                    "Neither Claude Code nor Codex CLI was detected on this computer",
-                    "Claude Code または Codex CLI が見つかりませんでした",
-                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                    "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
+                    "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
+                    "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
                 ));
             };
             if let Some(item) = detected.iter().find(|t| t.tool == chosen)
@@ -3189,21 +3467,32 @@ impl ServiceController {
             next.agent_task_cli_paths.remove(&tool);
         }
         let saved_paths = next.agent_task_cli_paths.clone();
-        // Protect the union of old + new custom CLI paths while persisting, then tighten to saved_paths.
-        let mut transition_paths = protected_cli_write_paths(&old_paths);
-        transition_paths.extend(protected_cli_write_paths(&saved_paths));
+        let current_detected = self.cli_runner.detected_tools();
+        // Protect the union of old + new custom CLI paths and detected editor plugins while persisting, then tighten.
+        let mut transition_paths =
+            protected_cli_write_paths_with_detected(&old_paths, &current_detected);
+        transition_paths.extend(protected_cli_write_paths_with_detected(
+            &saved_paths,
+            &current_detected,
+        ));
         self.access.apply_cli_write_protection(transition_paths);
         if let Err(err) = self.profile.save_desktop(&next) {
             self.access
-                .apply_cli_write_protection(protected_cli_write_paths(&old_paths));
+                .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                    &old_paths,
+                    &current_detected,
+                ));
             return Err(err);
         }
         let should_dispatch =
             next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
         *self.desktop.write().unwrap() = next;
+        let tools = self.cli_runner.set_custom_paths(saved_paths.clone());
         self.access
-            .apply_cli_write_protection(protected_cli_write_paths(&saved_paths));
-        let tools = self.cli_runner.set_custom_paths(saved_paths);
+            .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                &saved_paths,
+                &tools,
+            ));
         drop(_save_guard);
         if let Some(custom) = trimmed {
             let detail = match probe_summary {
@@ -3234,7 +3523,14 @@ impl ServiceController {
     }
 
     pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
-        self.cli_runner.refresh_detected_tools()
+        let tools = self.cli_runner.refresh_detected_tools();
+        let saved_paths = self.desktop_state().agent_task_cli_paths;
+        self.access
+            .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                &saved_paths,
+                &tools,
+            ));
+        tools
     }
 
     fn build_cli_pickup_prompt_parts(
@@ -3263,20 +3559,6 @@ impl ServiceController {
         lines.join("\n")
     }
 
-    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
-        let cwd = if !task.effective_cwd.is_empty() {
-            task.effective_cwd.as_str()
-        } else {
-            task.source_cwd.as_str()
-        };
-        Self::build_cli_pickup_prompt_parts(
-            &task.task_id,
-            &task.spec.title,
-            cwd,
-            task.previous_attempt.is_some(),
-        )
-    }
-
     fn launch_cli_for_task(
         &self,
         task: &TaskDetailView,
@@ -3293,16 +3575,27 @@ impl ServiceController {
         if !snap.enabled || !snap.mcp_running {
             return Err("local Agent collaboration service is not running".into());
         }
-        let cwd_raw = if !task.effective_cwd.is_empty() {
-            &task.effective_cwd
-        } else {
-            &task.source_cwd
-        };
-        let cwd = std::path::PathBuf::from(cwd_raw);
-        let prompt = Self::build_cli_pickup_prompt(task);
-        let view =
-            self.cli_runner
-                .start_run(task.task_id.clone(), tool, cwd, prompt, permission_mode)?;
+        let prepared = self
+            .agent_tasks
+            .prepare_managed_worktree_for_cli(&task.task_id)
+            .map_err(|e| e.message().to_owned())?;
+        let cwd = prepared.effective_cwd;
+        let cwd_display = cwd.to_string_lossy();
+        let prompt = Self::build_cli_pickup_prompt_parts(
+            &task.task_id,
+            &task.spec.title,
+            &cwd_display,
+            task.previous_attempt.is_some(),
+        );
+        let run_timeout = Duration::from_secs(task.spec.timeout_sec.clamp(60, 7200));
+        let view = self.cli_runner.start_run_with_timeout(
+            task.task_id.clone(),
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+            run_timeout,
+        )?;
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
             "info",
@@ -3336,10 +3629,10 @@ impl ServiceController {
             })
             .ok_or_else(|| {
                 msg(
-                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
-                    "Neither Claude Code nor Codex CLI was detected on this computer",
-                    "Claude Code または Codex CLI が見つかりませんでした",
-                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                    "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
+                    "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
+                    "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
                 )
             })?;
         self.launch_cli_for_task(&task, chosen, desktop.agent_task_cli_permission_mode)
@@ -3373,21 +3666,34 @@ impl ServiceController {
                 "local Agent collaboration service is not running".into(),
             ));
         }
-        let cwd_display = candidate.cwd.to_string_lossy();
+        self.cli_runner.check_auto_dispatch_eligible(
+            &candidate.task_id,
+            candidate.last_change_seq,
+            MAX_CONCURRENT_AUTO_RUNS,
+            tool,
+        )?;
+        let prepared = self
+            .agent_tasks
+            .prepare_managed_worktree_for_cli(&candidate.task_id)
+            .map_err(|e| AutoStartError::Failed(e.message().to_owned()))?;
+        let cwd = prepared.effective_cwd;
+        let cwd_display = cwd.to_string_lossy();
         let prompt = Self::build_cli_pickup_prompt_parts(
             &candidate.task_id,
             &candidate.title,
             &cwd_display,
             false,
         );
-        let view = self.cli_runner.start_auto_run(
+        let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
+        let view = self.cli_runner.start_auto_run_with_timeout(
             candidate.task_id.clone(),
-            candidate.last_change_seq,
+            prepared.last_change_seq,
             MAX_CONCURRENT_AUTO_RUNS,
             tool,
-            candidate.cwd.clone(),
+            cwd,
             prompt,
             permission_mode,
+            run_timeout,
         )?;
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
@@ -3402,6 +3708,7 @@ impl ServiceController {
     }
 
     fn schedule_auto_cli_dispatch(&self) {
+        let _dispatch_guard = self.auto_dispatch_lock.lock().unwrap();
         if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
             return;
         }
@@ -3544,10 +3851,12 @@ impl ServiceController {
         task_id: &str,
         reason: Option<&str>,
         progress_summary: Option<&str>,
+        expected_change_seq: Option<u64>,
     ) -> Result<TaskDetailView, String> {
-        self.cli_runner.stop_run(task_id);
+        // 先完成参数校验、版本冲突检查与状态流转，确认成功后再停止对应 CLI 运行，
+        // 避免超长备注失败或旧弹窗版本冲突时误发取消信号。
         self.agent_tasks
-            .requeue_task_with_progress(
+            .requeue_task_with_progress_checked(
                 task_id,
                 "desktop:local",
                 reason
@@ -3555,8 +3864,10 @@ impl ServiceController {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("handed off by user to another agent"),
                 progress_summary.map(str::trim).filter(|s| !s.is_empty()),
+                expected_change_seq,
             )
             .map_err(|e| e.message().to_owned())?;
+        self.cli_runner.stop_run(task_id);
         self.status.send_modify(|_| {});
         self.get_agent_task(task_id)
             .ok_or_else(|| "task not found".to_owned())
@@ -4366,6 +4677,10 @@ impl ServiceController {
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let tid = token_id.to_owned();
+        let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let revoke_err_cb = revoke_err.clone();
+        let agent_tasks_cb = agent_tasks.clone();
         let changed = self
             .access
             .disable_agent_token_and_reconcile(token_id, move || {
@@ -4378,11 +4693,35 @@ impl ServiceController {
                         "Muse 전용 토큰이 원격 승인 콘솔에서 긴급 비활성화되었습니다",
                     ),
                 );
-                agent_tasks.revoke_token_tasks(&tid, "emergency disabled by remote approval");
+                if let Err(err) =
+                    agent_tasks_cb.revoke_token_tasks(&tid, "emergency disabled by remote approval")
+                {
+                    *revoke_err_cb.lock().unwrap() = Some(err.to_string());
+                }
             })?;
+        if changed.is_none() {
+            if let Err(err) =
+                agent_tasks.revoke_token_tasks(token_id, "emergency disabled by remote approval")
+            {
+                *revoke_err.lock().unwrap() = Some(err.to_string());
+            }
+        }
+        if let Some(err) = revoke_err.lock().unwrap().take() {
+            self.logs.runtime_entry(
+                "warning",
+                &msgf(
+                    "远程审批台（{}）已紧急停用令牌，但取消关联活跃任务落盘失败：{}",
+                    "Remote approval ({}) emergency-disabled the token, but cancelling active tasks could not be saved: {}",
+                    "リモート承認コンソール（{}）がトークンを緊急無効化しましたが、関連アクティブタスクのキャンセル保存に失敗しました: {}",
+                    "원격 승인 콘솔({})이 토큰을 긴급 비활성화했지만 관련 활성 작업 취소 저장에 실패했습니다: {}",
+                    &[&actor, &err],
+                ),
+            );
+        }
         if let Some(label) = changed {
             self.connection_switch
                 .abort_token(token_id, "token disabled");
+            self.reset_agent_public_result();
             self.logs.runtime_entry(
                 "warning",
                 &msgf(
@@ -4409,7 +4748,21 @@ impl ServiceController {
             let _ = self.stop_locked(&mut runtime).await;
         }
         let access = self.access.clone();
+        let agent_tasks = self.agent_tasks.clone();
+        let logs = self.logs.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = agent_tasks.flush_pending_revocations() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "关闭服务前未能保存待补偿撤销账本，将在下次启动时继续对账：{}",
+                        "Could not save pending task revocations before shutdown; reconciliation will retry on next startup: {}",
+                        "サービス終了前に未処理のタスク取り消し記録を保存できませんでした。次回起動時に再度整合します: {}",
+                        "서비스 종료 전에 보류 중인 작업 취소 기록을 저장하지 못했습니다. 다음 시작 시 다시 정합합니다: {}",
+                        &[&err],
+                    ),
+                );
+            }
             access.clear_pending_secrets();
             access.flush_token_metadata();
             access.shutdown_index();
@@ -4433,7 +4786,24 @@ impl ServiceController {
             }
         }
         let access = self.access.clone();
-        let _ = tokio::task::spawn_blocking(move || access.suspend_index_for_update()).await;
+        let agent_tasks = self.agent_tasks.clone();
+        let logs = self.logs.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = agent_tasks.flush_pending_revocations() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "更新暂停前未能保存待补偿撤销账本，将在下次启动时继续对账：{}",
+                        "Could not save pending task revocations before suspending for update; reconciliation will retry on next startup: {}",
+                        "アップデート一時停止前に未処理のタスク取り消し記録を保存できませんでした。次回起動時に再度整合します: {}",
+                        "업데이트 일시 중지 전에 보류 중인 작업 취소 기록을 저장하지 못했습니다. 다음 시작 시 다시 정합합니다: {}",
+                        &[&err],
+                    ),
+                );
+            }
+            access.suspend_index_for_update();
+        })
+        .await;
         Ok(())
     }
     pub async fn resume_after_update_failure(&self) {
@@ -10637,6 +11007,1700 @@ mod tests {
 
         controller.shutdown().await;
         drop(controller);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn token_revocation_failure_reconciles_on_retry_restart_and_reenable() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use crate::core::agent_tasks::{AgentTaskStatus, model::MuseResultOutcome};
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        use serde_json::json;
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.agent_tasks.set_enabled(true);
+        controller
+            .agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+        let full_scopes = AgentTokenScopes {
+            search: true,
+            read: true,
+            write: true,
+            exec: false,
+            agent_tasks: true,
+        };
+        let tok_revoke = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "RevokeTarget".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tok_scope = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "ScopeTarget".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tok_keep = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "Unaffected".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let make_handoff = |ctrl: &ServiceController, token_id: &str, title: &str| {
+            let req = serde_json::from_value(json!({
+                "worker_kind": "test",
+                "worker_id": "local",
+                "target_token_id": token_id,
+                "title": title,
+                "summary": "payload"
+            }))
+            .unwrap();
+            ctrl.agent_tasks.handoff_to_muse(req).unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let rev_await = make_handoff(&controller, &tok_revoke.token.id, "revoke awaiting");
+        let rev_done = make_handoff(&controller, &tok_revoke.token.id, "revoke done");
+        let scope_await = make_handoff(&controller, &tok_scope.token.id, "scope awaiting");
+        let keep_await = make_handoff(&controller, &tok_keep.token.id, "keep awaiting");
+        for id in [&rev_await, &rev_done, &scope_await, &keep_await] {
+            controller
+                .agent_tasks
+                .decide_approval(id, true, "desktop", None)
+                .unwrap();
+        }
+        controller
+            .agent_tasks
+            .submit_muse_result(
+                &tok_revoke.token.id,
+                &rev_done,
+                MuseResultOutcome::Completed,
+                "finished before revoke",
+            )
+            .unwrap();
+
+        // 1) Revoke while meta.json is locked -> token removed, error surfaced; retry after unlock clears it.
+        let rev_meta = profile
+            .home
+            .join("agent-tasks")
+            .join("tasks")
+            .join(&rev_await)
+            .join("meta.json");
+        let rev_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&rev_meta)
+            .unwrap();
+        assert!(
+            controller
+                .revoke_agent_token(&tok_revoke.token.id)
+                .await
+                .is_err()
+        );
+        assert!(
+            controller
+                .access
+                .principal_by_id(&tok_revoke.token.id)
+                .is_none()
+        );
+        drop(rev_lock);
+
+        controller
+            .revoke_agent_token(&tok_revoke.token.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            controller
+                .agent_tasks
+                .get_task_detail(&rev_await)
+                .unwrap()
+                .status,
+            AgentTaskStatus::Cancelled
+        );
+        // Historical MuseAcked result and unrelated token's active handoff remain untouched.
+        assert_eq!(
+            controller
+                .agent_tasks
+                .get_task_detail(&rev_done)
+                .unwrap()
+                .status,
+            AgentTaskStatus::MuseAcked
+        );
+        assert_eq!(
+            controller
+                .agent_tasks
+                .get_task_detail(&keep_await)
+                .unwrap()
+                .status,
+            AgentTaskStatus::AwaitingMuseAck
+        );
+
+        // 2) Revoke agent_tasks scope while locked -> re-enabling while still locked is blocked;
+        //    once unlocked, re-enabling reconciles and cancels the stale task before granting scope again.
+        let scope_meta = profile
+            .home
+            .join("agent-tasks")
+            .join("tasks")
+            .join(&scope_await)
+            .join("meta.json");
+        let scope_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&scope_meta)
+            .unwrap();
+        let mut no_tasks = full_scopes;
+        no_tasks.agent_tasks = false;
+        assert!(
+            controller
+                .update_agent_token(
+                    &tok_scope.token.id,
+                    AgentTokenUpdate {
+                        note: "ScopeTarget".into(),
+                        enabled: true,
+                        scopes: no_tasks,
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                    },
+                )
+                .await
+                .is_err()
+        );
+        // While file is still locked, attempting to re-enable must fail rather than resurrecting the stale task.
+        assert!(
+            controller
+                .update_agent_token(
+                    &tok_scope.token.id,
+                    AgentTokenUpdate {
+                        note: "ScopeTarget".into(),
+                        enabled: true,
+                        scopes: full_scopes,
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                    },
+                )
+                .await
+                .is_err()
+        );
+        drop(scope_lock);
+
+        // Restarting ServiceController automatically reconciles leftover active tasks of disabled-scope tokens.
+        controller.shutdown().await;
+        drop(controller);
+        let restarted = ServiceController::open_inner(profile.clone(), Some(0));
+        restarted.agent_tasks.set_enabled(true);
+        assert_eq!(
+            restarted
+                .agent_tasks
+                .get_task_detail(&scope_await)
+                .unwrap()
+                .status,
+            AgentTaskStatus::Cancelled
+        );
+        assert_eq!(
+            restarted
+                .agent_tasks
+                .get_task_detail(&keep_await)
+                .unwrap()
+                .status,
+            AgentTaskStatus::AwaitingMuseAck
+        );
+        let (_, awaiting, recent) = restarted.agent_tasks.remote_approval_views();
+        assert_eq!(awaiting.len(), 1);
+        assert_eq!(awaiting[0].task_id, keep_await);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].task_id, rev_done);
+
+        restarted.shutdown().await;
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_restart_blocks_reenable_rotation_compensates_old_task_and_keeps_peer_unblocked()
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use crate::core::agent_tasks::AgentTaskStatus;
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        use serde_json::json;
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.agent_tasks.set_enabled(true);
+        controller
+            .agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+        let full_scopes = AgentTokenScopes {
+            search: true,
+            read: true,
+            write: true,
+            exec: false,
+            agent_tasks: true,
+        };
+        let tok_a = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "TokenA".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tok_b = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "TokenB".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tok_rot = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "TokenRot".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let make_handoff = |ctrl: &ServiceController, token_id: &str, title: &str| {
+            let req = serde_json::from_value(json!({
+                "worker_kind": "test",
+                "worker_id": "local",
+                "target_token_id": token_id,
+                "title": title,
+                "summary": "payload"
+            }))
+            .unwrap();
+            let id = ctrl.agent_tasks.handoff_to_muse(req).unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            ctrl.agent_tasks
+                .decide_approval(&id, true, "desktop", None)
+                .unwrap();
+            id
+        };
+
+        let task_a = make_handoff(&controller, &tok_a.token.id, "A locked across restart");
+        let task_rot_old = make_handoff(&controller, &tok_rot.token.id, "Rot old task");
+
+        // 1) Disable token A while task_a/meta.json is locked, keep lock held across restart!
+        let meta_a = profile
+            .home
+            .join("agent-tasks")
+            .join("tasks")
+            .join(&task_a)
+            .join("meta.json");
+        let lock_a = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&meta_a)
+            .unwrap();
+        assert!(
+            controller
+                .update_agent_token(
+                    &tok_a.token.id,
+                    AgentTokenUpdate {
+                        note: "TokenA".into(),
+                        enabled: false,
+                        scopes: full_scopes,
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // 2) Rotate tok_rot while task_rot_old/meta.json is locked; create a brand-new task with the rotated token.
+        let meta_rot_old = profile
+            .home
+            .join("agent-tasks")
+            .join("tasks")
+            .join(&task_rot_old)
+            .join("meta.json");
+        let lock_rot = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&meta_rot_old)
+            .unwrap();
+        let rotated = controller
+            .rotate_agent_token(&tok_rot.token.id)
+            .await
+            .unwrap();
+        assert_eq!(rotated.token.id, tok_rot.token.id);
+        let task_rot_new = make_handoff(&controller, &tok_rot.token.id, "Rot new task");
+
+        // 3) Restart while lock_a is STILL held -> task_a is omitted from initial load_all(),
+        //    yet pending-revocations.json MUST still block re-enabling token A!
+        //    Meanwhile, updating peer token B's note MUST NOT be blocked.
+        controller.shutdown().await;
+        drop(controller);
+
+        let restarted_locked = ServiceController::open_inner(profile.clone(), Some(0));
+        restarted_locked.agent_tasks.set_enabled(true);
+        assert!(
+            restarted_locked
+                .update_agent_token(
+                    &tok_a.token.id,
+                    AgentTokenUpdate {
+                        note: "TokenA".into(),
+                        enabled: true,
+                        scopes: full_scopes,
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                    },
+                )
+                .await
+                .is_err(),
+            "re-enabling token A while task_a is still locked across restart must be rejected"
+        );
+        restarted_locked
+            .update_agent_token(
+                &tok_b.token.id,
+                AgentTokenUpdate {
+                    note: "TokenB-Renamed".into(),
+                    enabled: true,
+                    scopes: full_scopes,
+                    roots: None,
+                    agent_task_inbox_mode: Default::default(),
+                },
+            )
+            .await
+            .expect("peer token B note update must not be blocked by token A's locked task");
+
+        // 4) Release lock_a and lock_rot, then re-enable token A directly (without needing another restart first).
+        //    Token A's leftover task_a must be reloaded & cancelled before re-enabling succeeds!
+        drop(lock_a);
+        drop(lock_rot);
+        restarted_locked
+            .update_agent_token(
+                &tok_a.token.id,
+                AgentTokenUpdate {
+                    note: "TokenA".into(),
+                    enabled: true,
+                    scopes: full_scopes,
+                    roots: None,
+                    agent_task_inbox_mode: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted_locked
+                .agent_tasks
+                .get_task_detail(&task_a)
+                .unwrap()
+                .status,
+            AgentTaskStatus::Cancelled
+        );
+
+        // 5) Final restart: task_a stays Cancelled (never resurrects), task_rot_old is precisely cancelled
+        //    via pending-revocations.json, while task_rot_new created after rotation stays AwaitingMuseAck!
+        restarted_locked.shutdown().await;
+        drop(restarted_locked);
+
+        let final_ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        final_ctrl.agent_tasks.set_enabled(true);
+        assert_eq!(
+            final_ctrl
+                .agent_tasks
+                .get_task_detail(&task_a)
+                .unwrap()
+                .status,
+            AgentTaskStatus::Cancelled
+        );
+        assert_eq!(
+            final_ctrl
+                .agent_tasks
+                .get_task_detail(&task_rot_old)
+                .unwrap()
+                .status,
+            AgentTaskStatus::Cancelled
+        );
+        assert_eq!(
+            final_ctrl
+                .agent_tasks
+                .get_task_detail(&task_rot_new)
+                .unwrap()
+                .status,
+            AgentTaskStatus::AwaitingMuseAck
+        );
+
+        final_ctrl.shutdown().await;
+        drop(final_ctrl);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn startup_unloaded_tasks_and_unreadable_revocation_ledger_never_lose_cancellations() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use crate::core::agent_tasks::AgentTaskStatus;
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        use serde_json::json;
+
+        let full_scopes = AgentTokenScopes {
+            search: true,
+            read: true,
+            write: true,
+            exec: false,
+            agent_tasks: true,
+        };
+
+        let make_handoff = |ctrl: &ServiceController, token_id: &str, title: &str| {
+            let req = serde_json::from_value(json!({
+                "worker_kind": "test",
+                "worker_id": "local",
+                "target_token_id": token_id,
+                "title": title,
+                "summary": "payload"
+            }))
+            .unwrap();
+            let id = ctrl.agent_tasks.handoff_to_muse(req).unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            ctrl.agent_tasks
+                .decide_approval(&id, true, "desktop", None)
+                .unwrap();
+            id
+        };
+
+        // --- Part 1 (P1-1): Task X is locked during startup (omitted by load_all) BEFORE any token change ---
+        for unlock_before_change in [true, false] {
+            let mut profile = profile();
+            profile.onboarding_qa = true;
+            let work_dir = profile.home.join("files/work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+
+            let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+            ctrl.save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+            let tok = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "UnloadedTarget".into(),
+                    scopes: full_scopes,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let task_x = make_handoff(&ctrl, &tok.token.id, "X unloaded at startup");
+            let task_y = make_handoff(&ctrl, &tok.token.id, "Y loaded normally");
+            ctrl.shutdown().await;
+            drop(ctrl);
+
+            let meta_x = profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&task_x)
+                .join("meta.json");
+            let mut lock_x = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&meta_x)
+                    .unwrap(),
+            );
+
+            // Restart while X is exclusively locked -> X is not in initial memory state.
+            let restarted = ServiceController::open_inner(profile.clone(), Some(0));
+            restarted.agent_tasks.set_enabled(true);
+            assert!(restarted.agent_tasks.get_task_detail(&task_x).is_none());
+            assert!(restarted.agent_tasks.get_task_detail(&task_y).is_some());
+
+            if unlock_before_change {
+                lock_x.take();
+                // Even though X was missed at startup, disabling the token must discover and cancel both X and Y.
+                restarted
+                    .update_agent_token(
+                        &tok.token.id,
+                        AgentTokenUpdate {
+                            note: "UnloadedTarget".into(),
+                            enabled: false,
+                            scopes: full_scopes,
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    restarted
+                        .agent_tasks
+                        .get_task_detail(&task_x)
+                        .unwrap()
+                        .status,
+                    AgentTaskStatus::Cancelled
+                );
+                assert_eq!(
+                    restarted
+                        .agent_tasks
+                        .get_task_detail(&task_y)
+                        .unwrap()
+                        .status,
+                    AgentTaskStatus::Cancelled
+                );
+            } else {
+                // Keep X locked across disable & re-enable attempt: Y cancels, disable errors, re-enable is blocked!
+                assert!(
+                    restarted
+                        .update_agent_token(
+                            &tok.token.id,
+                            AgentTokenUpdate {
+                                note: "UnloadedTarget".into(),
+                                enabled: false,
+                                scopes: full_scopes,
+                                roots: None,
+                                agent_task_inbox_mode: Default::default(),
+                            },
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    restarted
+                        .agent_tasks
+                        .get_task_detail(&task_y)
+                        .unwrap()
+                        .status,
+                    AgentTaskStatus::Cancelled
+                );
+                assert!(
+                    restarted
+                        .update_agent_token(
+                            &tok.token.id,
+                            AgentTokenUpdate {
+                                note: "UnloadedTarget".into(),
+                                enabled: true,
+                                scopes: full_scopes,
+                                roots: None,
+                                agent_task_inbox_mode: Default::default(),
+                            },
+                        )
+                        .await
+                        .is_err()
+                );
+                // Unlock X, then re-enabling reconciles and cancels X before restoring eligibility.
+                lock_x.take();
+                restarted
+                    .update_agent_token(
+                        &tok.token.id,
+                        AgentTokenUpdate {
+                            note: "UnloadedTarget".into(),
+                            enabled: true,
+                            scopes: full_scopes,
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    restarted
+                        .agent_tasks
+                        .get_task_detail(&task_x)
+                        .unwrap()
+                        .status,
+                    AgentTaskStatus::Cancelled
+                );
+            }
+
+            restarted.shutdown().await;
+            drop(restarted);
+            let _ = std::fs::remove_dir_all(&profile.home);
+        }
+
+        // --- Part 2 (P1-2): Unreadable pending-revocations.json at startup must NOT be overwritten by another token ---
+        {
+            let mut profile = profile();
+            profile.onboarding_qa = true;
+            let work_dir = profile.home.join("files/work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+
+            let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+            ctrl.save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+            let tok_a = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "TokenA".into(),
+                    scopes: full_scopes,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let tok_b = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "TokenB".into(),
+                    scopes: full_scopes,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let task_x = make_handoff(&ctrl, &tok_a.token.id, "A rotated old");
+            let task_y = make_handoff(&ctrl, &tok_b.token.id, "B disabled old");
+
+            // Rotate A while task_x is locked -> pending-revocations.json records task_x.
+            let meta_x = profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&task_x)
+                .join("meta.json");
+            let lock_x = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&meta_x)
+                .unwrap();
+            ctrl.rotate_agent_token(&tok_a.token.id).await.unwrap();
+            let task_a_new = make_handoff(&ctrl, &tok_a.token.id, "A rotated new");
+            drop(lock_x);
+            ctrl.shutdown().await;
+            drop(ctrl);
+
+            // Restart while pending-revocations.json is exclusively locked, then unlock it immediately after startup.
+            let ledger_path = profile
+                .home
+                .join("agent-tasks")
+                .join("pending-revocations.json");
+            let lock_ledger = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&ledger_path)
+                .unwrap();
+            let restarted = ServiceController::open_inner(profile.clone(), Some(0));
+            restarted.agent_tasks.set_enabled(true);
+            drop(lock_ledger);
+
+            // Now lock task_y and disable token B -> recording Y must merge with disk X rather than overwriting X!
+            let meta_y = profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&task_y)
+                .join("meta.json");
+            let lock_y = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&meta_y)
+                .unwrap();
+            assert!(
+                restarted
+                    .update_agent_token(
+                        &tok_b.token.id,
+                        AgentTokenUpdate {
+                            note: "TokenB".into(),
+                            enabled: false,
+                            scopes: full_scopes,
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                        },
+                    )
+                    .await
+                    .is_err()
+            );
+            drop(lock_y);
+
+            // Restart cleanly: BOTH task_x (from A's rotation) and task_y (from B's disable) must cancel,
+            // while task_a_new created after rotation stays AwaitingMuseAck!
+            restarted.shutdown().await;
+            drop(restarted);
+
+            let final_ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+            final_ctrl.agent_tasks.set_enabled(true);
+            assert_eq!(
+                final_ctrl
+                    .agent_tasks
+                    .get_task_detail(&task_x)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::Cancelled
+            );
+            assert_eq!(
+                final_ctrl
+                    .agent_tasks
+                    .get_task_detail(&task_y)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::Cancelled
+            );
+            assert_eq!(
+                final_ctrl
+                    .agent_tasks
+                    .get_task_detail(&task_a_new)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::AwaitingMuseAck
+            );
+
+            // Also verify corrupted ledger fails closed when re-enabling disabled token B.
+            std::fs::write(&ledger_path, b"{not valid json").unwrap();
+            final_ctrl.shutdown().await;
+            drop(final_ctrl);
+
+            let corrupt_ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+            corrupt_ctrl.agent_tasks.set_enabled(true);
+            assert!(
+                corrupt_ctrl
+                    .update_agent_token(
+                        &tok_b.token.id,
+                        AgentTokenUpdate {
+                            note: "TokenB".into(),
+                            enabled: true,
+                            scopes: full_scopes,
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                        },
+                    )
+                    .await
+                    .is_err(),
+                "corrupted pending-revocations.json must block re-enabling a disabled token"
+            );
+
+            corrupt_ctrl.shutdown().await;
+            drop(corrupt_ctrl);
+            let _ = std::fs::remove_dir_all(&profile.home);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rotation_double_lock_survives_restart_and_runtime_ledger_corruption_blocks_reenable() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use crate::core::agent_tasks::AgentTaskStatus;
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        use serde_json::json;
+
+        let full_scopes = AgentTokenScopes {
+            search: true,
+            read: true,
+            write: true,
+            exec: false,
+            agent_tasks: true,
+        };
+
+        let make_handoff = |ctrl: &ServiceController, token_id: &str, title: &str| {
+            let req = serde_json::from_value(json!({
+                "worker_kind": "test",
+                "worker_id": "local",
+                "target_token_id": token_id,
+                "title": title,
+                "summary": "payload"
+            }))
+            .unwrap();
+            let id = ctrl.agent_tasks.handoff_to_muse(req).unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            ctrl.agent_tasks
+                .decide_approval(&id, true, "desktop", None)
+                .unwrap();
+            id
+        };
+
+        // --- Part 1: Simultaneous lock on task_y meta.json + pending-revocations.json during rotation ---
+        // Verify BOTH normal shutdown+restart AND crash (no shutdown) + restart,
+        // and BOTH lock-at-startup and lock-after-load timings.
+        for (lock_at_startup, clean_shutdown) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut profile = profile();
+            profile.onboarding_qa = true;
+            let work_dir = profile.home.join("files/work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+
+            let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+            ctrl.save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+            let tok_a = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "TokenA".into(),
+                    scopes: full_scopes,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let tok_b = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "TokenB".into(),
+                    scopes: full_scopes,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let task_x = make_handoff(&ctrl, &tok_a.token.id, "A old X");
+            let task_y = make_handoff(&ctrl, &tok_b.token.id, "B old Y");
+
+            // Seed pending-revocations.json with (task_x, tok_a).
+            let meta_x = profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&task_x)
+                .join("meta.json");
+            let lock_x = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&meta_x)
+                .unwrap();
+            ctrl.rotate_agent_token(&tok_a.token.id).await.unwrap();
+            drop(lock_x);
+            ctrl.shutdown().await;
+            drop(ctrl);
+
+            let ledger_path = profile
+                .home
+                .join("agent-tasks")
+                .join("pending-revocations.json");
+            let ledger_before = std::fs::read(&ledger_path).unwrap();
+
+            let meta_y = profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&task_y)
+                .join("meta.json");
+
+            let (ctrl2, lock_ledger) = if lock_at_startup {
+                let lock_l = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&ledger_path)
+                    .unwrap();
+                let c = ServiceController::open_inner(profile.clone(), Some(0));
+                c.agent_tasks.set_enabled(true);
+                (c, lock_l)
+            } else {
+                // Keep meta_x locked across startup so X stays in ledger, then release meta_x and lock ledger.
+                let lock_x2 = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&meta_x)
+                    .unwrap();
+                let c = ServiceController::open_inner(profile.clone(), Some(0));
+                c.agent_tasks.set_enabled(true);
+                drop(lock_x2);
+                let lock_l = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&ledger_path)
+                    .unwrap();
+                (c, lock_l)
+            };
+
+            let lock_y = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&meta_y)
+                .unwrap();
+            ctrl2.rotate_agent_token(&tok_b.token.id).await.unwrap();
+            let task_b_new = make_handoff(&ctrl2, &tok_b.token.id, "B new after rotation");
+            drop(lock_y);
+            drop(lock_ledger);
+
+            // Ledger file on disk was never overwritten while locked.
+            assert_eq!(std::fs::read(&ledger_path).unwrap(), ledger_before);
+
+            // Restart directly without calling reconcile manually.
+            if clean_shutdown {
+                ctrl2.shutdown().await;
+            }
+            drop(ctrl2);
+
+            let restarted = ServiceController::open_inner(profile.clone(), Some(0));
+            restarted.agent_tasks.set_enabled(true);
+            assert_eq!(
+                restarted
+                    .agent_tasks
+                    .get_task_detail(&task_x)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::Cancelled
+            );
+            assert_eq!(
+                restarted
+                    .agent_tasks
+                    .get_task_detail(&task_y)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::Cancelled
+            );
+            assert_eq!(
+                restarted
+                    .agent_tasks
+                    .get_task_detail(&task_b_new)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::AwaitingMuseAck
+            );
+            assert_eq!(restarted.agent_tasks.reconcile_revoked_tokens().unwrap(), 0);
+            let y_revoke_events = restarted
+                .agent_tasks
+                .get_task_detail(&task_y)
+                .unwrap()
+                .events
+                .into_iter()
+                .filter(|e| e.kind == "revoked_by_token")
+                .count();
+            assert_eq!(y_revoke_events, 1);
+
+            restarted.shutdown().await;
+            drop(restarted);
+            let _ = std::fs::remove_dir_all(&profile.home);
+        }
+
+        // --- Part 2: Runtime corruption of pending-revocations.json after clean startup ---
+        // Test all 4 revocation modes, both with pending memory entry and without.
+        let modes: [(&str, bool, AgentTokenScopes); 4] = [
+            ("disable", false, full_scopes),
+            (
+                "close_agent_tasks",
+                true,
+                AgentTokenScopes {
+                    agent_tasks: false,
+                    ..full_scopes
+                },
+            ),
+            (
+                "revoke_read",
+                true,
+                AgentTokenScopes {
+                    read: false,
+                    ..full_scopes
+                },
+            ),
+            (
+                "revoke_write",
+                true,
+                AgentTokenScopes {
+                    write: false,
+                    ..full_scopes
+                },
+            ),
+        ];
+
+        for with_pending_entry in [true, false] {
+            for (label, next_enabled, next_scopes) in modes {
+                let mut profile = profile();
+                profile.onboarding_qa = true;
+                let work_dir = profile.home.join("files/work");
+                std::fs::create_dir_all(&work_dir).unwrap();
+
+                let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+                ctrl.save_file_access(AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), work_dir.clone())].into(),
+                    search: GrantScope::Folders,
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                ctrl.agent_tasks.set_enabled(true);
+                ctrl.agent_tasks
+                    .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+                let tok = ctrl
+                    .create_agent_token(AgentTokenDraft {
+                        note: format!("CorruptRuntime-{label}"),
+                        scopes: full_scopes,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let task_id = make_handoff(&ctrl, &tok.token.id, "Runtime corrupt test");
+                let meta_path = profile
+                    .home
+                    .join("agent-tasks")
+                    .join("tasks")
+                    .join(&task_id)
+                    .join("meta.json");
+
+                if with_pending_entry {
+                    let lock = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&meta_path)
+                        .unwrap();
+                    assert!(
+                        ctrl.update_agent_token(
+                            &tok.token.id,
+                            AgentTokenUpdate {
+                                note: format!("CorruptRuntime-{label}"),
+                                enabled: next_enabled,
+                                scopes: next_scopes,
+                                roots: None,
+                                agent_task_inbox_mode: Default::default(),
+                            },
+                        )
+                        .await
+                        .is_err()
+                    );
+                    drop(lock);
+                } else {
+                    ctrl.update_agent_token(
+                        &tok.token.id,
+                        AgentTokenUpdate {
+                            note: format!("CorruptRuntime-{label}"),
+                            enabled: next_enabled,
+                            scopes: next_scopes,
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+
+                // Corrupt pending-revocations.json IN THE SAME RUNNING PROCESS after clean startup.
+                let ledger_path = profile
+                    .home
+                    .join("agent-tasks")
+                    .join("pending-revocations.json");
+                let corrupt_bytes = b"{corrupt-runtime-ledger";
+                std::fs::write(&ledger_path, corrupt_bytes).unwrap();
+
+                // Attempting to re-enable MUST fail closed and leave the corrupted file untouched.
+                assert!(
+                    ctrl.update_agent_token(
+                        &tok.token.id,
+                        AgentTokenUpdate {
+                            note: format!("CorruptRuntime-{label}"),
+                            enabled: true,
+                            scopes: full_scopes,
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                        },
+                    )
+                    .await
+                    .is_err(),
+                    "runtime ledger corruption must block re-enabling ({label}, with_pending={with_pending_entry})"
+                );
+                assert_eq!(std::fs::read(&ledger_path).unwrap(), corrupt_bytes);
+
+                // Repairing the ledger allows re-enable to succeed cleanly.
+                std::fs::write(&ledger_path, br#"{"version":1,"entries":[]}"#).unwrap();
+                ctrl.update_agent_token(
+                    &tok.token.id,
+                    AgentTokenUpdate {
+                        note: format!("CorruptRuntime-{label}"),
+                        enabled: true,
+                        scopes: full_scopes,
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    ctrl.agent_tasks.get_task_detail(&task_id).unwrap().status,
+                    AgentTaskStatus::Cancelled
+                );
+
+                ctrl.shutdown().await;
+                drop(ctrl);
+                let _ = std::fs::remove_dir_all(&profile.home);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn emergency_token_disable_stops_active_managed_cli_and_agy_soft_deny_fails_claimed_task()
+    {
+        use crate::core::agent_tasks::{
+            AgentTaskStatus, AgentTaskSubmitRequest, WorkerIdentity, WorkspaceMode,
+        };
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.agent_tasks.set_enabled(true);
+        ctrl.agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+
+        let full_scopes = AgentTokenScopes {
+            search: true,
+            read: true,
+            write: true,
+            exec: false,
+            agent_tasks: true,
+        };
+        let tok = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "EmergencyCliTest".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let auth_header = format!("Bearer {}", tok.secret);
+        let principal = ctrl
+            .access
+            .authenticate_agent(Some(&auth_header))
+            .expect("valid token");
+
+        // --- Part 1: Emergency disabling the token terminates active managed CLI process tree ---
+        let slow_script = {
+            #[cfg(windows)]
+            {
+                let p = profile.home.join("slow-agy.cmd");
+                std::fs::write(&p, "@echo off\r\nping -n 15 127.0.0.1 >nul\r\n").unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = profile.home.join("slow-agy.sh");
+                std::fs::write(&p, "#!/bin/sh\nsleep 15\n").unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            slow_script.to_string_lossy().into_owned(),
+        );
+        ctrl.cli_runner.set_custom_paths(custom);
+
+        let created = ctrl
+            .agent_tasks
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Emergency kill test".into(),
+                    goal: "Verify token disable kills active CLI".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["Do not touch unrelated files".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(120),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-emergency-cli-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.1.task_id;
+        ctrl.cli_runner
+            .start_run_with_timeout(
+                task_id.clone(),
+                LocalCliTool::Antigravity,
+                work_dir.clone(),
+                "claim".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(120),
+            )
+            .expect("should launch slow agy");
+        assert_eq!(ctrl.cli_runner.active_count(), 1);
+
+        // Emergency disable the token -> task becomes Cancelled -> reconcile stops active CLI run!
+        ctrl.update_agent_token(
+            &tok.token.id,
+            AgentTokenUpdate {
+                note: "EmergencyCliTest".into(),
+                enabled: false,
+                scopes: full_scopes,
+                roots: None,
+                agent_task_inbox_mode: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ctrl.agent_tasks.get_task_detail(&task_id).unwrap().status,
+            AgentTaskStatus::Cancelled
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            ctrl.cli_runner.active_count(),
+            0,
+            "disabling token must terminate active managed CLI process tree"
+        );
+
+        // --- Part 2: Claimed task where agy exits 0 with soft-deny stderr must be marked failed ---
+        ctrl.update_agent_token(
+            &tok.token.id,
+            AgentTokenUpdate {
+                note: "EmergencyCliTest".into(),
+                enabled: true,
+                scopes: full_scopes,
+                roots: None,
+                agent_task_inbox_mode: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let principal2 = ctrl
+            .access
+            .authenticate_agent(Some(&auth_header))
+            .expect("re-enabled token");
+
+        let soft_deny_script = {
+            #[cfg(windows)]
+            {
+                let p = profile.home.join("soft-deny-agy.cmd");
+                std::fs::write(
+                    &p,
+                    "@echo off\r\necho jetski: no output produced - a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied. 1>&2\r\nexit /b 0\r\n",
+                )
+                .unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = profile.home.join("soft-deny-agy.sh");
+                std::fs::write(
+                    &p,
+                    "#!/bin/sh\necho 'jetski: no output produced - a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied.' >&2\nexit 0\n",
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+        let mut custom2 = std::collections::BTreeMap::new();
+        custom2.insert(
+            LocalCliTool::Antigravity,
+            soft_deny_script.to_string_lossy().into_owned(),
+        );
+        ctrl.cli_runner.set_custom_paths(custom2);
+
+        let created2 = ctrl
+            .agent_tasks
+            .submit_task(
+                &principal2,
+                AgentTaskSubmitRequest {
+                    title: "Soft deny detection test".into(),
+                    goal: "Verify claimed soft-deny exit 0 is marked failed".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["Do not touch unrelated files".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(120),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-soft-deny-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id2 = created2.1.task_id;
+        ctrl.agent_tasks
+            .claim_task(
+                &task_id2,
+                WorkerIdentity {
+                    worker_kind: "antigravity".into(),
+                    worker_id: "agy-test-1".into(),
+                    worker_name: Some("Antigravity".into()),
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            ctrl.agent_tasks
+                .is_task_claimed_without_submission(&task_id2)
+        );
+
+        ctrl.cli_runner
+            .start_run_with_timeout(
+                task_id2.clone(),
+                LocalCliTool::Antigravity,
+                work_dir.clone(),
+                "continue".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(60),
+            )
+            .expect("should launch soft-deny script");
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap = ctrl.cli_runner.snapshot(
+            true,
+            Some(LocalCliTool::Antigravity),
+            CliPermissionMode::WorkspaceAuto,
+        );
+        let run = snap
+            .runs
+            .iter()
+            .find(|r| r.task_id == task_id2)
+            .expect("soft-deny run view");
+        assert_eq!(run.state, "failed");
+        assert_eq!(run.exit_code, Some(0));
+        assert!(
+            run.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("permissions.allow"),
+            "expected soft-deny command remediation, got: {:?}",
+            run.error
+        );
+
+        ctrl.shutdown().await;
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn managed_cli_launches_directly_inside_prepared_worktree_cwd() {
+        use crate::core::agent_tasks::{AgentTaskSubmitRequest, WorkspaceMode};
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes};
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // Initialize a real Git repo in work_dir so ManagedWorktree creates an isolated copy.
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work_dir)
+                .args(args)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@muselink.local"]);
+        run_git(&["config", "user.name", "MuseLink Test"]);
+        std::fs::write(work_dir.join("README.md"), "# Demo\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial commit"]);
+
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.set_agent_tasks_enabled(true).await.unwrap();
+        ctrl.agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+
+        let tok = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "WorktreeCwdTest".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: false,
+                    agent_tasks: true,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let auth_header = format!("Bearer {}", tok.secret);
+        let principal = ctrl
+            .access
+            .authenticate_agent(Some(&auth_header))
+            .expect("valid token");
+
+        let recorded_cwd_file = profile.home.join("recorded-cli-cwd.txt");
+        let mock_cli = {
+            #[cfg(windows)]
+            {
+                let p = profile.home.join("record-cwd-claude.cmd");
+                std::fs::write(
+                    &p,
+                    format!(
+                        "@echo off\r\ncd > \"{}\"\r\nexit /b 0\r\n",
+                        recorded_cwd_file.display()
+                    ),
+                )
+                .unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = profile.home.join("record-cwd-claude.sh");
+                std::fs::write(
+                    &p,
+                    format!(
+                        "#!/bin/sh\npwd > \"{}\"\nexit 0\n",
+                        recorded_cwd_file.display()
+                    ),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Claude,
+            mock_cli.to_string_lossy().into_owned(),
+        );
+        ctrl.cli_runner.set_custom_paths(custom);
+
+        let created = ctrl
+            .agent_tasks
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Launch inside worktree test".into(),
+                    goal: "Ensure managed CLI spawns with cwd = isolated worktree".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["cwd is worktree".into()],
+                    out_of_scope: vec!["do not write to primary repo".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(120),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-worktree-cwd-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.1.task_id;
+
+        ctrl.run_agent_task_with_cli(&task_id, Some(LocalCliTool::Claude))
+            .expect("should launch mock claude inside worktree");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(ctrl.cli_runner.active_count(), 0);
+
+        let recorded_raw = std::fs::read_to_string(&recorded_cwd_file)
+            .expect("mock CLI should record its actual cwd");
+        let recorded_path = std::fs::canonicalize(recorded_raw.trim()).unwrap();
+        let source_canonical = std::fs::canonicalize(&work_dir).unwrap();
+        let detail = ctrl.agent_tasks.get_task_detail(&task_id).unwrap();
+        let expected_worktree = std::fs::canonicalize(&detail.effective_cwd).unwrap();
+
+        assert_ne!(
+            recorded_path, source_canonical,
+            "managed CLI must NOT launch inside primary repository"
+        );
+        assert_eq!(
+            recorded_path, expected_worktree,
+            "managed CLI must launch directly inside the pre-prepared isolated worktree"
+        );
+
+        ctrl.shutdown().await;
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn save_file_access_logs_scope_changes_with_warn_for_full_disk() {
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        ctrl.save_file_access_edit(
+            AccessPolicy {
+                mode: ScopeMode::Full,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::AllLocal,
+                read: GrantScope::AllLocal,
+                write: GrantScope::AllLocal,
+                ..Default::default()
+            },
+            Some(FileAccessEdit {
+                expected_mode: Some(ScopeMode::Folders),
+                enable_all_operations: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let entries = ctrl.logs.recent(None, 50).entries;
+        assert!(
+            entries.iter().any(|e| {
+                e.text.contains("\"level\":\"info\"")
+                    && e.text.contains("mode=folders (prev=none), folders=1")
+            }),
+            "expected info runtime log for folder scope save"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.text.contains("\"level\":\"warn\"")
+                    && e.text.contains("mode=full (prev=folders), disks=all")
+            }),
+            "expected warn runtime log for full-disk escalation"
+        );
+
+        ctrl.shutdown().await;
+        drop(ctrl);
         let _ = std::fs::remove_dir_all(&profile.home);
     }
 }

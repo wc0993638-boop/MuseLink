@@ -5,6 +5,7 @@ pub mod core;
 mod float_icon;
 mod legacy;
 mod log_history;
+mod notifications;
 pub mod profile;
 pub mod service;
 mod tray;
@@ -24,7 +25,7 @@ type Services = Arc<ServiceController>;
 
 const APPROVAL_NOTIFICATION_ID: i32 = 2002;
 const SWITCH_NOTIFICATION_ID: i32 = 2003;
-const AGENT_TASK_NOTIFICATION_ID: i32 = 2004;
+const AGENT_TASK_NOTIFICATION_ID: i32 = notifications::AGENT_TASK_NOTIFICATION_ID;
 
 #[cfg(target_os = "macos")]
 fn send_macos_prompt_notification(
@@ -48,25 +49,17 @@ fn send_macos_prompt_notification(
             "승인 대기 중인 명령이 있습니다. 클릭하여 MuseLink에서 확인하세요.",
         )
     };
-    let _ = app
-        .notification()
-        .builder()
-        .id(id)
-        .title(language.product_name())
-        .body(body)
-        .show();
-}
-
-#[cfg(target_os = "macos")]
-fn focus_main_from_notification(app: &tauri::AppHandle) {
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        // 若此前处于全屏 Space，先清除 CanJoinAllSpaces 让 macOS 在激活时自动切回主窗口所在桌面
-        if let Some(window) = handle.get_webview_window("main") {
-            let _ = window.set_visible_on_all_workspaces(false);
-        }
-        let _ = tray::open_main(&handle);
-    });
+    notifications::send(
+        app,
+        notifications::NotificationPayload {
+            id,
+            title: language.product_name().to_owned(),
+            body: body.to_owned(),
+            avatar: notifications::NotificationAvatar::Muse,
+            long_duration: true,
+            action: notifications::NotificationAction::FocusMain,
+        },
+    );
 }
 
 #[tauri::command]
@@ -407,11 +400,17 @@ async fn requeue_agent_task(
     task_id: String,
     reason: Option<String>,
     progress_summary: Option<String>,
+    expected_change_seq: Option<u64>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskDetailView, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.requeue_agent_task(&task_id, reason.as_deref(), progress_summary.as_deref())
+        controller.requeue_agent_task(
+            &task_id,
+            reason.as_deref(),
+            progress_summary.as_deref(),
+            expected_change_seq,
+        )
     })
     .await
     .map_err(|_| "failed to requeue task".to_owned())?
@@ -979,6 +978,7 @@ async fn save_preferences(
     update_notifications_enabled: Option<bool>,
     floating_icon_enabled: Option<bool>,
     floating_name_override: Option<String>,
+    task_notifications_enabled: Option<bool>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
@@ -989,6 +989,7 @@ async fn save_preferences(
             update_notifications_enabled,
             floating_icon_enabled,
             floating_name_override,
+            task_notifications_enabled,
         )
         .await?;
     if floating_icon_enabled.is_some() {
@@ -999,6 +1000,10 @@ async fn save_preferences(
 #[tauri::command]
 async fn set_local_port(port: u16, state: tauri::State<'_, Services>) -> Result<(), String> {
     state.set_local_port(port).await
+}
+#[tauri::command]
+fn take_pending_task_focus() -> Option<notifications::PendingTaskFocus> {
+    notifications::take_pending_task_focus()
 }
 #[tauri::command]
 async fn save_search_backend(
@@ -1036,6 +1041,12 @@ async fn pick_executable(
                 "Claude Code CLI 実行ファイルを選択",
                 "Claude Code CLI 실행 파일 선택",
             ),
+            Some("cli_antigravity") => language.text(
+                "选择 Antigravity（agy）命令行可执行文件",
+                "Choose Antigravity (agy) CLI executable",
+                "Antigravity（agy）CLI 実行ファイルを選択",
+                "Antigravity(agy) CLI 실행 파일 선택",
+            ),
             _ => language.text(
                 "选择外部搜索可执行文件",
                 "Choose external search executable",
@@ -1046,7 +1057,7 @@ async fn pick_executable(
         #[allow(unused_mut)]
         let mut dialog = app.dialog().file().set_title(title);
         #[cfg(windows)]
-        if matches!(kind.as_deref(), Some("cli_codex" | "cli_claude")) {
+        if kind.as_deref().is_some_and(|k| k.starts_with("cli_")) {
             dialog = dialog
                 .add_filter(
                     language.text(
@@ -2978,6 +2989,7 @@ pub fn run() {
             _ => {}
         })
         .setup(move |app| {
+            notifications::init(&startup.profile);
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
             let last_notified_task_id: Arc<std::sync::Mutex<Option<String>>> =
@@ -2996,25 +3008,27 @@ pub fn run() {
                         notif_id,
                         Some(APPROVAL_NOTIFICATION_ID | SWITCH_NOTIFICATION_ID)
                     ) {
-                        #[cfg(target_os = "macos")]
-                        focus_main_from_notification(&handle);
-                        #[cfg(not(target_os = "macos"))]
-                        tray::show_main(&handle);
+                        notifications::dispatch_action(
+                            &handle,
+                            &notifications::NotificationAction::FocusMain,
+                        );
                         return;
                     }
                     if notif_id == Some(AGENT_TASK_NOTIFICATION_ID) {
-                        #[cfg(target_os = "macos")]
-                        focus_main_from_notification(&handle);
-                        #[cfg(not(target_os = "macos"))]
-                        tray::show_main(&handle);
                         let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
-                        if let Some(window) = handle.get_webview_window("main") {
-                            let _ = window.emit("navigate-to-tasks", target_task);
-                        }
+                        notifications::dispatch_action(
+                            &handle,
+                            &notifications::NotificationAction::OpenTasks {
+                                task_id: target_task,
+                            },
+                        );
                         return;
                     }
                     if notif_id == Some(updater::UPDATE_NOTIFICATION_ID) {
-                        updater::open_update_prompt(&handle);
+                        notifications::dispatch_action(
+                            &handle,
+                            &notifications::NotificationAction::OpenUpdatePrompt,
+                        );
                         return;
                     }
                     if performed.action_id() == "tap" {
@@ -3026,21 +3040,23 @@ pub fn run() {
                                 || svc.agent_tasks().attention_counts().1 > 0
                         });
                         if has_prompt {
-                            #[cfg(target_os = "macos")]
-                            focus_main_from_notification(&handle);
-                            #[cfg(not(target_os = "macos"))]
-                            tray::show_main(&handle);
+                            notifications::dispatch_action(
+                                &handle,
+                                &notifications::NotificationAction::FocusMain,
+                            );
                         } else if has_task_prompt {
-                            #[cfg(target_os = "macos")]
-                            focus_main_from_notification(&handle);
-                            #[cfg(not(target_os = "macos"))]
-                            tray::show_main(&handle);
                             let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
-                            if let Some(window) = handle.get_webview_window("main") {
-                                let _ = window.emit("navigate-to-tasks", target_task);
-                            }
+                            notifications::dispatch_action(
+                                &handle,
+                                &notifications::NotificationAction::OpenTasks {
+                                    task_id: target_task,
+                                },
+                            );
                         } else {
-                            updater::open_update_prompt(&handle);
+                            notifications::dispatch_action(
+                                &handle,
+                                &notifications::NotificationAction::OpenUpdatePrompt,
+                            );
                         }
                     }
                 }
@@ -3289,7 +3305,10 @@ pub fn run() {
             {
                 let task_handle = app.handle().clone();
                 let task_ctrl = startup.clone();
+                let transition_task_id = last_notified_task_id.clone();
                 let mut rx = startup.agent_tasks().subscribe();
+                let mut tracker = notifications::TaskNotificationTracker::default();
+                tracker.seed(&startup.list_agent_tasks(None));
                 tauri::async_runtime::spawn(async move {
                     while rx.changed().await.is_ok() {
                         if let Some(window) = task_handle.get_webview_window("main") {
@@ -3298,6 +3317,23 @@ pub fn run() {
                             let _ = window.emit("agent-tasks-changed", *rx.borrow());
                         }
                         tray::refresh(&task_handle);
+                        let desktop = task_ctrl.desktop_state();
+                        let tasks = task_ctrl.list_agent_tasks(None);
+                        let pending = tracker.collect_transitions(desktop.language, &tasks);
+                        if desktop.task_notifications_enabled
+                            && !notifications::is_main_window_focused(&task_handle)
+                        {
+                            for payload in pending {
+                                if let notifications::NotificationAction::OpenTasks {
+                                    task_id: Some(ref id),
+                                } = payload.action
+                                    && let Ok(mut guard) = transition_task_id.lock()
+                                {
+                                    *guard = Some(id.clone());
+                                }
+                                notifications::send(&task_handle, payload);
+                            }
+                        }
                     }
                 });
                 let notify_handle = app.handle().clone();
@@ -3309,24 +3345,15 @@ pub fn run() {
                         if let Ok(mut guard) = notify_task_id.lock() {
                             *guard = Some(approval.task_id.clone());
                         }
-                        let lang = notify_ctrl.desktop_state().language;
-                        let body = format!(
-                            "{}: {}",
-                            lang.text(
-                                "新的 Agent 任务等待入箱审批",
-                                "New Agent task waiting for approval",
-                                "新しいエージェントタスクが承認待ちです",
-                                "새 에이전트 작업이 승인 대기 중입니다",
-                            ),
-                            approval.title
-                        );
-                        let _ = notify_handle
-                            .notification()
-                            .builder()
-                            .id(AGENT_TASK_NOTIFICATION_ID)
-                            .title(lang.product_name())
-                            .body(body)
-                            .show();
+                        let desktop = notify_ctrl.desktop_state();
+                        if !desktop.task_notifications_enabled
+                            || notifications::is_main_window_focused(&notify_handle)
+                        {
+                            return;
+                        }
+                        let payload =
+                            notifications::build_approval_notification(desktop.language, approval);
+                        notifications::send(&notify_handle, payload);
                     }));
             }
             startup.spawn_supervisor();
@@ -3365,6 +3392,7 @@ pub fn run() {
             clear_mcp_clients,
             list_agent_tasks,
             get_agent_task,
+            take_pending_task_focus,
             decide_agent_task_approval,
             reply_agent_task,
             post_agent_task_message,
@@ -3485,7 +3513,7 @@ pub fn run() {
                 || controller.pending_approval_count() > 0
                 || controller.has_pending_connection_switch())
         {
-            focus_main_from_notification(app);
+            notifications::dispatch_action(app, &notifications::NotificationAction::FocusMain);
         }
         if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             if !controller.exiting.swap(true, Ordering::SeqCst) {

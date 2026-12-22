@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { useLanguage, type Language, type Translate } from "@/lib/i18n";
 import { CopyLabel } from "@/components/copy-label";
 import { AgentBrandLogo } from "@/components/tasks/brand-logos";
+import { cliToolMeta } from "@/lib/cli-tools";
 import type { Confirmation } from "@/components/feedback";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -58,7 +59,10 @@ type ClientPreset = "claude" | "codex" | "antigravity" | "cursor" | "generic";
 
 function buildCliAddCommand(preset: ClientPreset, endpoint: string, token: string): string | null {
   if (preset === "claude") {
-    return `claude mcp add --transport http muselink ${endpoint} --header "Authorization: Bearer ${token}"`;
+    return `claude mcp add --scope user --transport http muselink ${endpoint} --header "Authorization: Bearer ${token}"`;
+  }
+  if (preset === "antigravity") {
+    return `agy mcp add --header "Authorization: Bearer ${token}" muselink ${endpoint}`;
   }
   return null;
 }
@@ -280,12 +284,14 @@ export function LocalMcpPage({
   snapshot,
   confirm,
   onManageTokens,
+  onOpenRemoteApproval,
 }: {
   bridge: BridgeModel;
   snapshot: Snapshot;
   confirm: (value: Confirmation) => void;
   onManageTokens?: () => void;
   onOpenTasks?: () => void;
+  onOpenRemoteApproval?: () => void;
 }) {
   const { language, t, diagnostic } = useLanguage();
   const tasksSnap = snapshot.agent_tasks;
@@ -314,32 +320,43 @@ export function LocalMcpPage({
   const [mcpConfig, setMcpConfig] = useState<LocalMcpConfigView | null>(null);
   const [copiedKind, setCopiedKind] = useState<"config" | "brief" | "cli" | null>(null);
   const [customPathsOpen, setCustomPathsOpen] = useState<boolean>(hasBrokenCustomCliPath);
-  const savedClaudePath =
-    detectedCliTools.find((item) => item.tool === "claude")?.custom_path ?? "";
-  const savedCodexPath =
-    detectedCliTools.find((item) => item.tool === "codex")?.custom_path ?? "";
-  const [pathDrafts, setPathDrafts] = useState<Record<LocalCliTool, string>>({
-    claude: savedClaudePath,
-    codex: savedCodexPath,
-  });
-  const prevSavedPathsRef = useRef<Record<LocalCliTool, string>>({
-    claude: savedClaudePath,
-    codex: savedCodexPath,
-  });
+  const savedPathsMap: Partial<Record<LocalCliTool, string>> = {};
+  for (const item of detectedCliTools) {
+    savedPathsMap[item.tool] = item.custom_path ?? "";
+  }
+  const savedPathsKey = detectedCliTools
+    .map((item) => `${item.tool}:${item.custom_path ?? ""}`)
+    .join("|");
+  const [pathDrafts, setPathDrafts] = useState<Partial<Record<LocalCliTool, string>>>(savedPathsMap);
+  const prevSavedPathsRef = useRef<Partial<Record<LocalCliTool, string>>>(savedPathsMap);
   const [savingTool, setSavingTool] = useState<LocalCliTool | null>(null);
   const [pickingTool, setPickingTool] = useState<LocalCliTool | null>(null);
   const [toolErrors, setToolErrors] = useState<Partial<Record<LocalCliTool, string | null>>>({});
 
   useEffect(() => {
     const prev = prevSavedPathsRef.current;
-    if (prev.claude !== savedClaudePath || prev.codex !== savedCodexPath) {
-      setPathDrafts((current) => ({
-        claude: prev.claude !== savedClaudePath ? savedClaudePath : current.claude,
-        codex: prev.codex !== savedCodexPath ? savedCodexPath : current.codex,
-      }));
-      prevSavedPathsRef.current = { claude: savedClaudePath, codex: savedCodexPath };
+    let changed = false;
+    const nextSaved: Partial<Record<LocalCliTool, string>> = {};
+    for (const item of detectedCliTools) {
+      const val = item.custom_path ?? "";
+      nextSaved[item.tool] = val;
+      if ((prev[item.tool] ?? "") !== val) {
+        changed = true;
+      }
     }
-  }, [savedClaudePath, savedCodexPath]);
+    if (changed) {
+      setPathDrafts((current) => {
+        const updated: Partial<Record<LocalCliTool, string>> = { ...current };
+        for (const [toolKey, val] of Object.entries(nextSaved) as [LocalCliTool, string][]) {
+          if ((prev[toolKey] ?? "") !== val) {
+            updated[toolKey] = val;
+          }
+        }
+        return updated;
+      });
+      prevSavedPathsRef.current = nextSaved;
+    }
+  }, [savedPathsKey]);
 
   useEffect(() => {
     if (hasBrokenCustomCliPath) {
@@ -420,7 +437,7 @@ export function LocalMcpPage({
     setPickingTool(tool);
     try {
       const picked = await invoke<string | null>("pick_executable", {
-        kind: tool === "codex" ? "cli_codex" : "cli_claude",
+        kind: cliToolMeta(tool).pickerKind,
       });
       if (picked) {
         setPathDrafts((prev) => ({ ...prev, [tool]: picked }));
@@ -833,6 +850,13 @@ export function LocalMcpPage({
                 <p className="text-caption text-muted-foreground">
                   {t("预览中已隐藏完整密钥，复制时会自动填入完整本地密钥。")}
                 </p>
+                {preset === "antigravity" ? (
+                  <p className="text-caption text-muted-foreground">
+                    {t(
+                      "首次使用 agy 自动执行前，请先在终端运行一次 agy 完成账号登录，并执行上方 CLI 命令绑定本机 MCP（agy CLI 的 MCP 配置可能独立于 Antigravity 桌面端）。",
+                    )}
+                  </p>
+                ) : null}
               </div>
 
               <Separator />
@@ -844,7 +868,19 @@ export function LocalMcpPage({
                       {t("任务确认方式")}
                     </label>
                     <p className="text-xs leading-[18px] text-muted-foreground">
-                      {t("控制 Muse 派发的新任务是否先经本机确认；设为直接接收后，任务将直接进入待接取队列并提醒。")}
+                      {t("控制 Muse 派发的新任务是否先经确认（桌面端或手机远程审批页均可放行）；设为直接接收后将直接进入待接取队列。")}
+                      {inboxMode === "strict_approval" && !snapshot.remote_approval.enabled && onOpenRemoteApproval ? (
+                        <>
+                          {" "}
+                          <button
+                            type="button"
+                            onClick={onOpenRemoteApproval}
+                            className="inline cursor-pointer font-medium text-link-accent hover:underline"
+                          >
+                            {t("开启手机远程审批 →")}
+                          </button>
+                        </>
+                      ) : null}
                     </p>
                   </div>
                   <Select
@@ -928,7 +964,11 @@ export function LocalMcpPage({
                             const statusLabel = item.available
                               ? item.source === "custom"
                                 ? t("可用 · 自定义")
-                                : t("可用")
+                                : item.source === "editor_plugin"
+                                  ? item.source_detail
+                                    ? t("可用 · {0} 插件", item.source_detail)
+                                    : t("可用 · 编辑器插件")
+                                  : t("可用")
                               : item.custom_path_error
                                 ? t("路径不可用")
                                 : t("未安装");
@@ -957,7 +997,7 @@ export function LocalMcpPage({
                           })
                         ) : (
                           <span className="text-muted-foreground">
-                            {t("需先在本机安装 Claude Code 或 Codex 命令行工具，才支持自动拉起执行。")}
+                            {t("需先在本机安装 Claude Code、Codex 或 Antigravity（agy）命令行工具，才支持自动拉起执行。")}
                           </span>
                         )}
                       </div>
@@ -1012,14 +1052,10 @@ export function LocalMcpPage({
                           const isPickingThis = pickingTool === item.tool;
                           const isBusyThis = busy || savingTool !== null || isPickingThis;
                           const inlineError = toolErrors[item.tool] ?? item.custom_path_error ?? null;
-                          const placeholder =
-                            item.tool === "codex"
-                              ? isWindows
-                                ? "D:\\CodexPortable\\app\\resources\\codex.exe"
-                                : "/usr/local/bin/codex"
-                              : isWindows
-                                ? "C:\\Users\\you\\.local\\bin\\claude.exe"
-                                : "/usr/local/bin/claude";
+                          const meta = cliToolMeta(item.tool);
+                          const placeholder = isWindows
+                            ? meta.windowsPlaceholder
+                            : meta.unixPlaceholder;
                           return (
                             <div
                               key={item.tool}
@@ -1037,6 +1073,12 @@ export function LocalMcpPage({
                                   ) : item.source === "custom" ? (
                                     <Badge variant="outline" className="text-[10px]">
                                       {t("自定义路径")}
+                                    </Badge>
+                                  ) : item.source === "editor_plugin" ? (
+                                    <Badge variant="secondary" className="text-[10px]">
+                                      {item.source_detail
+                                        ? t("{0} 插件", item.source_detail)
+                                        : t("编辑器插件")}
                                     </Badge>
                                   ) : item.available ? (
                                     <Badge variant="secondary" className="text-[10px]">
@@ -1112,6 +1154,12 @@ export function LocalMcpPage({
                                 <p className="text-[11px] leading-relaxed text-muted-foreground">
                                   {t("请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。")}
                                 </p>
+                              ) : item.tool === "antigravity" ? (
+                                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                  {t(
+                                    "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。",
+                                  )}
+                                </p>
                               ) : null}
 
                               {inlineError ? (
@@ -1178,7 +1226,10 @@ export function LocalMcpPage({
                             updateCliSettings(autoRunEnabled, autoRunTool, v as CliPermissionMode)
                           }
                         >
-                          <SelectTrigger id="agent-task-cli-permission" className="w-full shrink-0 sm:w-[210px]">
+                          <SelectTrigger
+                            id="agent-task-cli-permission"
+                            className="w-full shrink-0 sm:w-auto sm:min-w-[220px] sm:max-w-[300px]"
+                          >
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>

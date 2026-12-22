@@ -21,3 +21,21 @@ for (const name of ["avatar-idle.mp4", "avatar-working.mp4"]) {
     console.warn(`decode-float-assets: skipped ${name}: ${error.message}`);
   }
 }
+
+// 桌面通知品牌图标以 base64 文本存放，构建前解码到 src-tauri/icons/notifications/。
+import { readdirSync } from "node:fs";
+const notifSource = join(here, "..", "notification-assets");
+const notifTarget = join(here, "..", "src-tauri", "icons", "notifications");
+try {
+  mkdirSync(notifTarget, { recursive: true });
+  for (const file of readdirSync(notifSource)) {
+    if (!file.endsWith(".png.b64")) continue;
+    const encoded = readFileSync(join(notifSource, file), "utf8");
+    const bytes = Buffer.from(encoded.replace(/\s+/g, ""), "base64");
+    if (bytes.length === 0) throw new Error(`empty asset ${file}`);
+    writeFileSync(join(notifTarget, file.slice(0, -4)), bytes);
+  }
+  console.log("decode-float-assets: notification icons decoded");
+} catch (error) {
+  console.warn(`decode-float-assets: notification icons skipped: ${error.message}`);
+}

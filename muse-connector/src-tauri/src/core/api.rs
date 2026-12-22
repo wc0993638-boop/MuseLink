@@ -38,8 +38,8 @@ use super::agent_tasks::{
 };
 use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
 use super::audit::{
-    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT, now_iso,
-    query_agent_logs,
+    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT,
+    RuntimeLogCategory, now_iso, query_agent_logs,
 };
 use super::config::BridgeConfig;
 use super::exec_policy::ExecRequest;
@@ -3137,6 +3137,49 @@ fn reject_read_only(
     }
 }
 
+fn truncate_diag_preview(raw: &str, max_chars: usize) -> String {
+    let mut iter = raw.char_indices();
+    let Some((cut_byte, _)) = iter.nth(max_chars) else {
+        return raw.to_owned();
+    };
+    let dropped = 1 + iter.count();
+    format!("{}...[+{dropped}]", &raw[..cut_byte])
+}
+
+fn log_file_access_denied(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    reason_code: &'static str,
+    operation: Operation,
+    root: &str,
+    relative: &str,
+    token_id: Option<&str>,
+) {
+    let Some(logs) = state.runtime_logs() else {
+        return;
+    };
+    let endpoint = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or(parts.uri.path(), |original| original.0.path());
+    let op_str = match operation {
+        Operation::Search => "search",
+        Operation::Read => "read",
+        Operation::Write => "write",
+    };
+    let has_query = parts.uri.query().is_some_and(|q| !q.is_empty());
+    let root_preview = truncate_diag_preview(root, 128);
+    let path_preview = truncate_diag_preview(relative, 240);
+    let token_part = token_id.unwrap_or("legacy");
+    logs.runtime_event(
+        RuntimeLogCategory::Internal,
+        "warning",
+        &format!(
+            "file access denied (403): endpoint={endpoint} op={op_str} reason={reason_code} has_query={has_query} token={token_part} root={root_preview:?} path={path_preview:?}"
+        ),
+    );
+}
+
 fn resolve_file_request(
     state: &ApiState,
     parts: &axum::http::request::Parts,
@@ -3158,8 +3201,27 @@ fn resolve_file_request(
             });
         match result {
             Err(
-                ERR_NOT_AUTHORIZED | ERR_PROTECTED | ERR_REPARSE | path_guard::ERR_UNKNOWN_ROOT,
+                reason @ (ERR_NOT_AUTHORIZED
+                | ERR_PROTECTED
+                | ERR_REPARSE
+                | path_guard::ERR_UNKNOWN_ROOT),
             ) => {
+                let reason_code = match reason {
+                    ERR_NOT_AUTHORIZED => "not_authorized",
+                    ERR_PROTECTED => "protected_path",
+                    ERR_REPARSE => "reparse_point",
+                    path_guard::ERR_UNKNOWN_ROOT => "unknown_root",
+                    _ => "denied",
+                };
+                log_file_access_denied(
+                    state,
+                    parts,
+                    reason_code,
+                    operation,
+                    root,
+                    relative,
+                    Some(&principal.token_id),
+                );
                 return Err(access_denied(state, parts));
             }
             Err(path_guard::ERR_ROOT_UNAVAILABLE) => {
@@ -3187,6 +3249,15 @@ fn resolve_file_request(
             .as_ref()
             .is_ok_and(|path| !state.permits_target(&path.path, writing))
         {
+            log_file_access_denied(
+                state,
+                parts,
+                "legacy_policy",
+                operation,
+                root,
+                relative,
+                None,
+            );
             return Err(access_denied(state, parts));
         }
         result
@@ -7288,6 +7359,19 @@ mod tests {
         let handoff = e.handoff("result").await;
         let id = handoff["task_id"].as_str().unwrap();
         let path = format!("/{id}/muse-result");
+        // 远程审批台据此提示用户提醒 Muse：签收前列出，签收后消失。
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let notices = tasks.awaiting_muse_handoffs();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].task_id, id);
+        assert_eq!(notices[0].token_id, e.a.token.id);
+        assert!(
+            notices[0]
+                .short_code
+                .as_deref()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert_eq!(notices[0].title, "Private handoff");
         let pending = e.http(a, "?direction=agent_to_muse", None, 200).await;
         let hint = pending["tasks"][0]["respond_hint"].as_str().unwrap();
         assert!(hint.contains(&format!("POST /agent/v1/agent-tasks/{id}/muse-result")));
@@ -7298,6 +7382,7 @@ mod tests {
             .await;
         assert_eq!(acked["status"], "muse_acked");
         assert!(acked.get("muse_result").is_none());
+        assert!(tasks.awaiting_muse_handoffs().is_empty());
         let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
         assert_eq!(
             listed["tasks"][0]["available_actions"],
@@ -7348,6 +7433,24 @@ mod tests {
         assert_eq!(submitted["muse_result"]["summary"], "Done: see notes.md");
         assert_eq!(poll["muse_result"], submitted["muse_result"]);
         assert!(poll.get("respond_hint").is_none());
+        // 远程审批台据此提示用户 Muse 已交回结果。
+        let results = tasks.recent_muse_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].task_id, id);
+        assert_eq!(results[0].token_id, e.a.token.id);
+        assert!(
+            results[0]
+                .short_code
+                .as_deref()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert_eq!(results[0].title, "Private handoff");
+        assert_eq!(
+            serde_json::to_value(results[0].outcome).unwrap(),
+            "completed"
+        );
+        assert_eq!(results[0].summary, "Done: see notes.md");
+        assert!(!results[0].summary_truncated);
         // 同一结果重试幂等；不同内容拒绝覆盖。
         assert_eq!(
             e.http(a, &path, Some(json!({"summary":"Done: see notes.md"})), 200)
@@ -7684,7 +7787,8 @@ mod tests {
                 },
                 false,
                 move || {
-                    rt_for_revoke.revoke_token_tasks(&tid_for_revoke, "agent_tasks scope disabled");
+                    let _ = rt_for_revoke
+                        .revoke_token_tasks(&tid_for_revoke, "agent_tasks scope disabled");
                 },
             )
             .unwrap();
@@ -7701,5 +7805,337 @@ mod tests {
 
         // Subsequent fresh request from the still-valid token without `agent_tasks` scope returns 403.
         e.http(&a, &format!("/{task_id}"), None, 403).await;
+    }
+
+    #[tokio::test]
+    async fn approval_state_serializes_muse_handoff_notices_only_when_authenticated() {
+        let e = CollaborationEnv::new();
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            crate::core::remote_approval::RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let app = router(e.env.state.clone());
+
+        let handoff = e.handoff("state-serialization").await;
+        let task_id = handoff["task_id"].as_str().unwrap().to_owned();
+
+        // Unauthenticated GET /approval/api/state must omit both notice lists.
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/approval/api/state")
+                    .header("host", "127.0.0.1:18790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::OK);
+        let unauth_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(unauth_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unauth_json["authenticated"], false);
+        assert!(unauth_json.get("awaiting_muse_handoffs").is_none());
+        assert!(unauth_json.get("recent_muse_results").is_none());
+
+        // Pair a remote device and obtain its session cookie.
+        let issued = remote.create_pairing_code("Test Phone").unwrap();
+        let pair_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/approval/api/pair")
+                    .header("host", "127.0.0.1:18790")
+                    .header("origin", "http://127.0.0.1:18790")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"code": issued.code, "label": "Test Phone"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::OK);
+        let cookie_header = pair_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Authenticated GET /approval/api/state exposes awaiting_muse_handoffs with token_id & short_code.
+        let authed_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/approval/api/state")
+                    .header("host", "127.0.0.1:18790")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_resp.status(), StatusCode::OK);
+        let authed_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(authed_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(authed_json["authenticated"], true);
+        let awaiting = authed_json["awaiting_muse_handoffs"].as_array().unwrap();
+        assert_eq!(awaiting.len(), 1);
+        assert_eq!(awaiting[0]["task_id"], task_id);
+        assert_eq!(awaiting[0]["token_id"], e.a.token.id);
+        assert!(
+            awaiting[0]["short_code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert!(
+            authed_json["recent_muse_results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Once Muse returns a result, it leaves awaiting_muse_handoffs and appears in recent_muse_results.
+        e.http(
+            &e.a.secret,
+            &format!("/{task_id}/muse-result"),
+            Some(json!({"summary": "All done", "outcome": "completed"})),
+            200,
+        )
+        .await;
+        let after_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/approval/api/state")
+                    .header("host", "127.0.0.1:18790")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_resp.status(), StatusCode::OK);
+        let after_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(after_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            after_json["awaiting_muse_handoffs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let recent = after_json["recent_muse_results"].as_array().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0]["task_id"], task_id);
+        assert_eq!(recent[0]["token_id"], e.a.token.id);
+        assert!(
+            recent[0]["short_code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert_eq!(recent[0]["outcome"], "completed");
+        assert_eq!(recent[0]["summary"], "All done");
+        assert_eq!(recent[0]["summary_truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn agent_file_access_denied_records_internal_diagnostic_without_exposing_to_agent_logs() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::access_runtime::AccessRuntime;
+        use super::super::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use super::super::audit::Audit;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-403-diag-{}", token::generate()));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), "hi").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work)].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        e.state.attach_access(access.clone());
+
+        let runtime_logs = Arc::new(Audit::runtime(home.join("server.log")));
+        e.state.attach_runtime_logs(runtime_logs.clone());
+
+        let tok_read_logs = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "reader".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    agent_task_inbox_mode: Default::default(),
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+        let tok_no_read = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "no-read".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: false,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    agent_task_inbox_mode: Default::default(),
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+
+        // 1. GET /agent/v1/list with missing query string -> 403 + internal diagnostic with has_query=false & unknown_root
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/list",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // 2. GET /agent/v1/read with unknown root -> 403 + internal diagnostic with has_query=true & received root/path
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=missing&path=sub/file.md",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // 3. GET /agent/v1/read with token lacking read scope -> 403 + internal diagnostic with not_authorized
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=work&path=hello.txt",
+            Some(&tok_no_read.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // Verify PC-local internal runtime logs captured all 3 reasons and received parameters.
+        let batch = runtime_logs.recent(None, 20);
+        let messages: Vec<String> = batch
+            .entries
+            .iter()
+            .filter_map(|rec| {
+                let v: Value = serde_json::from_str(&rec.text).ok()?;
+                if v.get("category").and_then(Value::as_str) == Some("internal")
+                    && v.get("level").and_then(Value::as_str) == Some("warning")
+                {
+                    v.get("message").and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/list")
+                    && m.contains("op=read")
+                    && m.contains("reason=unknown_root")
+                    && m.contains("has_query=false")
+                    && m.contains(&format!("token={}", tok_read_logs.token.id))
+                    && m.contains("root=\"\"")
+            }),
+            "missing empty-query diagnostic in internal logs: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/read")
+                    && m.contains("reason=unknown_root")
+                    && m.contains("has_query=true")
+                    && m.contains("root=\"missing\"")
+                    && m.contains("path=\"sub/file.md\"")
+            }),
+            "missing unknown-root diagnostic in internal logs: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/read")
+                    && m.contains("reason=not_authorized")
+                    && m.contains(&format!("token={}", tok_no_read.token.id))
+                    && m.contains("root=\"work\"")
+                    && m.contains("path=\"hello.txt\"")
+            }),
+            "missing not-authorized diagnostic in internal logs: {messages:?}"
+        );
+
+        // Verify /agent/v1/logs NEVER leaks Internal runtime diagnostics to remote agents.
+        let (code, agent_logs_body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/logs?kind=all&limit=50",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let serialized = agent_logs_body.to_string();
+        assert!(!serialized.contains("unknown_root"));
+        assert!(!serialized.contains("not_authorized"));
+        assert!(!serialized.contains("has_query="));
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }

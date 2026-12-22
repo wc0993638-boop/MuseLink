@@ -224,6 +224,18 @@ export default function Settings({
                 </Button>
               </div>
             </Field>
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldLabel htmlFor="task-notifications">{t("协作任务状态变更时发送桌面通知")}</FieldLabel>
+                <FieldDescription>{t("窗口在后台或最小化时，对新任务待确认、Agent 提问、方案待审、结果待验收与异常暂停发送系统通知。")}</FieldDescription>
+              </FieldContent>
+              <Switch
+                id="task-notifications"
+                checked={s.desktop.task_notifications_enabled ?? true}
+                disabled={!!busy}
+                onCheckedChange={taskNotificationsEnabled => void run(t("正在保存协作通知偏好"), "save_preferences", { taskNotificationsEnabled }, t("协作通知偏好已保存"))}
+              />
+            </Field>
           </FieldGroup>
         </CardContent>
       </Card>

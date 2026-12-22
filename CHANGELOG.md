@@ -6,73 +6,84 @@
 
 ## [Unreleased]
 
-## [v0.7.13] - 2026-12-19
+## [v0.7.14] - 2026-12-23
 
-### 合并上游 v0.7.1
-- 安全修复、本地 CLI 自定义路径、连接自检提示；保留端口设置、永久授权、悬浮胶囊、自动重连与 5 秒更新检查。
+### 优化
+- **合并原作者 v0.7.2 与 v0.7.3**：反向交接一键复制提醒、两栏更新日志、交接备忘与反复交接上限、Antigravity CLI 与 Claude 插件检测、桌面系统通知升级等；保留本机端口设置、永久授权、悬浮胶囊、断线自动重连与 5 秒更新检查。
 
-## [v0.7.12] - 2026-12-18
-
-### 修复与优化
-- **更新提示更快**：后台更新检查改为每 5 秒一次，新版本发布后几秒内就会弹系统通知、悬浮胶囊亮红色角标；已发现新版后自动放慢检查，检查失败时 2 分钟后重试。
-
-## [v0.7.11] - 2026-12-18
-
-### 新增
-- **断线自动重连**：Tailscale 节点掉线导致连接持续降级时，自动重新配置隧道连接（连续巡检确认后触发，失败按 1 分钟、2 分钟、5 分钟退避重试，恢复后重置），不用再手动停/启连接；自动重连不会清掉内存里的免审批（永久）授权。
-
-## [v0.7.10] - 2026-12-18
-
-### 修复与优化
-- **悬浮胶囊贴边回弹零间隙**：窗口缩到与胶囊同宽同高，拖出屏幕边缘才弹回，弹回后胶囊直接贴住边缘，不再隔着一大段透明边。
-
-## [v0.7.9] - 2026-12-18
-
-### 修复与优化
-- **悬浮药丸拖不动已修**：改为手动跟手拖动，按住药丸任意位置都能拖；窗口尺寸与药丸一致，不再露出白边。
-
-## [v0.7.8] - 2026-12-18
-
-### 修复与优化
-- **悬浮药丸改小、去掉头像边白角**：药丸更小巧，头像圆形裁切干净，只剩完整胶囊。
-
-## [v0.7.7] - 2026-12-18
-
-### 修复与优化
-- **悬浮图标显示连接的 Muse 的名字**：不再固定显示「小乖」，自动显示当前连接的 Muse 同步过来的名字；设置「常规」里可手动填写覆盖，清空恢复自动。
-
-## [v0.7.6] - 2026-12-18
-
-### 修复与优化
-- **悬浮图标改为白色药丸形**：左边小乖头像、右边「小乖」文字，不再是正方形，无阴影；贴到屏幕边缘才弹回。
-
-## [v0.7.5] - 2026-12-17
-
-### 修复与优化
-- **悬浮图标去掉阴影、拖到边缘自动弹回**：悬浮球不再带投影；拖到屏幕边缘松手后自动滑回屏幕工作区内，不会半截留在屏幕外。
-
-## [v0.7.4] - 2026-12-17
-
-### 修复
-- **悬浮图标恢复原始头像**：待机/工作动画恢复小乖原始头像原样（圆形裁切），不再抠背景；新版本红色更新角标保留。
-
-## [v0.7.3] - 2026-12-17
-
-### 修复与优化
-- **悬浮图标只留人物**：去掉白色方底与圆底，待机/工作动画改为透明背景，只显示小乖人物本身。
-  - 头像动画逐帧抠除白色背景转为带透明通道的 WebM，悬浮窗口背景设为全透明。
-- **新版本提示更醒目**：有新版本时悬浮图标右上角亮起红色更新角标，单击打开主窗口即可看到更新提示并升级；桌面通知与主窗口更新提示保持不变。
-
-## [v0.7.2] - 2026-12-17
+## [v0.7.3] - 2026-12-22
 
 ### 新增功能
-- **桌面悬浮图标**：桌面上常驻小乖头像球，待机与工作两态动画随真实活动切换，状态点显示连接与永久授权；单击打开主窗口，可拖动并记住位置，右键菜单可打开、暂停连接或退出，设置页「桌面悬浮图标」可关闭。
-  - 新增独立置顶透明窗口（`float`）与 `float_icon.rs`，状态来自真实快照（命令执行、待审批、文件活动、协作任务）；头像视频以 base64 文本入库、构建时解码，缺失时回退静态图标。
+- **支持 Antigravity CLI（`agy`）无头托管自动执行与专属治理**（[#66](https://github.com/Aenvo/MuseLink/issues/66)，感谢 [@LeafBanks](https://github.com/LeafBanks) 建议）：现在可在「连接 Agent」页将 Antigravity（`agy`）设为默认执行工具或在任务详情中点击「立即执行」，任务确认后即可自动拉起 `agy` 在独立副本内承接任务，并提供一键 `agy mcp add` 绑定命令与首次登录提示；托管执行使用你本机 CLI 账号与额度，MuseLink 负责确认入箱、隔离副本、超时清理与 Git 证据验收。
+  - 在 `core/cli_adapters.rs` 与 `core/cli_runner.rs` 中新增 `LocalCliTool::Antigravity` 适配器：跨平台自动探测（Windows 覆盖 `%LOCALAPPDATA%\agy\bin`，Unix 覆盖 `~/.local/bin` 等目录）、离线 `agy --version` 只读探针（避免触发 OAuth 浏览器弹窗）、通过 `stdin` 传递精简提货单并显式绑定 `--mode=accept-edits`、会话级临时 `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`（仅放行本地 `muselink` MCP，不改写用户 `settings.json`，绝不默认传 `--dangerously-skip-permissions`）与显式 `--print-timeout`；在 `post_exit_check` 中同步识别未认领与已认领滞留下的无头权限软拒绝（`soft-deny` 退出码 `0`）以及未登录提示，避免静默误报成功。
+- **自动检测 VS Code / Cursor 中的 Claude Code 插件版并安全继承白名单环境配置**：未安装独立 `claude` 命令、而是通过 VS Code / VS Code Insiders / Cursor 插件使用 Claude Code（如接入 DeepSeek 等自定义接口）时，MuseLink 现会自动检出扩展内置 `native-binary` 并标注插件来源；若 `~/.claude/settings.json` 未配置对应项，将在拉起进程时仅经内存继承白名单环境变量与已选模型，绝不落盘或写入日志。
+  - 在 `core/cli_adapters.rs`、`core/cli_runner.rs` 与 `service.rs` 中新增 `DetectedCliSource::EditorPlugin`（跨 VS Code / VS Code Insiders / Cursor 按配置可用性、语义版本与修改时间择优检出 `resources/native-binary/claude(.exe)` 并纳入 `AccessRuntime` 动态写保护）、零依赖 JSONC 剥注释/尾逗号解析器（兼容数组与对象两种 `claudeCode.environmentVariables` 结构与过滤 `default`/`auto` 占位符后的 `claudeCode.selectedModel`）、严格白名单（仅允许 `ANTHROPIC_*`、`CLAUDE_*`、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`，拦截 `PATH`/`NODE_OPTIONS`/`LD_PRELOAD`/`DYLD_*` 等高危变量，且不覆写 `~/.claude/settings.json` 已有键）以及敏感值 `protect_secret` 与 `output_tail` 脱敏防线；同时将 `agy` 会话级 `--settings` 与用户原有 `permissions` 规则内存合并防覆盖、`soft-deny`/`auth` 诊断收紧至仅检查 `stderr` 并补齐未登录自动派发冷却与 `snapshot()` 零磁盘 I/O 缓存预热。
 
-## [v0.7.1] - 2026-12-17
+### 优化
+- **增强托管 CLI 进程硬超时回收、紧急停用联动与前端多工具展示**：为全部托管本机 CLI 补齐认领前短超时（180 秒）与联动任务时限的总运行硬超时，超时、手动停止、取消或紧急停用令牌均立即杀净整棵子进程树；同时抽离 `cliToolMeta` 清理前端二元工具硬编码并补全自定义路径提示。
+  - 在 `core/cli_runner.rs` 的 `run_managed_cli` 中以独立 `tokio::select!` 分支加入认领前超时与总运行硬超时，并通过 `service.rs` 补齐紧急停用令牌杀树与已认领 `soft-deny` 退出码 `0` 集成回归测试；前端新增 `src/lib/cli-tools.ts`，统一清理 `local-mcp-card.tsx`、`task-detail.tsx`、`tasks.tsx` 与 `lib.rs::pick_executable` 中的硬编码分支，同步更新中、英、日、韩四语文案。
+- **提升文件授权范围可见性并理顺远程审批主流程表述**：在「连接」页令牌列表中直接显示实际全局范围（区分具体文件夹数量或整机磁盘），首次启用整机磁盘保存时增加二次确认并在运行日志中留痕；同时将跨设备远程审批网页与桌面端「权限」「连接 Agent」页的命令/协作任务审批边界表述对齐，未开启手机远程审批时可在任务确认方式处一键直达开启。
+  - 在 `agent-connection.tsx` 中将未限目录令牌的全局范围摘要直接替换为实际文件夹数或 `整机磁盘`；在 `file-access-panel.tsx` 补齐首次保存整机磁盘时的 `confirm` 确认，并在 `service.rs::save_file_access_edit` 中记录授权模式与范围变更运行日志（切入或扩大至整机磁盘记 `warn`）；在 `remote_approval_assets/app.js`、`roots.tsx`、`local-mcp-card.tsx`、`App.tsx` 与四语 `messages.ts` 同步对齐远程审批副标题、空态监听提示与「允许 Muse 自动执行命令」命名。
+- **补充文件访问 403 拒绝时的 PC 端内部诊断日志**（关联排查 [#67](https://github.com/Aenvo/MuseLink/issues/67)）：保持对外 HTTP 响应仍为统一 `403 "file access denied"`（不向远端暴露路径存在性）的同时，现在会在 PC 本地日志中记录拒绝原因码、是否收到查询串及截断后的 `root`/`path` 摘要，方便快速定位跨会话或编码异常引发的 403 问题。
+  - 在 `core/api.rs::resolve_file_request` 中接入 `log_file_access_denied`，经仅本机可见的 `RuntimeLogCategory::Internal` 通道记录 `endpoint`、`op`、`reason`（`unknown_root` / `not_authorized` / `protected_path` / `reparse_point` / `legacy_policy`）、`has_query`、`token_id` 与安全截断后的 `root`/`path`，确保不通过 `/agent/v1/logs` 回传给远端 Agent，并补充回归单测验证。
+- **升级桌面系统通知：补齐全部协作节点提醒、按来源动态匹配品牌头像与点击直达**：现在除了新版本与入箱审批外，执行方案待确认、Agent 提问、结果待验收、异常暂停/失败及 Muse 返回反向交接结果都会在窗口处于后台或最小化时发送系统通知；Windows/Linux 通知左侧大头像会根据消息来源自动切换透明底品牌图标（更新用 MuseLink、Muse 消息用 Muse、各本机 Agent 用对应 Claude / Codex / Antigravity / Cursor 等图标，单色图标在 Windows 浅色系统外壳下自动反色），点击通知直接打开并聚焦对应任务，并在「设置」页提供「协作任务状态变更时发送桌面通知」总开关。
+  - 在 `src-tauri/src/notifications.rs` 中预置 128×128 透明品牌 PNG（`icons/notifications/`）及单色深/浅两套反色资源，Windows 经 `tauri-winrt-notification` 发送含 `appLogoOverride` 的原生 Toast、按 `SystemUsesLightTheme` 自动择色并向 `HKCU\Software\Classes\AppUserModelId` 注册生产/开发隔离的顶栏名称与小图标；新增 `TaskNotificationTracker` 仅在真实状态跃迁与新结果到达时去重推送并实现主窗口聚焦免打扰，在 `lib.rs`、`profile.rs`、`service.rs`、`updater.rs`、`App.tsx`（含冷启动 `take_pending_task_focus` 防丢兜底）、`settings.tsx`、`use-bridge.ts` 及四语 `messages.ts` 完成全链路接入与单元测试。
 
-### 合并
-- 合并上游 v0.7.0，并保留本 fork 的永久授权、可改本地端口与自有更新签名/更新源；版本号升为 v0.7.1。
+### 修复
+- **修复托管 CLI 在隔离副本创建前以主仓库启动导致的权限隔离失效，并新增主仓库意外改动检测**：现在在拉起 Claude Code、Codex 或 Antigravity 前会先幂等预创建本次任务的独立 Git 副本，使工具从启动起即在独立副本内执行与受限编辑，避免将写边界锁定在原项目主仓库；同时将 Claude 一键接入命令更新为用户级 `--scope user`，并在交付验收时额外比对原仓库是否出现意外写入并弹出警示，一并修复英文/韩文运行权限下拉文字截断与右下角通知提示遮挡底部操作按钮的问题。
+  - 在 `core/agent_tasks/{model,git_ops,runtime}.rs`、`core/cli_runner.rs`、`core/cli_adapters.rs` 与 `service.rs` 中新增 `prepare_managed_worktree_for_cli`（拉起前幂等预建隔离副本、在 `claim_task` 无缝复用、未认领取消自动回收空副本、自动派单异步防重入并在 `check_auto_dispatch_eligible` 前置过滤）、`GitBaseline::source_preexisting_dirty_files` 与 `check_managed_source_repo_drift`（在 `ManagedWorktree` 模式交付时向 `git_evidence.drift_warnings` 报告主仓库新增改动）及 Claude 未认领 `--scope user` 排查提示；前端更新 `local-mcp-card.tsx`（`claude mcp add --scope user` 与自适应权限下拉宽度）、`messages.ts` 精简英/韩权限选项文案，以及 `App.tsx` `<Toaster>` 底部避让偏移。
+
+## [v0.7.2] - 2026-12-22
+
+### 新增功能
+- **确认反向交接后可一键复制给 Muse 的提醒**（[#64](https://github.com/Aenvo/MuseLink/pull/64)，感谢 [@sukesan666](https://github.com/sukesan666)）：Muse 只会在对话中被提醒或正在等待时处理交接；现在确认发送后，桌面端任务详情与远程审批台都会提供一段写明短编号、`task_id`、读取与交回结果方式的提醒，复制后粘贴到 Muse 的对话即可。
+  - 桌面端在 `awaiting_muse_ack` 状态的说明下方新增「复制给 Muse 的提醒」按钮（`task-meta.ts` 的 `buildMuseHandoffNotice`）；远程审批台的 `/approval/api/state` 新增 `awaiting_muse_handoffs`（已确认发送、等待 Muse 签收且未归档含空间归档的反向交接，含 `short_code` 与 `token_id`，最多保留最新 32 条），审批台据此按目标 Muse 展示可复制、可关闭的提醒卡片，在哪一端确认都会出现，同一设备与运行会话内刷新页面仍保持关闭状态，Muse 签收后自动消失并清理记录，登出解绑或切换运行会话时自动重置关闭状态；MuseDisplay 等配对客户端也可读取。提醒文案随界面语言提供中、英、日、韩四语，不含令牌或域名。
+  - `/approval/api/state` 另新增 `recent_muse_results`：最近 24 小时内 Muse 已交回结果、未归档（含空间归档）的反向交接（含 `task_id`、`short_code`、`token_id`、标题、`completed` / `failed`、UTF-8 安全截断至 600 字节的摘要与交回时间，最多保留最新 30 条并按时间升序返回），供 MuseDisplay 等配对客户端准确路由并提示用户结果已返回；完整结果仍通过任务详情读取。
+- **全新左右分栏更新日志弹窗与渐进滚动加载**：应用内「更新日志」改版为左侧按月分组版本导航 + 右侧无描边语义分类标签（安全 / 新增 / 优化 / 修复 / 发布）与纵向时间线版式；支持首屏渐进渲染与触底自动加载、点击旧版本自动扩容定位及滚动联动高亮，保留按版本「展开详情 / 收起详情」（二级技术细节居中落于次级时间线上）；检测到可更新版本时自动显示绿色「最新版本」徽标、可点击或滑动消除的侧栏提示圆点与右下角「立即更新」按钮，已是最新版时自动隐藏多余底栏。
+  - 在 `src/components/changelog-dialog.tsx`、`src/index.css` 与四语文案 `src/lib/messages.ts` 中新增紫色优化标签语义 token（`--status-improve`、`--improve-surface`、`--improve-foreground`）与高对比度滚动条 token（`--scrollbar-thumb-strong`、`--scrollbar-thumb-strong-hover`）；以 `IntersectionObserver` 加 `scroll` 回退实现前端渐进渲染与 ScrollSpy，未读新版本状态持久化至 `localStorage`，窄屏自动切换为版本下拉选择器，单版本 `mode="release"` 保持紧凑单栏。
+- **完善任务交接备忘、反复交接上限保护与协作界面体验**：协作任务现支持记录已验证的无效方案、代码库外的操作记录、待验证项与下一步建议，跨多次 Agent 接力时前序记录不再被覆盖丢失；Agent 反复交接达到上限时自动暂停并仅由桌面端人工确认放行，放行时完整保留上任交接快照与人工补充备注；同时新增任务短编号（`#1`）、过期换人弹窗版本校验、可拖拽调整宽度的任务空间侧栏、空默认空间自动沉底，以及更清晰的矢量画布点阵与锚点缩放。
+  - 在 `core/agent_tasks/model.rs`、`store.rs`、`collaboration.rs`、`runtime.rs` 与 `handoff.rs` 中将任务级有界累积记录（`failed_attempts` 上限 10 条按方案去重并记录超限淘汰计数 `failed_attempts_dropped`、`side_effects` 上限 12 条按大小写敏感目标去重且超限时优先保留 `reversible == false` 项并累计淘汰警示计数、`handoff_count` / `max_handoffs` 默认 4 次在非桌面自动转手时触发熔断转 `EscalatedToUser`，仅允许桌面端 `desktop:local` 手动放行且不篡改返工上限）与最新滚动交接快照（`PreviousAttempt` 扩展 `user_note`、`next_step`、`unverified`、`pointers`、`head_commit`、`auto_drafted`，放行时整组同步 Git 证据且独立保存人工备注）分离，并在 `short-code-seq.json` 原子持久化单调递增短任务码（前后端与协议统一为 `#N` 并兼容解析历史 `T-N`，`u64::MAX` 防重号）。
+  - 复用现有 `muselink_release_task` 与 `muselink_submit_result` MCP 工具扩展可选结构化参数（保持工具数量不变，前置严格校验数组上限、清洗后非空及 200 字标识长度，超限直接报错而不推进状态），在 `claim_task` 的 `boundary_notice` 中补充报告前对照 Git 核实、查验历史记录与超限淘汰警示；服务端 `requeue_agent_task` 新增 `expected_change_seq` 乐观并发校验且先过校验再停止 CLI；桌面端 `task-detail.tsx`、`task-sidebar.tsx`、`task-canvas.tsx`、`task-meta.ts`、`pages/tasks.tsx`、`index.css`、`i18n.tsx` 及四语文案同步落地默认折叠的「交接备忘」（标注 Agent 自报并仅对不可逆项警示）、过期换人弹窗同步提醒、按需触发并点名具体工具的独立窗口停止提醒、侧栏与详情抽屉 `#4D4D52` 语义分隔线拖拽、16px SVG 矢量点阵与鼠标/中心锚点缩放。
+
+### 优化
+- **优化协作任务详情头部展示与确认提问防误触交互**：任务详情（列表视图与画布抽屉）现将短任务编号（如 `#5`）直接前置显示于标题开头，与左侧任务列表和画布卡片保持一致，并移除副标题末尾常驻的「自报，未验证」后缀（悬停提示与协议字段仍完整保留）；Agent 发起的确认提问预设选项改为「单选高亮 + 确认发送」两步确认，避免单击误触发状态变更，同时提示也可在页面下方输入框自行回复。
+  - 在 `src/components/tasks/task-detail.tsx` 中统一列表详情 `<h2>` 与画布抽屉 `<h3>` 的内联短编号前缀与长标题折行，清理 `src/lib/messages.ts` 冗余词条并同步更新四语 `README*.md` 中的安全边界表述；确认提问选项改用 `role="radiogroup"` / `role="radio"` 单选态（支持再次点击取消、按 `Esc` 取消、切换任务/状态/未答列表自动重置，在底部输入框键入内容时自动清除冲突选中态，提交失败时保留选中项便于重试）。
+
+### 修复
+- **修复令牌撤销/停用落盘冲突导致活跃任务残留及已归档/关停任务可被误批的问题**：当令牌撤销、停用或收回协作权限时遇到任务文件临时占用，不再静默忽略取消落盘失败，未受占用的同批任务会继续隔离取消，解锁后重试、恢复权限前与服务重启均会自动补偿清理残留活跃任务（同时保留已交回的历史结果）；此外已归档任务/空间及关闭协作开关后均禁止批准待审批任务。
+  - 在 `core/agent_tokens.rs`、`core/access_runtime.rs` 与 `core/agent_tasks/model.rs` 中为令牌与任务新增持久化轮换代次 `rotation_epoch` / `token_rotation_epoch` 与 `token_task_revocation_reason_for_task`（轮换时递增并随令牌库原子落盘，即使任务元数据与账本同时被占用且异常重启也能精准识别并补偿轮换前遗留任务而不误伤轮换后新任务）；在 `core/agent_tasks/{store,runtime}.rs` 中新增持久化待补偿撤销账本 `pending-revocations.json`（每次对账、写入与恢复前均重新校验磁盘格式，严格区分不存在、暂不可读与格式损坏，运行中或启动时损坏均原样保留文件与内存待补偿项并拒绝恢复，清账写失败显式上抛）、单任务严格重载 `load_single_task` 与磁盘任务目录扫描 `list_disk_task_ids`（撤销/对账前自动发现并重载或登记启动时漏载的任务），将 `revoke_token_tasks` / `revoke_rotated_token_tasks` / `revoke_all_tasks` 改为返回 `Result<usize, TaskError>` 并在批量 `flush` 失败时降级为不跨目标传播依赖的逐任务隔离提交（避免被锁后代连带回滚可写祖先），新增全局与按令牌幂等对账入口 `reconcile_revoked_tokens` / `reconcile_revoked_token` 及关闭收尾同步 `flush_pending_revocations`；在 `service.rs` 接入启动对账、关闭/更新前刷盘、幂等重试、按目标令牌的恢复权限前置阻断、安全收尾保障及错误日志汇总；在 `collect_pending_approvals` 与 `decide_approval` 统一拦截关闭协作开关与已归档任务/空间的批准操作，并补充 Windows 文件占用故障注入回归单测。
+- **加固协作任务落盘回滚、原地接力 Diff 基线与归档空间/活跃配额一致性**：修复任务元数据写入失败时内存状态与事件序号可能不同步的问题，确保原地模式下跨 Agent 接力修改同一文件不再从最终审阅 Diff 清单漏项，并统一已归档空间与活跃任务容量上限在派单、恢复、放行及自动派发中的判定口径。
+  - 在 `core/agent_tasks/runtime.rs` 与 `store.rs` 中以已提交镜像（`committed_*`）和逆序补偿日志实现 `flush` 全有或全无事务落盘（跨任务 `meta.json`、`events.jsonl`、`spaces.json` 与 `idempotency-index.json` 任一写入失败均完整回滚磁盘与内存态，watch 通知与回调移至释放状态锁后执行，启动恢复同步校对 `events.jsonl` 最大序号防重号）；在 `claim_task` 与 `git_ops.rs::resolve_handoff_baseline` 中为原地及同目录外部工作区接力保留任务初始 Git 基线（历史改写时仍保留初始脏文件过滤集），并在 `collect_git_evidence` 中补齐 `rev-parse HEAD` 与 `git log` 失败时的完整性标记。
+  - 统一 `RuntimeState::is_effectively_archived` 与 `ensure_active_capacity_for`：显式向已归档空间派单直接拒绝、自动派发候选与托盘计数同步复用可见性过滤，归档待领任务或整空间即释放活跃名额，从升级态放行或恢复已归档任务/空间时同样受 `max_active_tasks` / `max_inbox_handoffs` 约束。
+
+## [v0.7.1] - 2026-12-18
+
+### 安全修复
+- **修复关闭令牌协作权限后仍可调用部分协作任务接口的授权缺口**：明确关闭某枚 Muse 令牌的「协作任务」权限（即使保留目录读写权）时，现会统一拦截派单及全部任务查询、结果读取、交接文件读取、回复与取消接口；单独收回该权限时也会立即取消该令牌的活动协作任务，并在长轮询等待返回前复核权限。
+  - 在 `core/api.rs` 中新增 `ApiState::agent_tasks_for` 统一接入全部 9 个 `/agent/v1/agent-tasks*` 端点，`agent_task_status` 长轮询唤醒后在 `access_guard` 下重新校验令牌身份与 `available_for`（失败返回 401 且不回吐缓存内容）；在 `core/agent_tasks/runtime.rs` 中将 `available_for` 同步接入网络别名检查并在 `submit_task` 内增设纵深校验；在 `service.rs::update_agent_token` 中补齐单独关闭 `scopes.agent_tasks` 时按令牌调用 `revoke_token_tasks`。
+
+### 新增与优化
+- **支持为本机 CLI 执行工具手动指定可执行文件路径**（[#61](https://github.com/Aenvo/MuseLink/issues/61)，感谢 [@AiLee77](https://github.com/AiLee77) 建议）：在「连接 Agent」页的自动执行区域新增「自定义路径」面板，便携版 Codex（如 Codex Desktop 便携包中的 `resources\codex.exe`）或未加入系统 `PATH` 的 Claude Code / Codex CLI 现可直接选择并验证底层命令行文件，随时一键恢复自动检测。
+  - 在 `profile.rs` 新增 `DesktopState.agent_task_cli_paths`（仅限桌面端本地配置，不暴露给 `/agent/v1` 或 `/approval`）；在 `cli_runner.rs` 新增静态安全校验（强制绝对路径、拒绝网络共享路径与非法文件类型）与 4 秒无窗口只读探针（`codex exec --help` / `claude --version`，绑定 Windows `ChildJob` / Unix `setsid`+`killpg` 进程树清理），防止误选桌面 GUI 启动器或挂起程序，且自定义路径失效时显式提示而不静默回退至 `PATH`。
+  - 在 `access_runtime.rs` 与 `service.rs` 中将动态写保护按来源拆分为外部搜索与自定义 CLI 两组互不覆盖、串行化保存逻辑，并同时将自定义 CLI 原路径、Windows 长路径拼写及符号链接/重解析真实目标纳入写保护（无法解析目标或指向网络共享时一律 fail-closed 拒绝）；Windows 批处理脚本改用 `cmd.exe /D /S /C` 规范引号封装并拦截危险元字符，确保含空格批处理路径与参数稳定透传；扩展 `pick_executable` 支持对应标题与 Windows 可执行文件筛选，同步四语界面文案。
+- **支持 macOS 网络挂载卷自动识别、可视化选择与安全隔离**：macOS 上通过访达或命令行挂载的 SMB / NFS / AFP / WebDAV 等网络卷现可在「权限」页直接浏览选择目录、查看实时挂载状态并按提示在访达中重连，支持可写 WebDAV 共享的新建与覆盖写入，默认禁止命令执行与常驻扫描，且卸载离线或出现同名本地目录时保持隔离而不丢失授权。
+  - 在 `core/access.rs` 为 macOS 实现基于 `libc::statfs` 的有界 `f_fstypename` 与 `MNT_LOCAL` 检测（排除本地 APFS / HFS+ / ExFAT 及常见本地 FUSE 卷，且卸载后不回溯至 `/Volumes` 本地卷）；在 `core/access_runtime.rs` 中持久化并持续绑定 `network_roots` 与普通文件夹模式的 `folder_network_aliases`（卸载后即使原路径出现同名本地目录也保留网络授权、重启或保存无关目录不丢别名，实时读写/搜索/反向交接/命令执行一律 fail-closed 拦截，原路径热重挂即自动恢复），持锁路径通过非阻塞 `getfsstat(MNT_NOWAIT)` 核对最深挂载点避免断网挂载阻塞界面。
+  - 在 `core/handle/unix.rs` 修复 macOS WebDAV 写入（仅当 `fstatfs` 确认目标为 WebDAV 且完整刷新返回 `ENOTTY` 时同句柄回退 `fsync`，释放写锁后经已验证父目录句柄以 `O_NOFOLLOW` 重开并复核设备/inode/大小后再执行原子替换）；在 `lib.rs` 与 `network-folders.tsx` 新增 `list_network_mounts`、`open_network_finder` 与已挂载网络存储选择弹窗。
+- **修复外部手动解决合并冲突后受管副本状态未同步的问题**：当受管 Git Worktree 自动合并遇到冲突、用户在终端手动解冲突并提交后，MuseLink 现会自动识别该任务分支已并入主仓库目标分支并同步更新任务列表与详情状态，避免归档或清理时仍被误判为未合并；主动合并也会在改动工作树前核验主仓库处于目标分支。
+  - 在 `core/agent_tasks/git_ops.rs` 中为 `ManagedWorktreeState` 记录 `target_branch`：`is_worktree_branch_merged` 与 `merge_managed_worktree_with_title` 均显式拦截 `MERGE_HEAD` / `REBASE_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `rebase-merge` / `rebase-apply` 中间态与 detached HEAD（单次 `--git-dir` 本地存在性检测），主动合并前核验当前分支与 `target_branch` 一致并在合并后复核祖先关系；列表/详情复用当次同步结果、自动派发改用内存轻量候选列表以大幅降低 Git 子进程调用次数，并同步接入前端 `pages/tasks.tsx` 选中同步流程。
+- **补全入口自检连接失败（`stage=connect`）回环排查提示**（[#39](https://github.com/Aenvo/MuseLink/issues/39)）：入口健康自检在连接阶段失败时，现会明确提示先执行 `ping 127.0.0.1` 检查本机回环；Windows 端同时补充通过管理员权限关闭再重新开启 Windows 防火墙以重建 WFP 过滤表的修复建议。
+  - 在 `lib.rs` 中新增 `stage_connect_error_message` 并同步中、英、日、韩四语提示及单元测试。
+- **扩展本机 Agent 品牌图标库与精准识别**：在「连接 Agent」与协作任务界面新增 CodeBuddy、WorkBuddy、CommandCode、Hermes、Ollama、OMP、Pi、Qwen、ZCode、Zhipu 与 Anthropic 等 11 款品牌图标，已接入列表图标升级为 24px 无边框呈现并同步去掉侧栏图标底框，提升客户端识别准确率与暗色主题清晰度。
+  - 在 `core/mcp_server.rs` 中补读 `clientInfo.title`（泛化 SDK 名称自动回退至标题）并扩展 `User-Agent` 词元识别表；前后端统一保持具体客户端/IDE 品牌优先于底层模型厂商名与词元边界匹配（防止 `copilot`/`api` 误命中 `pi` 或 `ZCode GLM` 误落入 `zhipu`），将多色/复杂 SVG（含 `antigravity.svg` 与 `hermes.svg`）以独立静态资源渲染以消除渐变 ID 冲突与滤镜重复合成开销。
+- **本地 CLI 托管执行兼容性加固与状态快照性能优化**：强化 Claude Code 与 Codex CLI 在无头自动执行模式下的工具审批兼容、未认领退出校验、并发限流与终态子进程回收，同时消除状态轮询期间的重复磁盘扫描与锁内系统调用。
+  - 在 `core/cli_runner.rs`、`service.rs` 与 `local-mcp-card.tsx` 中为 Claude `WorkspaceAuto` 补充 `--allowedTools mcp__muselink__*`、为 Codex `WorkspaceAuto` 与默认配置片段补充 `-c approval_policy=never` 及仅限 `muselink` 服务的 `default_tools_approval_mode = "approve"`，退出码 `0` 后复核任务认领状态（未认领则转判失败并提示审批/配置排障）；统一注入 `NO_COLOR=1`/`FORCE_COLOR=0` 并剥离 ANSI 控制序列、支持 `stdin` 取消与管道收尾超时；自动派发在单临界区内原子占槽限流（`MAX_CONCURRENT_AUTO_RUNS = 2`）且对瞬时启动失败提供有上限重试。
+  - 在 `core/agent_tasks/runtime.rs` 中为 `archived_bytes` 增加目录签名 + 60 秒缓存，避免每次 `snapshot()` 同步递归统计所有已归档 Worktree；在 `core/access_runtime.rs` 中预缓存 `network_root_aliases` 消除 `snapshot_revision` 持锁区内调用 macOS `statfs` 的阻塞风险；在 `service.rs` 中为 SCM 查询与日志磁盘占用增加带失效代际号的 15 秒短缓存（清空日志时即时失效且阻止并发旧快照回填）。
+- **Muse 可把反向交接的处理结果交回本机 Agent**（[#63](https://github.com/Aenvo/MuseLink/pull/63)，感谢 [@sukesan666](https://github.com/sukesan666)）：Muse 完成（或无法完成）本机 Agent 发来的反向交接后，可以把结果摘要交回同一任务；本机 Agent 可一直等待结果，桌面端任务详情也会显示。
+  - 新增 `POST /agent/v1/agent-tasks/{task_id}/muse-result`（`{"summary","outcome":"completed"|"failed"}`，摘要最多 16 KiB，只能提交一次，相同内容重试幂等，未签收时一并签收）；结果以 `muse_result` 出现在状态、详情与 MCP `muselink_get_task` / `muselink_poll_reply` 中，`muselink_poll_reply` 会在签收后继续等待结果。任务状态（`muse_acked`）与依赖判定不变，令牌可见范围不变；四语 Muse 接入说明与 MCP 工具说明同步更新。尚待 Muse 处理的反向交接在列表与状态中附带 `respond_hint`，写明下一步要调用的接口，接入说明较旧的 Muse 也能照做。
+
+### 优化与修复
+- **Muse 可在任务列表中直接读取反向交接正文**（[#62](https://github.com/Aenvo/MuseLink/pull/62)，感谢 [@sukesan666](https://github.com/sukesan666)）：本机 Agent 经批准发给 Muse 的反向交接，正文与附带文件清单现在会出现在任务列表、单任务状态和签收（ack）返回中，Muse 不再误以为正文只能在审批台查看；同步更新四语 Muse 接入说明，明确「先读正文与附件、签收后再开始处理」的流程。
+  - 仅对 `agent_to_muse` 方向生效：`GET /agent/v1/agent-tasks` 每项新增 `summary`（超过 4 KiB 截断并标记 `summary_truncated`）与 `handoff_files`（相对路径），`GET /agent/v1/agent-tasks/{task_id}` 与 `POST .../ack` 新增完整 `summary`、`summary_truncated` 与 `handoff_files`（含大小与 SHA-256）；Muse → Agent 方向的结果正文仍只通过 feed 的 `result_summary`（待审查时）与 `/result` 提供，可见范围与令牌判定不变。
 
 ## [v0.7.0] - 2026-12-17
 
@@ -89,17 +100,6 @@
   - 在 `tray.rs` 中引入 `TrayRenderState` / `TrayRenderCache` 差量比对，托盘提示词、菜单项文案、可用态与菜单结构均未变化时直接在后台跳过 `run_on_main_thread` 调度与平台控件写入，并仅在对应项调用成功后提交缓存；在 `lib.rs` 中以原子状态 `MainWindowVisibility` 追踪主窗口显隐并在 `open_main` / 隐藏恢复聚焦时即时补发 `bridge-snapshot`，避免后台 Tokio 线程周期性跨线程查询窗口可见性或向隐藏/未创建的 WebView 持续投递事件。
 - **Tauri 2.13 运行时对齐与稳定性加固**：前后端依赖对齐至 Tauri `2.13`，退出应用时完整停止并回收本地 MCP 服务与托管子进程；修复文件夹授权模式下的反向交接授权校验、远程审批页双 PIN 输入刷新丢焦点与报错、以及四语时间线与状态文案。
   - 在 `service.rs` `shutdown()` 中等待 `stop_local_mcp().await` 完成清理；修复 `remote_approval_assets/app.js` `renderPending()` 变量引用并补齐 Playwright 回归测试；将 `cli_runner.rs` 中 Codex CLI 参数对齐至 `exec --sandbox workspace-write --skip-git-repo-check -`；在 `access_runtime.rs` 中按 `Operation::Read` 与托管工作树只读源边界统一解析反向交接本地文件。
-
-## [v0.6.10] - 2026-12-17
-
-### 修复
-- 授权确认去掉倒计时，勾选风险确认后确认按钮立即可用。
-
-## [v0.6.9] - 2026-12-17
-
-### 修复
-- 永久授权（沙箱内免审批 / 完全放行）去掉二次输入确认，勾选风险确认后即可开启。
-- 新增永久授权选项，两个档位均可选择，不会自动到期。
 
 ## [v0.6.6] - 2026-12-15
 
