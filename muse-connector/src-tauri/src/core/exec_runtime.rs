@@ -709,6 +709,10 @@ pub(crate) struct ExecRuntime {
     /// drops the lock before running `abort_all` or notifier callbacks.
     capability: RwLock<CapabilityState>,
     approval_ttl_secs: AtomicU64,
+    /// 允许通过 MuseLink 写代码操控电脑开关（权限页「命令授权」）：默认关闭，
+    /// 关闭时拒绝一切通过 MuseLink 的非沙箱命令请求，并中止待审批/运行中的
+    /// 非沙箱任务。直接操控走 Muse 电脑使用，不经过 MuseLink。
+    muselink_code_control_enabled: AtomicBool,
     exec_concurrency_limit: AtomicUsize,
     exec_memory_limit_mb: RwLock<Option<u64>>,
     state: Mutex<State>,
@@ -819,6 +823,7 @@ impl ExecRuntime {
                 recheck_in_flight: false,
             }),
             approval_ttl_secs: AtomicU64::new(APPROVAL_TTL_LOCAL_SECS),
+            muselink_code_control_enabled: AtomicBool::new(false),
             exec_concurrency_limit: AtomicUsize::new(DEFAULT_EXEC_CONCURRENCY_LIMIT),
             exec_memory_limit_mb: RwLock::new(None),
             state: Mutex::new(State::default()),
@@ -1130,6 +1135,56 @@ impl ExecRuntime {
             self.bump_external_event();
         } else {
             self.abort_all("command execution disabled");
+        }
+    }
+
+    pub(crate) fn muselink_code_control_enabled(&self) -> bool {
+        self.muselink_code_control_enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_muselink_code_control_enabled(&self, enabled: bool) {
+        self.muselink_code_control_enabled
+            .store(enabled, Ordering::Release);
+        if enabled {
+            self.bump_external_event();
+        } else {
+            self.abort_unsandboxed("MuseLink code control restricted");
+        }
+    }
+
+    /// 限制通过 MuseLink 写代码操控时，只中止非沙箱待审批与运行中任务，
+    /// 沙箱内命令、会话授权与限时免审批不受影响。
+    fn abort_unsandboxed(&self, reason: &str) {
+        let mut state = self.state.lock().unwrap();
+        let had_approvals = !state.approvals.is_empty();
+        state.approvals.retain(|_, a| a.view.sandboxed);
+        let now = Instant::now();
+        let mut aborted_any = false;
+        for job in state.jobs.values_mut() {
+            if !job.sandboxed && !job.status.is_terminal() {
+                aborted_any = true;
+                job.cancel_flag.store(true, Ordering::Release);
+                job.status = if job.status == ExecJobStatus::AwaitingApproval {
+                    ExecJobStatus::Denied
+                } else {
+                    ExecJobStatus::Cancelled
+                };
+                job.error = Some(reason.to_owned());
+                job.updated_at = now;
+                job.approval_id = None;
+                job.approval_expires = None;
+                signal_done(&job.done_signal);
+                bump_state(&job.state_tx);
+            }
+        }
+        let drained = had_approvals && state.approvals.is_empty();
+        drop(state);
+        if drained {
+            self.notify(ApprovalEvent::Drained);
+        } else if aborted_any {
+            self.notify(ApprovalEvent::Updated);
+        } else {
+            self.bump_external_event();
         }
     }
 
@@ -2085,6 +2140,11 @@ impl ExecRuntime {
             return Err(ExecSubmitError::Disabled);
         }
         let validated = validate_request(request).map_err(ExecSubmitError::Invalid)?;
+        if validated.unsandboxed && !self.muselink_code_control_enabled() {
+            return Err(ExecSubmitError::Forbidden(
+                "controlling this computer by writing code through MuseLink is restricted; direct control goes through Muse computer use, not MuseLink",
+            ));
+        }
         if !validated.mode.is_supported_on_current_os() {
             return Err(ExecSubmitError::Invalid(
                 "shell mode is not supported on this platform",
@@ -2473,6 +2533,24 @@ impl ExecRuntime {
                 drop(state);
                 self.finish_prune(outcome);
                 return Ok(false);
+            }
+            if matches!(
+                decision,
+                ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
+            ) && !self.muselink_code_control_enabled()
+                && state
+                    .approvals
+                    .get(approval_id)
+                    .is_some_and(|p| !p.view.sandboxed)
+            {
+                drop(state);
+                self.finish_prune(outcome);
+                return Err(crate::profile::msg(
+                    "已限制通过 MuseLink 写代码操控电脑，无法放行非沙箱命令请求；直接操控走 Muse 电脑使用",
+                    "Controlling this computer by writing code through MuseLink is restricted; unsandboxed command requests cannot be approved. Direct control goes through Muse computer use",
+                    "MuseLink 経由でコードを書いて操作することは制限されているため、非サンドボックスのコマンドリクエストは許可できません。直接操作は Muse のコンピューター操作で行います",
+                    "MuseLink로 코드를 써서 제어하는 것이 제한되어 비샌드박스 명령 요청을 승인할 수 없습니다. 직접 제어는 Muse 컴퓨터 사용으로 합니다",
+                ));
             }
             if matches!(
                 decision,
@@ -3302,6 +3380,26 @@ mod tests {
                 assert_eq!(tier.valid_duration(secs), tier == TimedGrantTier::Sandbox);
             }
         }
+    }
+
+    #[test]
+    fn muselink_code_control_switch_defaults_off_and_toggles() {
+        let home = std::env::temp_dir().join(format!("muse-exec-code-{}", token::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let exec = ExecRuntime::new(&home, true, access);
+        assert!(!exec.muselink_code_control_enabled());
+        exec.set_muselink_code_control_enabled(true);
+        assert!(exec.muselink_code_control_enabled());
+        exec.set_muselink_code_control_enabled(false);
+        assert!(!exec.muselink_code_control_enabled());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

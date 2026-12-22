@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.17] - 2026-12-23
+
+### Changed
+- **The Command Authorization switch is now "Allow Controlling This Computer by Writing Code Through MuseLink", off by default**: when off, controlling this computer remotely by writing code or scripts through MuseLink is restricted — unsandboxed command requests are rejected and pending/running unsandboxed jobs are aborted; direct control goes through Muse computer use, not MuseLink. Turn it on to allow code-based control through MuseLink. The switch is persisted; sandboxed commands are unaffected.
+
 ## [v0.7.16] - 2026-12-23
 
 ### Removed

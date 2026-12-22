@@ -48,6 +48,7 @@ export default function Roots({
 
   const busy = !!bridge.busy;
   const execEnabled = snapshot.exec_enabled;
+  const codeControlEnabled = snapshot.muselink_code_control_enabled ?? snapshot.desktop.muselink_code_control_enabled ?? false;
   const sandboxMissing = snapshot.sandbox_backend === "unsupported";
   const paused = sandboxMissing && snapshot.desktop.exec_enabled;
   const recheckSandbox = async () => {
@@ -365,6 +366,38 @@ export default function Roots({
                   </div>
                 </>
               ) : null}
+              {/* 3. MuseLink code-control switch: off (default) restricts
+                  controlling this computer by writing code through MuseLink;
+                  direct control goes through Muse computer use. */}
+              <Separator />
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="muselink-code-control-switch" className="text-sm font-medium text-foreground">
+                      {t("允许通过 MuseLink 写代码操控电脑")}
+                    </label>
+                    <Badge variant="outline" className={codeControlEnabled ? "border-status-success text-status-success" : undefined}>
+                      {codeControlEnabled ? t("代码操控") : t("已限制")}
+                    </Badge>
+                  </div>
+                  <p className="text-caption text-muted-foreground">
+                    {t("关着时（默认）限制通过 MuseLink 写代码、脚本远程操控电脑，非沙箱命令请求会被拒绝；直接操控走 Muse 电脑使用，不经过 MuseLink。开着才放行通过 MuseLink 写代码操控。沙箱内命令不受影响。")}
+                  </p>
+                </div>
+                <Switch
+                  id="muselink-code-control-switch"
+                  checked={codeControlEnabled}
+                  disabled={busy}
+                  onCheckedChange={(next) => {
+                    void bridge.run(
+                      next ? t("正在允许通过 MuseLink 写代码操控电脑") : t("正在限制通过 MuseLink 写代码操控电脑"),
+                      "set_muselink_code_control_enabled",
+                      { enabled: next },
+                      next ? t("已允许通过 MuseLink 写代码操控电脑") : t("已限制通过 MuseLink 写代码操控电脑"),
+                    );
+                  }}
+                />
+              </div>
             </CardContent>
           </Card>
         </>

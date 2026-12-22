@@ -480,6 +480,11 @@ pub struct DesktopState {
     pub device_name: String,
     pub device_name_update: Option<DeviceNameUpdate>,
     pub exec_enabled: bool,
+    /// 允许通过 MuseLink 写代码操控电脑开关：默认关闭。关闭时限制通过
+    /// MuseLink 写代码/脚本远程操控电脑，非沙箱命令请求被拒绝；直接操控
+    /// 走 Muse 电脑使用，不经过 MuseLink。旧状态文件缺字段时也为关闭。
+    #[serde(default)]
+    pub muselink_code_control_enabled: bool,
     #[serde(default = "default_true")]
     pub agent_tasks_enabled: bool,
     #[serde(default)]
@@ -526,6 +531,7 @@ impl Default for DesktopState {
             device_name: String::new(),
             device_name_update: None,
             exec_enabled: false,
+            muselink_code_control_enabled: false,
             agent_tasks_enabled: true,
             agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
             agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),

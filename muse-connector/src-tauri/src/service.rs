@@ -177,6 +177,7 @@ pub struct Snapshot {
     pub agent_tokens: Vec<AgentTokenView>,
     pub exec_supported: bool,
     pub exec_enabled: bool,
+    pub muselink_code_control_enabled: bool,
     pub exec_available: bool,
     pub sandbox_backend: crate::core::sandbox::SandboxBackend,
     pub legacy_api_enabled: bool,
@@ -421,6 +422,7 @@ impl ServiceController {
             });
         }
         let exec = ExecRuntime::new(&profile.home, desktop.exec_enabled, access.clone());
+        exec.set_muselink_code_control_enabled(desktop.muselink_code_control_enabled);
         exec.set_exec_concurrency_limit(exec_ceiling);
         exec.set_exec_memory_limit_mb(exec_memory_limit_mb);
         exec.attach_audit(Arc::new(ApiAuditSink(api.clone())));
@@ -743,6 +745,7 @@ impl ServiceController {
             agent_token_version,
             sandbox_backend,
             exec_enabled,
+            muselink_code_control_enabled: self.exec.muselink_code_control_enabled(),
             exec_available,
             agent_tokens,
             setup_error,
@@ -4146,6 +4149,35 @@ impl ServiceController {
                     "Command execution is off; pending approvals and running jobs were aborted",
                     "コマンド実行機能を無効にしました。承認待ち項目と実行中のジョブは中止されました",
                     "명령 실행 기능이 꺼졌습니다. 승인 대기 항목과 실행 중인 작업이 중단되었습니다",
+                )
+            },
+        );
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub async fn set_muselink_code_control_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _operation = self.runtime.lock().await;
+        self.update_desktop(|state| {
+            state.muselink_code_control_enabled = enabled;
+            Ok(true)
+        })?;
+        self.exec.set_muselink_code_control_enabled(enabled);
+        self.logs.runtime_entry(
+            "info",
+            &if enabled {
+                msg(
+                    "已允许通过 MuseLink 写代码操控电脑：非沙箱命令请求按原有授权放行",
+                    "Controlling this computer by writing code through MuseLink is allowed: unsandboxed command requests follow the existing grants",
+                    "MuseLink 経由でコードを書いてこのコンピューターを操作することを許可しました：非サンドボックスのコマンドリクエストは既存の許可に従います",
+                    "MuseLink로 코드를 써서 이 컴퓨터를 제어하는 것을 허용했습니다: 비샌드박스 명령 요청은 기존 승인에 따릅니다",
+                )
+            } else {
+                msg(
+                    "已限制通过 MuseLink 写代码操控电脑：非沙箱命令请求将被拒绝，待审批与运行中的非沙箱任务已中止；直接操控走 Muse 电脑使用，不经过 MuseLink",
+                    "Controlling this computer by writing code through MuseLink is restricted: unsandboxed command requests will be rejected and pending/running unsandboxed jobs were aborted; direct control goes through Muse computer use, not MuseLink",
+                    "MuseLink 経由でコードを書いてこのコンピューターを操作することを制限しました：非サンドボックスのコマンドリクエストは拒否され、承認待ち・実行中の非サンドボックスジョブは中止されました。直接操作は Muse のコンピューター操作で行い、MuseLink を経由しません",
+                    "MuseLink로 코드를 써서 이 컴퓨터를 제어하는 것을 제한했습니다: 비샌드박스 명령 요청은 거부되며 승인 대기/실행 중인 비샌드박스 작업은 중단되었습니다. 직접 제어는 Muse 컴퓨터 사용으로 하며 MuseLink를 거치지 않습니다",
                 )
             },
         );
