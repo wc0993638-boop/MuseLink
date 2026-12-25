@@ -1,3 +1,9 @@
+import {
+  LaunchModelPopover,
+  TaskModelBar,
+  modelSummary,
+  type LaunchChoice,
+} from "./cli-model";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -36,7 +42,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import { cliToolMeta } from "@/lib/cli-tools";
 import { DiffViewer } from "@/components/tasks/diff-viewer";
@@ -60,7 +66,7 @@ import {
   isReverseHandoff,
   isTerminal,
   orderClarificationOptions,
-  statusMeta,
+  taskStatusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import {
@@ -102,6 +108,10 @@ export function TaskDetail({
   defaultCliTool = null,
   cliRun = null,
   onRunWithCli,
+  onChangeNextRun,
+  savedModels = {},
+  savedEfforts = {},
+  nextRun = null,
   onStopCliRun,
   mcpClientsCount,
   hasRecentMcpClient,
@@ -145,7 +155,11 @@ export function TaskDetail({
   availableCliTools?: DetectedCliTool[];
   defaultCliTool?: LocalCliTool | null;
   cliRun?: CliRunView | null;
-  onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool) => void;
+  onChangeNextRun?: (choice: LaunchChoice | null) => void;
+  savedModels?: Partial<Record<LocalCliTool, string>>;
+  savedEfforts?: Partial<Record<LocalCliTool, string>>;
+  nextRun?: LaunchChoice | null;
+  onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool, model?: string, effort?: string) => void;
   onStopCliRun?: (task: TaskDetailView) => void;
   mcpClientsCount?: number;
   hasRecentMcpClient?: boolean;
@@ -165,7 +179,6 @@ export function TaskDetail({
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
-  const [cliMenuOpen, setCliMenuOpen] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedClarification, setSelectedClarification] = useState<{
@@ -307,12 +320,8 @@ export function TaskDetail({
     );
   }
 
-  const rawMeta = statusMeta(t, task.status);
+  const meta = taskStatusMeta(t, task);
   const shortCodeLabel = formatTaskShortCode(task.short_code);
-  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
-  const meta = isPendingHandoff
-    ? { label: t("待接手"), variant: "warning" as const, textClass: "text-status-warning" }
-    : rawMeta;
   const reverse = isReverseHandoff(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
   const showWaitingPickup =
@@ -333,6 +342,10 @@ export function TaskDetail({
   const isCanvas = mode === "canvas";
   const canArchive = isArchivable(task.status);
   const canRequeue = canRequeueTask(task);
+  const launches = task.cli_executions ?? [];
+  const lastLaunch = launches[launches.length - 1];
+  const showLaunchError = task.status === "queued" &&
+    (!lastLaunch || lastLaunch.handoff === (task.handoff_count ?? 0));
   const canPostMessage = !isTerminal(task.status) && task.status !== "awaiting_approval";
   const messages = task.messages ?? [];
   const approvalAcceptLabel = reverse ? t("确认发送") : t("确认任务");
@@ -495,7 +508,7 @@ export function TaskDetail({
     return t("{0} 回复：", answeredBy);
   };
 
-  // 精简副标题：仅展示方向与项目根目录名，超长物理路径收进悬浮提示与底部折叠技术详情
+  // 精简副标题：第一行展示「方向 + 工具 + 模型/档位」，第二行单独展示项目目录，超长物理路径收进悬浮提示
   const shortProject = task.spec.root
     ? task.spec.cwd && task.spec.cwd !== "."
       ? `${task.spec.root}/${task.spec.cwd}`
@@ -506,16 +519,50 @@ export function TaskDetail({
     : workerLabel
       ? `${museLabel} → ${workerLabel}`
       : museLabel;
-  const subtitleText = shortProject ? `${routeText} · ${shortProject}` : routeText;
-  const subtitleTitle = [
-    task.task_id,
-    task.effective_cwd || task.source_cwd,
-    task.worker
-      ? t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")
-      : "",
-  ]
+  const hasModelSummary = Boolean(
+    modelSummary(task, t) || (task.cli_executions && task.cli_executions.length > 0),
+  );
+  const routeTip = task.worker
+    ? t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")
+    : undefined;
+  const pathTip = [task.task_id, task.effective_cwd || task.source_cwd]
     .filter(Boolean)
     .join(" · ");
+
+  const subtitle = (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <div
+        className={cn(
+          "flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 leading-snug text-muted-foreground",
+          isCanvas ? "text-[11px]" : "text-xs",
+        )}
+      >
+        <AppTooltip content={routeTip} side="bottom" align="start">
+          <span className="shrink-0 font-mono">{routeText}</span>
+        </AppTooltip>
+        {hasModelSummary ? (
+          <>
+            <span aria-hidden="true" className="opacity-55">
+              ·
+            </span>
+            <TaskModelBar task={task} compact={isCanvas} />
+          </>
+        ) : null}
+      </div>
+      {shortProject ? (
+        <AppTooltip content={pathTip} side="bottom" align="start" className="max-w-sm break-all">
+          <p
+            className={cn(
+              "w-fit max-w-full truncate font-mono leading-snug text-muted-foreground/85",
+              isCanvas ? "text-[11px]" : "text-xs",
+            )}
+          >
+            {shortProject}
+          </p>
+        </AppTooltip>
+      ) : null}
+    </div>
+  );
 
   const formatMessageSender = (role: string, label: string) => {
     if (role === "user") return t("你");
@@ -550,7 +597,7 @@ export function TaskDetail({
       {upstreamDeps.length > 0 ? (
         <div className="flex flex-col gap-1.5">
           {upstreamDeps.map(({ id, record }) => {
-            const depMeta = record ? statusMeta(t, record.status) : null;
+            const depMeta = record ? taskStatusMeta(t, record) : null;
             return record && onSelectDependencyTask ? (
               <div
                 key={id}
@@ -971,7 +1018,7 @@ export function TaskDetail({
       </div>
       <div className="rounded-[10px] border border-border px-3 py-2.5">
         <span className="text-[11px] font-medium text-muted-foreground">
-          {t("明确不做（边界）")}
+          {t("明确不做")}
         </span>
         {task.spec.out_of_scope.length > 0 ? (
           <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs leading-[17px] text-muted-foreground">
@@ -1208,93 +1255,47 @@ export function TaskDetail({
           </div>
         ) : null;
 
+      const copyPickupTip = task.previous_attempt
+        ? t("复制含上次进度的交接指令，粘贴到 Cursor、终端等已接入 MCP 的新 Agent 对话中即可接续执行")
+        : t("复制任务交接指令，粘贴到 Cursor、终端等已接入本机 MCP 的任意 Agent 对话中手动接手执行");
+
       if (primaryCliTool && onRunWithCli) {
+        const choice: LaunchChoice = nextRun ?? { tool: primaryCliTool.tool };
+        const missing = !availableCliTools.some((item) => item.tool === choice.tool);
         return (
-          <div className="flex flex-col gap-2">
+          <div className="flex min-w-0 flex-col gap-2">
             {mcpSetupHintBanner}
-            <div className={stickyRowClass}>
-              <span className="min-w-0 text-xs text-muted-foreground">
-                {task.previous_attempt
-                  ? t("可直接启动本机工具接续上次进度，或复制指令给其他 Agent")
-                  : t("可直接启动本机工具开始执行，或复制指令给其他 Agent")}
-              </span>
-              <div className={cn("flex flex-wrap items-center gap-2", !isCanvas && "shrink-0")}>
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <AppTooltip content={copyPickupTip} side="top" align="start">
                 <Button
                   size="sm"
                   variant="outline"
                   className={stickyBtnClass}
                   onClick={() => void copyPickupPrompt()}
                 >
-                  {pickupCopied ? (
-                    <Check data-icon="inline-start" className="size-3.5" />
-                  ) : (
-                    <Copy data-icon="inline-start" className="size-3.5" />
-                  )}
+                  {pickupCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
                   {pickupCopied ? t("已复制") : t("复制任务指令")}
                 </Button>
-                {availableCliTools.length > 1 ? (
-                  <div className="inline-flex items-center">
-                    <Button
-                      size="sm"
-                      disabled={busy}
-                      className={cn(stickyBtnClass, "rounded-r-none")}
-                      onClick={() => onRunWithCli(task, primaryCliTool.tool)}
-                    >
-                      <Play data-icon="inline-start" className="size-3.5" />
-                      {t("立即执行（{0}）", primaryCliTool.label)}
-                    </Button>
-                    <Popover open={cliMenuOpen} onOpenChange={setCliMenuOpen}>
-                      <PopoverTrigger asChild>
-                        <Button
-                          size="sm"
-                          disabled={busy}
-                          aria-label={t("选择执行工具")}
-                          className={cn(
-                            stickyBtnClass,
-                            "rounded-l-none border-l border-primary-foreground/20 px-1.5",
-                          )}
-                        >
-                          <ChevronDown className="size-3.5" />
-                        </Button>
-                      </PopoverTrigger>
-                      <PopoverContent
-                        align="end"
-                        sideOffset={6}
-                        className="w-[180px] rounded-lg border-border bg-popover p-1.5"
-                      >
-                        <div className="flex flex-col gap-0.5 text-xs">
-                          {availableCliTools.map((item) => (
-                            <button
-                              key={item.tool}
-                              type="button"
-                              onClick={() => {
-                                setCliMenuOpen(false);
-                                onRunWithCli(task, item.tool);
-                              }}
-                              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
-                            >
-                              <AgentBrandLogo
-                                brand={cliToolMeta(item.tool).brand}
-                                className="size-3.5 shrink-0"
-                              />
-                              <span>{t("用 {0} 执行", item.label)}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </PopoverContent>
-                    </Popover>
-                  </div>
-                ) : (
-                  <Button
-                    size="sm"
-                    disabled={busy}
-                    className={stickyBtnClass}
-                    onClick={() => onRunWithCli(task, primaryCliTool.tool)}
-                  >
-                    <Play data-icon="inline-start" className="size-3.5" />
-                    {t("立即执行（{0}）", primaryCliTool.label)}
-                  </Button>
-                )}
+              </AppTooltip>
+              <div className="flex min-w-0 max-w-full flex-1 basis-64 items-center justify-end gap-2">
+                <LaunchModelPopover
+                  choice={choice}
+                  saved={savedModels}
+                  savedEfforts={savedEfforts}
+                  tools={availableCliTools}
+                  disabled={busy}
+                  buttonClassName={stickyBtnClass}
+                  onApply={(next) => onChangeNextRun?.(next)}
+                />
+                <Button
+                  size="sm"
+                  disabled={busy || missing}
+                  className={stickyBtnClass}
+                  onClick={() => onRunWithCli(task, choice.tool, choice.model, choice.effort)}
+                >
+                  <Play data-icon="inline-start" className="size-3.5" />
+                  {t("立即执行")}
+                </Button>
               </div>
             </div>
           </div>
@@ -1310,14 +1311,16 @@ export function TaskDetail({
                 ? t("复制后发给新 Agent，即可接续上次进度")
                 : t("复制后发给本机 Agent，即可开始执行任务")}
             </span>
-            <Button size="sm" className={stickyBtnClass} onClick={() => void copyPickupPrompt()}>
-              {pickupCopied ? (
-                <Check data-icon="inline-start" className="size-3.5" />
-              ) : (
-                <Copy data-icon="inline-start" className="size-3.5" />
-              )}
-              {pickupCopied ? t("已复制") : t("复制任务指令")}
-            </Button>
+            <AppTooltip content={copyPickupTip} side="top" align="end">
+              <Button size="sm" className={stickyBtnClass} onClick={() => void copyPickupPrompt()}>
+                {pickupCopied ? (
+                  <Check data-icon="inline-start" className="size-3.5" />
+                ) : (
+                  <Copy data-icon="inline-start" className="size-3.5" />
+                )}
+                {pickupCopied ? t("已复制") : t("复制任务指令")}
+              </Button>
+            </AppTooltip>
           </div>
         </div>
       );
@@ -1457,10 +1460,14 @@ export function TaskDetail({
         </div>
       );
     }
-    if (task.host_restarted_stale && !isTerminal(task.status) && canRequeue) {
+    if ((task.cli_interrupted || task.host_restarted_stale) && !isTerminal(task.status) && canRequeue) {
       return (
         <div className={stickyRowClass}>
-          <span className="text-xs text-status-warning">{t("应用或电脑曾重启，原 Agent 会话可能已断开")}</span>
+          <span role="status" className="text-xs text-status-warning">
+            {task.cli_interrupted
+              ? t("{0} 已退出，尚未提交结果。", workerLabel)
+              : t("应用或电脑曾重启，原 Agent 会话可能已断开")}
+          </span>
           <Button
             size="sm"
             variant="warning"
@@ -1469,7 +1476,7 @@ export function TaskDetail({
             onClick={() => onRequeue(task)}
           >
             <RotateCcw data-icon="inline-start" className="size-3.5" />
-            {t("更换 Agent 接手")}
+            {task.cli_interrupted ? t("重新开放接手") : t("更换 Agent 接手")}
           </Button>
         </div>
       );
@@ -1525,7 +1532,8 @@ export function TaskDetail({
 
   const stickyHasRequeue =
     canRequeue &&
-    ((task.host_restarted_stale && !isTerminal(task.status)) ||
+    (task.cli_interrupted ||
+      (task.host_restarted_stale && !isTerminal(task.status)) ||
       task.status === "running" ||
       task.status === "timed_out" ||
       task.status === "failed" ||
@@ -1653,15 +1661,14 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {cliRun?.state === "failed" && task.status === "queued" ? (
+      {cliRun?.state === "failed" && (task.cli_interrupted || showLaunchError) ? (
         <div className="flex flex-col gap-1.5 rounded-[10px] border border-status-error/40 bg-status-error/10 p-3 text-xs text-status-error">
           <span className="inline-flex items-center gap-1.5 font-medium">
             <AlertTriangle className="size-4 shrink-0" />
             <span>
-              {t(
-                "启动 {0} 执行未成功",
-                cliToolMeta(cliRun.tool).label,
-              )}
+              {task.cli_interrupted
+                ? t("执行进程异常")
+                : t("启动 {0} 执行未成功", cliToolMeta(cliRun.tool).label)}
             </span>
           </span>
           {cliRun.error ? (
@@ -1694,8 +1701,13 @@ export function TaskDetail({
             cliRun?.state === "starting" ||
             cliRun?.state === "running" ||
             cliRun?.state === "stopped";
+          const previousWorker = task.previous_attempt.worker?.worker_id;
+          const previousCliExited = previousWorker && launches.some(
+            (run) => run.claimed && run.finished_at && run.worker_id === previousWorker &&
+              run.handoff + 1 === task.handoff_count,
+          );
           const showExternalStopHint =
-            task.status === "queued" && !releasedByWorker && !managedCliHandled;
+            task.status === "queued" && !releasedByWorker && !managedCliHandled && !previousCliExited;
           const externalAgentLabel = getExternalAgentLabel(task);
           return (
             <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-card/60 p-3 text-xs">
@@ -1925,13 +1937,14 @@ export function TaskDetail({
                             {item.action}
                           </span>
                           {item.reversible === false ? (
-                            <Badge
-                              variant="warning"
-                              title={t("由 Agent 自报，MuseLink 无法自动回滚或验证仓库外操作")}
-                              className="shrink-0 px-1.5 py-0 text-[10px]"
-                            >
-                              {t("不可逆")}
-                            </Badge>
+                            <AppTooltip content={t("由 Agent 自报，MuseLink 无法自动回滚或验证仓库外操作")}>
+                              <Badge
+                                variant="warning"
+                                className="shrink-0 px-1.5 py-0 text-[10px]"
+                              >
+                                {t("不可逆")}
+                              </Badge>
+                            </AppTooltip>
                           ) : null}
                         </div>
                         {item.target ? (
@@ -2084,7 +2097,7 @@ export function TaskDetail({
             {!isDependencyBlockedFocus && upstreamDeps.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 {upstreamDeps.map(({ id, record }) => {
-                  const depMeta = record ? statusMeta(t, record.status) : null;
+                  const depMeta = record ? taskStatusMeta(t, record) : null;
                   return record && onSelectDependencyTask ? (
                     <button
                       key={id}
@@ -2131,7 +2144,7 @@ export function TaskDetail({
               <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
               {t("执行记录与目录")}
             </span>
-            <span className="text-[11px] tabular-nums opacity-75">{task.events.length}</span>
+            {task.events.length > 0 && <span className="text-[11px] tabular-nums opacity-75">{task.events.length}</span>}
           </summary>
           <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
             {task.effective_cwd ? (
@@ -2226,21 +2239,15 @@ export function TaskDetail({
               </div>
               <h3 className="break-words text-sm leading-5 font-bold text-foreground [overflow-wrap:anywhere]">
                 {shortCodeLabel ? (
-                  <span
-                    title={t("任务编号 {0}", shortCodeLabel)}
-                    className="mr-1.5 font-mono font-medium text-muted-foreground tabular-nums"
-                  >
-                    {shortCodeLabel}
-                  </span>
+                  <AppTooltip content={t("任务编号 {0}", shortCodeLabel)}>
+                    <span className="mr-1.5 font-mono font-medium text-muted-foreground tabular-nums">
+                      {shortCodeLabel}
+                    </span>
+                  </AppTooltip>
                 ) : null}
                 {task.spec.title}
               </h3>
-              <p
-                title={subtitleTitle}
-                className="truncate font-mono text-[11px] leading-snug text-muted-foreground"
-              >
-                {subtitleText}
-              </p>
+              {subtitle}
             </div>
             {bodyContent}
           </div>
@@ -2283,15 +2290,16 @@ export function TaskDetail({
               {spaceLabel ?? ""}
             </span>
             {onEditSpaceContext ? (
-              <button
-                type="button"
-                onClick={onEditSpaceContext}
-                className="hidden shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:inline-flex"
-                title={spaceDescription || t("编辑空间")}
-              >
-                <Pencil className="size-3" />
-                {spaceDescription ? t("空间说明") : t("添加空间说明")}
-              </button>
+              <AppTooltip content={spaceDescription || t("编辑空间")}>
+                <button
+                  type="button"
+                  onClick={onEditSpaceContext}
+                  className="hidden shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:inline-flex"
+                >
+                  <Pencil className="size-3" />
+                  {spaceDescription ? t("空间说明") : t("添加空间说明")}
+                </button>
+              </AppTooltip>
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -2329,12 +2337,11 @@ export function TaskDetail({
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="min-w-0 break-words text-[15px] leading-6 font-semibold text-foreground [overflow-wrap:anywhere]">
                 {shortCodeLabel ? (
-                  <span
-                    title={t("任务编号 {0}", shortCodeLabel)}
-                    className="mr-1.5 font-mono font-medium text-muted-foreground tabular-nums"
-                  >
-                    {shortCodeLabel}
-                  </span>
+                  <AppTooltip content={t("任务编号 {0}", shortCodeLabel)}>
+                    <span className="mr-1.5 font-mono font-medium text-muted-foreground tabular-nums">
+                      {shortCodeLabel}
+                    </span>
+                  </AppTooltip>
                 ) : null}
                 {task.spec.title}
               </h2>
@@ -2358,12 +2365,7 @@ export function TaskDetail({
                 </Badge>
               ) : null}
             </div>
-            <p
-              title={subtitleTitle}
-              className="truncate font-mono text-xs leading-snug text-muted-foreground"
-            >
-              {subtitleText}
-            </p>
+            {subtitle}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {canRequeue && !stickyHasRequeue ? (

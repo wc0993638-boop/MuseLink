@@ -1,3 +1,4 @@
+import { ModelLabel, modelSummary } from "./cli-model";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -21,7 +22,7 @@ import { useLanguage } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import {
   buildSpacePickupPrompt,
@@ -32,7 +33,7 @@ import {
   isReverseHandoff,
   isTerminal,
   sortActiveTasks,
-  statusMeta,
+  taskStatusMeta,
 } from "@/components/tasks/task-meta";
 import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
@@ -47,11 +48,8 @@ function TaskTreeItem({
   onSelect: () => void;
 }) {
   const { t } = useLanguage();
-  const meta = statusMeta(t, task.status);
+  const meta = taskStatusMeta(t, task);
   const shortCodeLabel = formatTaskShortCode(task.short_code);
-  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
-  const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
-  const statusTextClass = isPendingHandoff ? "text-status-warning" : meta.textClass;
   const reverse = isReverseHandoff(task);
   const pendingMerge = task.status === "completed" && hasPendingWorktreeMerge(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
@@ -65,10 +63,17 @@ function TaskTreeItem({
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
     (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
+  const modelInfo = modelSummary(task, t);
   const routeTooltip = reverse
     ? `${workerLabel} → ${museLabel} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
     : task.worker
-      ? `${museLabel} → ${workerLabel} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
+      ? [
+          `${museLabel} → ${workerLabel}`,
+          modelInfo?.title,
+          t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。"),
+        ]
+          .filter(Boolean)
+          .join(" · ")
       : showWaitingPickup
         ? `${museLabel} → ${t("等待接取")}`
         : museLabel;
@@ -104,19 +109,17 @@ function TaskTreeItem({
           <span
             className={cn(
               "text-[10px] leading-[15px] font-medium whitespace-nowrap",
-              statusTextClass,
+              meta.textClass,
             )}
           >
-            {statusLabel}
+            {meta.label}
           </span>
         </div>
       </div>
 
-      <div
-        className="flex items-center gap-1.5 text-[11px] leading-none text-muted-foreground"
-        title={routeTooltip}
-      >
-        <span className="inline-flex min-w-0 items-center gap-1">
+      <div className="flex items-center gap-1.5 text-[11px] leading-none text-muted-foreground">
+        <AppTooltip content={routeTooltip} side="right">
+          <span className="inline-flex min-w-0 items-center gap-1">
           {reverse ? (
             <>
               <AgentBrandLogo
@@ -138,6 +141,7 @@ function TaskTreeItem({
                     workerName={task.worker.worker_name}
                     className="size-3.5 text-foreground/90"
                   />
+                  <ModelLabel task={task} />
                 </>
               ) : showWaitingPickup ? (
                 <>
@@ -149,7 +153,8 @@ function TaskTreeItem({
               ) : null}
             </>
           )}
-        </span>
+          </span>
+        </AppTooltip>
 
         {task.host_restarted_stale ? (
           <Tooltip>
@@ -163,7 +168,7 @@ function TaskTreeItem({
         ) : pendingMerge ? (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="ml-auto inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-link-accent">
+              <span className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] text-link-accent">
                 <GitBranch className="size-3" />
                 {t("待合并")}
               </span>
@@ -263,37 +268,57 @@ export function SpaceActionMenu({
 
           {!isDefault ? (
             <>
-              <button
-                type="button"
-                disabled={hasArchiveBlockingTasks}
-                title={hasArchiveBlockingTasks ? t("此空间仍有进行中的任务，请等待完成后再归档。") : undefined}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenChange(false);
-                  onArchiveSpace(space, spaceLabel);
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45"
+              <AppTooltip
+                side="right"
+                content={
+                  hasArchiveBlockingTasks
+                    ? t("此空间仍有进行中的任务，请等待完成后再归档。")
+                    : undefined
+                }
               >
-                <Archive className="size-[13px] shrink-0 text-muted-foreground" />
-                <span>{t("归档此空间")}</span>
-              </button>
+                <span className="block w-full">
+                  <button
+                    type="button"
+                    disabled={hasArchiveBlockingTasks}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenChange(false);
+                      onArchiveSpace(space, spaceLabel);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45"
+                  >
+                    <Archive className="size-[13px] shrink-0 text-muted-foreground" />
+                    <span>{t("归档此空间")}</span>
+                  </button>
+                </span>
+              </AppTooltip>
 
               <Separator className="my-0.5" />
 
-              <button
-                type="button"
-                disabled={hasActiveTasks}
-                title={hasActiveTasks ? t("此空间仍有进行中的任务，请等待完成后再删除。") : undefined}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenChange(false);
-                  onDeleteSpace(space.space_id, spaceLabel);
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-45"
+              <AppTooltip
+                side="right"
+                content={
+                  hasActiveTasks
+                    ? t("此空间仍有进行中的任务，请等待完成后再删除。")
+                    : undefined
+                }
               >
-                <Trash2 className="size-[13px] shrink-0" />
-                <span>{t("删除空间")}</span>
-              </button>
+                <span className="block w-full">
+                  <button
+                    type="button"
+                    disabled={hasActiveTasks}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenChange(false);
+                      onDeleteSpace(space.space_id, spaceLabel);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-45"
+                  >
+                    <Trash2 className="size-[13px] shrink-0" />
+                    <span>{t("删除空间")}</span>
+                  </button>
+                </span>
+              </AppTooltip>
             </>
           ) : null}
         </div>

@@ -330,6 +330,8 @@ impl AgentTaskRuntime {
         let actor = format!("worker:{}", worker.worker_id);
         let short_code = st.allocate_short_code();
         let mut task = TaskRecord {
+            cli_executions: Vec::new(),
+            mcp_reported_model: None,
             previous_attempt: None,
             short_code,
             failed_attempts: vec![],

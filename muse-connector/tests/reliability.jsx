@@ -2,6 +2,8 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { flushSync } from "react-dom";
+import Tasks from "@/pages/tasks";
+import Connect from "@/components/local-mcp-card";
 import Roots from "@/pages/roots";
 import Logs from "@/pages/logs";
 import Settings from "@/pages/settings";
@@ -33,6 +35,26 @@ window.__TAURI_INTERNALS__ = {
     if (command === "can_prune_audit") {
       if (window.deferCanPrune) return new Promise(resolve => { window.resolveCanPrune = resolve; });
       return !window.unreadableStore;
+    }
+    if (command === "list_agent_tasks") return state.taskRows;
+    if (command === "cli_model_config") {
+      return {
+        configured: { codex: { name: "local-profile", source: "user", alias: false, effort: "medium" } },
+        recent: { codex: ["custom/model"] },
+        available: { codex: ["gpt-6.3-astra"], claude: ["sonnet", "opus"] },
+        model_labels: { antigravity: { "model-one": "Model One (High)" } },
+        effort_options: {
+          codex: { "gpt-6.3-astra": ["low", "high", "xhigh", "persistent"], "__default__": ["low", "medium", "high"] },
+          claude: { "__default__": ["low", "medium", "high", "xhigh", "max"] },
+          antigravity: { "__default__": ["none", "low", "medium", "high", "xhigh", "max"] },
+        },
+      };
+    }
+    if (command === "agy_models") {
+      return [
+        { id: "model-one", label: "Model One" },
+        { id: "model-two", label: "Model Two" },
+      ];
     }
     if (command === "check_legacy") return null;
     if (command === "get_snapshot") return new Promise(resolve => window.pendingSnapshots.push(resolve));
@@ -125,6 +147,25 @@ window.renderQA = (patch) => {
         if (state.fail) return { ok: false, error: "save failed" };
         window.renderQA({ file_access: args.policy });
       }
+      if (command === "set_cli_models") {
+        const models = { ...state.desktop.agent_task_cli_models };
+        const efforts = { ...state.desktop.agent_task_cli_efforts };
+        for (const [tool, name] of Object.entries(args.changes ?? {})) {
+          if (name) models[tool] = name;
+          else delete models[tool];
+        }
+        for (const [tool, level] of Object.entries(args.effortChanges ?? {})) {
+          if (level) efforts[tool] = level;
+          else delete efforts[tool];
+        }
+        window.renderQA({
+          desktop: {
+            ...state.desktop,
+            agent_task_cli_models: models,
+            agent_task_cli_efforts: efforts,
+          },
+        });
+      }
       if (command === "save_search_backend") {
         if (state.failSearchBackend) return { ok: false, error: "invalid executable" };
         const nextDesktop = { ...(bridge.snapshot.desktop ?? {}), search_backend: args.settings };
@@ -140,7 +181,13 @@ window.renderQA = (patch) => {
   flushSync(() => root.render(
     <LanguageProvider language={state.language ?? "zh-CN"}>
       <TooltipProvider>
-        {state.view === "timer" ? (
+        {state.view === "connect" ? (
+          <div className="mx-auto max-w-3xl">
+            <Connect bridge={bridge} snapshot={bridge.snapshot} confirm={() => {}} />
+          </div>
+        ) : state.view === "page" ? (
+          <div className="flex h-screen"><Tasks bridge={bridge} confirm={() => {}} /></div>
+        ) : state.view === "timer" ? (
           <>
             <GrantAnnouncements snapshot={bridge.snapshot} />
             {state.timed_grants.map(grant => <GrantTime key={grant.grant_id} snapshot={bridge.snapshot} expires={grant.expires_at_ms} />)}

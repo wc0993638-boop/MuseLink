@@ -348,21 +348,31 @@ async fn clear_mcp_clients(state: tauri::State<'_, Services>) -> Result<(), Stri
 async fn list_agent_tasks(
     space_id: Option<String>,
     state: tauri::State<'_, Services>,
-) -> Result<Vec<core::agent_tasks::TaskDetailView>, String> {
+) -> Result<Vec<core::cli_model::DesktopTask>, String> {
     let controller = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || controller.list_agent_tasks(space_id.as_deref()))
-        .await
-        .map_err(|_| "failed to list agent tasks".to_owned())
+    tauri::async_runtime::spawn_blocking(move || {
+        controller
+            .list_agent_tasks(space_id.as_deref())
+            .into_iter()
+            .map(|t| controller.desktop_task(t))
+            .collect()
+    })
+    .await
+    .map_err(|_| "failed to list agent tasks".to_owned())
 }
 #[tauri::command]
 async fn get_agent_task(
     task_id: String,
     state: tauri::State<'_, Services>,
-) -> Result<Option<core::agent_tasks::TaskDetailView>, String> {
+) -> Result<Option<core::cli_model::DesktopTask>, String> {
     let controller = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || controller.get_agent_task(&task_id))
-        .await
-        .map_err(|_| "failed to load agent task".to_owned())
+    tauri::async_runtime::spawn_blocking(move || {
+        controller
+            .get_agent_task(&task_id)
+            .map(|t| controller.desktop_task(t))
+    })
+    .await
+    .map_err(|_| "failed to load agent task".to_owned())
 }
 #[tauri::command]
 async fn decide_agent_task_approval(
@@ -474,15 +484,48 @@ async fn refresh_local_cli_tools(
         .map_err(|_| "failed to detect local CLI tools".to_owned())
 }
 #[tauri::command]
+async fn set_cli_models(
+    changes: Option<std::collections::BTreeMap<core::cli_runner::LocalCliTool, String>>,
+    effort_changes: Option<std::collections::BTreeMap<core::cli_runner::LocalCliTool, String>>,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    let model_changes = changes.unwrap_or_default();
+    let efforts = effort_changes.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || controller.set_cli_models(model_changes, efforts))
+        .await
+        .map_err(|_| "failed to save CLI model settings".to_owned())?
+}
+#[tauri::command]
+async fn agy_models(
+    refresh: Option<bool>,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::cli_model::AgyModelEntry>, String> {
+    Ok(state.agy_models(refresh.unwrap_or(false)).await)
+}
+#[tauri::command]
+async fn cli_model_config(
+    state: tauri::State<'_, Services>,
+) -> Result<core::cli_model::ModelChoices, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.cli_model_config())
+        .await
+        .map_err(|_| "failed to read CLI configuration".to_owned())
+}
+#[tauri::command]
 async fn run_agent_task_with_cli(
+    model: Option<String>,
+    effort: Option<String>,
     task_id: String,
     tool: Option<core::cli_runner::LocalCliTool>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::cli_runner::CliRunView, String> {
     let controller = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || controller.run_agent_task_with_cli(&task_id, tool))
-        .await
-        .map_err(|_| "failed to run task with local CLI".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.run_agent_task_with_cli(model.as_deref(), effort.as_deref(), &task_id, tool)
+    })
+    .await
+    .map_err(|_| "failed to run task with local CLI".to_owned())?
 }
 #[tauri::command]
 async fn stop_agent_task_cli_run(
@@ -3410,6 +3453,9 @@ pub fn run() {
             set_agent_task_cli_settings,
             set_agent_task_cli_path,
             refresh_local_cli_tools,
+            set_cli_models,
+            cli_model_config,
+            agy_models,
             run_agent_task_with_cli,
             stop_agent_task_cli_run,
             create_task_space,
