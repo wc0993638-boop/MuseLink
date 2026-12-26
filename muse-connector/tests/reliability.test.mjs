@@ -1253,7 +1253,7 @@ test("model manager stays compact and saves edits together", async t => {
   assert.equal(await manage.getAttribute("aria-expanded"), "false");
   await manage.click();
   await page.getByRole("button", {name: /Codex · Model/}).click();
-  await page.getByRole("button", {name: "Use CLI default", exact:true}).click();
+  await page.getByRole("button", {name: "No model override", exact:true}).click();
   await page.getByRole("combobox", {name: /Codex · Reasoning effort/}).click();
   await page.getByRole("option", {name: "High", exact:true}).click();
   await page.getByRole("button", {name: /Antigravity · Model/}).click();
@@ -1265,7 +1265,7 @@ test("model manager stays compact and saves edits together", async t => {
     command:"set_cli_models",
     args:{changes:{codex:"",antigravity:"model-two"}, effortChanges:{codex:"high"}},
   });
-  await page.getByText("Codex · Use CLI default · High", {exact:true}).waitFor();
+  await page.getByText("Codex · No model override · High", {exact:true}).waitFor();
 });
 
 test("choosing a model directly from the dropdown never starts a task and overrides last one run", async t => {
@@ -1280,16 +1280,15 @@ test("choosing a model directly from the dropdown never starts a task and overri
       await search.fill(model);
       await search.press("Enter");
     } else {
-      await search.press("ArrowDown");
-      await page.keyboard.press("ArrowDown");
+      await search.press("ArrowUp");
       await page.keyboard.press("Enter");
     }
     assert.equal((await calls()).length, model ? 0 : 1);
-    assert.ok((await choose.innerText()).includes(model || "CLI default"));
+    assert.ok((await choose.innerText()).includes(model || "No model override"));
     await run.click();
     const expectedArgs = model
-      ? {taskId:"qa", tool:"codex", model, effort:"high"}
-      : {taskId:"qa", tool:"codex", model};
+      ? {taskId:"qa", tool:"codex", model, effort:"high", expectedChangeSeq:0}
+      : {taskId:"qa", tool:"codex", model, expectedChangeSeq:0};
     assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:expectedArgs});
     await page.getByText("Codex · saved-model", {exact:true}).waitFor();
   }
@@ -1329,7 +1328,7 @@ test("model dropdown searches local candidates, cancels cleanly, and switches to
   const bounds = await run.boundingBox();
   assert.ok(bounds.x + bounds.width <= 680 && bounds.y + bounds.height <= 500);
   await run.click();
-  assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name}});
+  assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name,expectedChangeSeq:0}});
 });
 
 test("task model summaries show configured, alias, MCP self-report, and Unknown for legacy tasks", async t => {
@@ -1373,7 +1372,7 @@ test("interrupted launch replaces running in list and canvas and requires confir
   const task = {...claimedTask, cli_interrupted:true, cli_executions:[{...endedRun, outcome:"failed", reported:[]}]};
   const run = {task_id:task.task_id, tool:"claude", state:"failed", error:"Command unavailable"};
   const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[task],
-    cli_runner:{...modelState.cli_runner, runs:[run]}});
+    cli_runner:{...modelState.cli_runner, auto_run_enabled:true, runs:[run]}});
   await page.setViewportSize({width:1050,height:700});
   await page.getByRole("button",{name:/Default space/}).first().click();
   const interrupted = page.getByText("Interrupted", {exact:true});
@@ -1384,6 +1383,7 @@ test("interrupted launch replaces running in list and canvas and requires confir
   const reopen = page.getByRole("button",{name:"Reopen task",exact:true});
   await reopen.click();
   const dialog = page.getByRole("dialog");
+  await dialog.getByText(/Reopening does not start the task automatically/).waitFor();
   await dialog.getByRole("button",{name:"Cancel"}).click();
   assert.deepEqual(await calls(),[]);
   await page.getByText("Canvas view",{exact:true}).click();
@@ -1468,7 +1468,7 @@ test("switching to a model that does not support the current effort clears incom
   await run.click();
   assert.deepEqual((await calls()).at(-1), {
     command: "run_agent_task_with_cli",
-    args: {taskId:"qa", tool:"codex", model:"gpt-6.3-astra"},
+    args: {taskId:"qa", tool:"codex", model:"gpt-6.3-astra", expectedChangeSeq:0},
   });
 
   // 2. DefaultEditor: selecting medium then switching to gpt-6.3-astra resets effort to CLI default
@@ -1485,4 +1485,781 @@ test("switching to a model that does not support the current effort clears incom
     command: "set_cli_models",
     args: {changes:{codex:"gpt-6.3-astra"}, effortChanges:{codex:""}},
   });
+});
+
+test("model search promotes exact delimited short prefixes, syncs keyboard highlight with Enter, and respects IME composition", async t => {
+  const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  assert.equal(await items.nth(0).innerText(), "Use “gpt-6.3”");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).innerText(), "gpt-6.3-astra");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), null);
+
+  // Simulated IME composition Enter must not commit prematurely.
+  await search.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true, isComposing:true}));
+  });
+  assert.equal(await search.isVisible(), true);
+
+  // ArrowDown moves highlight to the suffixed candidate and Enter picks that highlighted item.
+  await search.press("ArrowDown");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
+
+  // Re-opening and typing the short prefix again keeps the exact custom ID highlighted first on Enter.
+  await choose.click();
+  await search.fill("gpt-6.3");
+  assert.equal(await items.nth(0).innerText(), "Use “gpt-6.3”");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
+});
+
+test("targeted tasks show assignment badge, preselect target tool, warn on override, and invoke reassign IPC", async t => {
+  const targetedTask = {
+    ...modelTask,
+    last_change_seq: 7,
+    target_worker: "claude",
+    effective_target_worker: "claude",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "claude"},
+  };
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[targetedTask]});
+
+  // Bottom launch picker keeps its brand badge and focuses on model selection without duplicating tool switching.
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  assert.match(await choose.getAttribute("aria-label"), /Claude Code/);
+
+  await choose.click();
+  assert.equal(await page.getByRole("group", {name:"Execution tool"}).count(), 0);
+  await page.keyboard.press("Escape");
+
+  // Inline route assignment lets user reassign directly with expectedChangeSeq.
+  const badgeBtn = page.getByRole("button", {name:"Execution tool · Claude Code"});
+  await badgeBtn.click();
+  await page.getByText("Reassign execution tool").waitFor();
+  await page.getByRole("button", {name:"Codex", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:"codex", expectedChangeSeq:7},
+  });
+});
+
+test("connect agent displays Codex Desktop detection source and toggles allowed auto-run tools", async t => {
+  const desktopTools = [
+    {tool:"codex", label:"Codex", available:true, source:"desktop_app", source_detail:"Codex Desktop", executable:"C:\\Program Files\\Codex\\resources\\codex.exe"},
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+    {tool:"antigravity", label:"Antigravity", available:false, source:"none"},
+  ];
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: desktopTools,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: true,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+
+  await page.getByText("Available · Desktop").waitFor();
+  const group = page.getByRole("group", {name:"Allowed auto-run tools"});
+  await group.getByRole("button", {name:"Codex", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:["codex", "claude"]},
+  });
+
+  await group.getByRole("button", {name:"Claude Code", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:[]},
+  });
+});
+
+test("connect agent blocks auto-run toggle when allow-list is empty and allows revoking unavailable checked tools", async t => {
+  const mixedTools = [
+    {tool:"codex", label:"Codex", available:false, source:"none"},
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+  ];
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: mixedTools,
+      allowed_auto_tools: ["codex"],
+      auto_run_enabled: false,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+
+  // P0-02: No available tool is allowed -> total switch is disabled and hint is shown.
+  const toggle = page.getByRole("switch", {name:"Auto-start tasks after confirmation"});
+  assert.equal(await toggle.isDisabled(), true);
+  await page.getByText("Select at least one available tool below before turning on automatic execution").waitFor();
+
+  // P1-04: Unavailable Codex is checked, so user CAN still click to revoke it.
+  const group = page.getByRole("group", {name:"Allowed auto-run tools"});
+  const codexBtn = group.getByRole("button", {name:"Codex", exact:true});
+  assert.equal(await codexBtn.isDisabled(), false);
+  await codexBtn.click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:[]},
+  });
+
+  // Edge case: when auto_run_enabled is already true but no available tool remains allowed, show explicit warning.
+  const {page: pageOn} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: mixedTools,
+      allowed_auto_tools: [],
+      auto_run_enabled: true,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+  await pageOn.getByText("Automatic execution is on, but no currently available tool is allowed; tasks will stay queued").waitFor();
+});
+
+test("unavailable targeted task disables direct run and targeted launch passes expectedChangeSeq", async t => {
+  const onlyClaude = [
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+    {tool:"codex", label:"Codex", available:false, source:"none"},
+  ];
+  const unavailableTargetTask = {
+    ...modelTask,
+    last_change_seq: 11,
+    target_worker: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "codex"},
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_runner: {
+      detected_tools: onlyClaude,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: false,
+      auto_run_tool: "claude",
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+    taskRows: [unavailableTargetTask],
+  });
+
+  // P1-05: Direct run button is disabled when targeted Codex is unavailable (no silent fallback to Claude).
+  const runBtn = page.getByRole("button", {name:"Run now"});
+  assert.equal(await runBtn.isDisabled(), true);
+
+  // Reassigning an unavailable targeted task goes through the single inline route control above.
+  assert.equal(await page.getByRole("button", {name:/Choose tool and model/}).count(), 0);
+  await page.getByRole("button", {name:"Execution tool · Codex"}).click();
+  await page.getByRole("button", {name:"Claude Code", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:"claude", expectedChangeSeq:11},
+  });
+
+  // Ready targeted task omits explicit tool override when unchanged and sends expectedChangeSeq (P1-06).
+  const readyClaudeTask = {
+    ...unavailableTargetTask,
+    last_change_seq: 12,
+    target_worker: "claude",
+    effective_target_worker: "claude",
+    spec: {...modelTask.spec, target_worker: "claude"},
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_runner: {
+      detected_tools: onlyClaude,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: false,
+      auto_run_tool: "claude",
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+    taskRows: [readyClaudeTask],
+  });
+  await page2.getByRole("button", {name:"Run now"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "run_agent_task_with_cli",
+    args: {taskId:"qa", model:undefined, expectedChangeSeq:12},
+  });
+});
+
+test("model search promotes existing exact ID over suffixed recent match and syncs Tab + ArrowDown + Enter focus", async t => {
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_models: {
+      configured: {},
+      recent: {codex: ["gpt-6.3-astra"]},
+      available: {codex: ["gpt-6.3"]},
+      model_labels: {},
+      effort_options: {},
+    },
+    taskRows: [modelTask],
+  });
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  // P1-10: Existing exact match `gpt-6.3` in available group is promoted ahead of `gpt-6.3-astra` in recent group.
+  assert.equal(await items.nth(0).innerText(), "gpt-6.3");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).innerText(), "gpt-6.3-astra");
+
+  // P1-11: Tab into first model button, press ArrowDown, then press Enter -> picks second item consistently.
+  await search.press("Tab");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
+  await page.keyboard.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
+});
+
+test("external MCP target (Cursor) shows neutral MCP guidance instead of unavailable warning and restores original after override", async t => {
+  const cursorTask = {
+    ...modelTask,
+    last_change_seq: 15,
+    target_worker: "cursor",
+    effective_target_worker: "cursor",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "cursor"},
+  };
+  const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[cursorTask]});
+
+  await page.getByRole("button", {name:"Execution tool · Cursor"}).waitFor();
+  await page.getByText("Locked to Cursor (other Agents cannot claim it). Copy the prompt for Cursor, or reassign above.").waitFor();
+  assert.equal(await page.getByText(/currently unavailable/i).count(), 0);
+  assert.equal(await page.getByRole("button", {name:"Run now"}).count(), 0);
+  await page.getByRole("button", {name:"Copy for Cursor"}).waitFor();
+
+  // When overridden to Codex, header menu offers restoring back to Cursor.
+  const overriddenCursorTask = {
+    ...cursorTask,
+    last_change_seq: 16,
+    routing_override: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 1,
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {...modelState, view:"page", taskRows:[overriddenCursorTask]});
+  await page2.getByRole("button", {name:"Execution tool · Codex"}).click();
+  await page2.getByRole("button", {name:"Restore original (Cursor)"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:null, expectedChangeSeq:16},
+  });
+});
+
+test("post-merge unmerged worktree requires destructive discard with forceUnmerged=true while clean merged uses safe cleanup", async t => {
+  const postMergeDirtyTask = {
+    ...modelTask,
+    status: "completed",
+    last_change_seq: 21,
+    worktree_branch: "muselink/qa-post-merge",
+    worktree_merged: true,
+    worktree_cleaned: false,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 1024, handoff_bytes: 0, worktree_bytes: 4096, total_bytes: 5120 },
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [postMergeDirtyTask],
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  const discardItem = page.getByRole("button", {name:"Discard isolated copy"});
+  await discardItem.waitFor();
+  assert.equal(await page.getByRole("button", {name:"Clean up copy"}).count(), 0);
+  await discardItem.click();
+  await page.getByText(/previously merged, but new unmerged changes were made afterward/i).waitFor();
+  await page.getByRole("button", {name:"Discard changes"}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "discard_task_worktree",
+    args: {taskId:"qa", forceUnmerged:true, expectedChangeSeq:21},
+  });
+
+  // Clean merged worktree still uses safe cleanup with forceUnmerged=false.
+  const cleanMergedTask = {
+    ...postMergeDirtyTask,
+    last_change_seq: 22,
+    worktree_has_unmerged: false,
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [cleanMergedTask],
+  });
+  await page2.getByRole("button", {name:"More task actions"}).click();
+  await page2.getByRole("button", {name:"Clean up copy"}).click();
+  await page2.getByRole("button", {name:"Clean up worktree"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "discard_task_worktree",
+    args: {taskId:"qa", forceUnmerged:false, expectedChangeSeq:22},
+  });
+});
+
+test("trash dialog displays delete failure inline inside modal and offers record-only switch", async t => {
+  const errText = "Git timed out while exporting the isolated worktree patch; worktree kept.";
+  const terminalTask = {
+    ...modelTask,
+    status: "completed",
+    worktree_branch: "muselink/qa-trash",
+    worktree_merged: false,
+    worktree_cleaned: false,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 1024, handoff_bytes: 0, worktree_bytes: 4096, total_bytes: 5120 },
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [terminalTask],
+    commandErrors: { delete_agent_task_to_trash: errText },
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  await dialog.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+
+  // B9: Error must be visibly rendered inside the modal dialog itself.
+  const alert = dialog.getByRole("alert");
+  await alert.waitFor();
+  assert.ok((await alert.innerText()).includes(errText));
+
+  // Clicking the escape button unchecks worktree cleanup and clears the inline error.
+  await dialog.getByRole("button", {name:"Move task record only instead"}).click();
+  assert.equal(await dialog.getByRole("alert").count(), 0);
+  const wtSwitch = dialog.getByRole("switch");
+  assert.equal(await wtSwitch.getAttribute("aria-checked"), "false");
+  assert.equal((await calls()).at(-1).command, "delete_agent_task_to_trash");
+});
+
+test("hovering another model item while keyboard focus is on a model button keeps highlight synced with Enter", async t => {
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_models: {
+      configured: {},
+      recent: {codex: ["gpt-6.3-astra"]},
+      available: {codex: ["gpt-6.3"]},
+      model_labels: {},
+      effort_options: {},
+    },
+    taskRows: [modelTask],
+  });
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  // Focus button 0 (`gpt-6.3`) via Tab, then hover mouse over button 1 (`gpt-6.3-astra`).
+  await search.press("Tab");
+  await items.nth(1).hover();
+  // C3: Highlight must stay on focused button 0 and Enter must select button 0.
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), null);
+  await page.keyboard.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
+});
+
+test("Issue #73: revision heartbeats never livelock slow list_agent_tasks and approval immediately applies authoritative status", async t => {
+  const awaitingTask = {
+    ...modelTask,
+    status: "awaiting_approval",
+    last_change_seq: 30,
+  };
+  const {page, update, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    revision: 1,
+    agent_tasks: {
+      ...modelState.agent_tasks,
+      change_seq: 30,
+      pending_approvals: [{ task_id: awaitingTask.task_id }],
+      spaces: [
+        {
+          space_id: "default",
+          name: "默认空间",
+          archived: false,
+          total_tasks: 1,
+          active_tasks: 1,
+          archived_tasks: 0,
+          awaiting_approval: 1,
+          needs_attention: 1,
+        },
+      ],
+    },
+    taskRows: [awaitingTask],
+  });
+
+  // Initial load completes and shows Confirm task button.
+  const confirmBtn = page.getByRole("button", {name:"Confirm task"});
+  await confirmBtn.waitFor();
+  const initialCalls = await page.evaluate(() => window.listTaskCalls ?? 0);
+
+  // Enable deferred list_agent_tasks and simulate 3 consecutive 1.5s fastPoll revision bumps
+  // with unchanged task summary: must NOT fire extra list_agent_tasks calls!
+  await page.evaluate(() => { window.deferListTasks = true; });
+  await update({ revision: 2 });
+  await update({ revision: 3 });
+  await update({ revision: 4 });
+  assert.equal(
+    await page.evaluate(() => window.listTaskCalls ?? 0),
+    initialCalls,
+    "unchanged snap.revision polls must not trigger extra list_agent_tasks calls",
+  );
+
+  // Trigger a real task-changed event while list_agent_tasks is deferred, then trigger another one:
+  // single-flight must keep only 1 in-flight call and coalesce trailing dirty without dropping the first response!
+  await page.evaluate(() => {
+    window.emitTasksChanged(31);
+    window.emitTasksChanged(32);
+  });
+  await page.waitForFunction((n) => (window.listTaskCalls ?? 0) === n, initialCalls + 1);
+
+  // Click Confirm task while list_agent_tasks is STILL stuck deferred!
+  await confirmBtn.click();
+  // Authoritative return from decide_agent_task_approval must IMMEDIATELY transition UI out of awaiting_approval
+  // and remove the Confirm task button BEFORE list_agent_tasks resolves (preventing double-click errors!).
+  await page.waitForFunction(() => !document.body.innerText.includes("Confirm task"));
+  assert.equal((await calls()).some((c) => c.command === "decide_agent_task_approval"), true);
+
+  // Release the first deferred list_agent_tasks (updating taskRows to queued) and verify trailing coalesced refresh runs once.
+  await update({ taskRows: [{ ...awaitingTask, status: "queued", last_change_seq: 99 }] });
+  await page.evaluate(() => {
+    const fn = window.pendingListTasks?.shift();
+    if (fn) fn();
+  });
+  await page.waitForFunction((n) => (window.listTaskCalls ?? 0) === n, initialCalls + 2);
+  await page.evaluate(() => {
+    window.deferListTasks = false;
+    while (window.pendingListTasks?.length) window.pendingListTasks.shift()();
+  });
+});
+
+test("Issue #73: opening trash dialog hydrates live disk_usage via single-task get_agent_task", async t => {
+  const staleDiskTask = {
+    ...modelTask,
+    status: "completed",
+    worktree_branch: "muselink/qa-hydrate",
+    worktree_merged: true,
+    worktree_cleaned: false,
+    worktree_has_unmerged: false,
+    disk_usage: { record_bytes: 0, handoff_bytes: 0, worktree_bytes: 0, total_bytes: 0 },
+  };
+  const freshDiskTask = {
+    ...staleDiskTask,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 2048, handoff_bytes: 1024, worktree_bytes: 1048576, total_bytes: 1051648 },
+  };
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [staleDiskTask],
+    taskDetails: { [staleDiskTask.task_id]: freshDiskTask },
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  // Live hydrated worktree size (1.00 MiB) and unmerged warning appear from get_agent_task!
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.ok((await page.evaluate(() => window.getTaskCalls ?? 0)) >= 1);
+});
+
+const taskPage = {
+  ...modelState, view: "page", agent_tasks: { ...modelState.agent_tasks, change_seq: 30 },
+};
+const completedCopy = {
+  ...modelTask, status: "completed", worktree_branch: "muselink/qa",
+  worktree_merged: true, worktree_cleaned: false, worktree_has_unmerged: false,
+  disk_usage: { record_bytes: 0, handoff_bytes: 0, worktree_bytes: 0, total_bytes: 0 },
+};
+const liveCopy = {
+  ...completedCopy, worktree_has_unmerged: true,
+  disk_usage: { record_bytes: 2048, handoff_bytes: 1024, worktree_bytes: 1048576, total_bytes: 1051648 },
+};
+const trashAction = /Move to (Trash|Recycle Bin)/i;
+async function openTaskTrash(page) {
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:trashAction}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  return dialog;
+}
+
+for (const batch of [false, true]) {
+  test("Issue #73: stale list cannot restore " + (batch ? "batch" : "single") + " approval actions", async t => {
+    const row = {...modelTask, status:"awaiting_approval", last_change_seq:30};
+    const rows = batch ? [row, {...row, task_id:"qa2"}] : [row];
+    const {page, calls} = await setup(t, false, {...taskPage, taskRows:rows});
+    const name = batch ? "Approve all (2)" : "Confirm task";
+    const approve = page.getByRole("button", {name, exact:true});
+    await approve.waitFor();
+    await page.evaluate(() => { window.deferListTasks = true; window.emitTasksChanged(31); });
+    await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+    await approve.click();
+    if (batch) await page.getByRole("alertdialog").getByRole("button", {name, exact:true}).click();
+    await page.waitForFunction(n => window.calls.filter(c => c.command === "decide_agent_task_approval").length === n, rows.length);
+    await page.evaluate(() => window.pendingListTasks.shift()());
+    await page.waitForFunction(() => window.pendingListTasks.length === 1);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(await page.getByRole("button", {name:"Confirm task", exact:true}).count(), 0);
+    await page.evaluate(rows => window.pendingListTasks.shift()(rows), rows.map(r => ({...r, status:"queued", last_change_seq:99})));
+    await approve.waitFor({state:"hidden"});
+    assert.equal((await calls()).filter(c => c.command === "decide_agent_task_approval").length, rows.length);
+  });
+}
+
+test("Issue #73: a failed list preserves a coalesced reload and bounds consecutive failures", async t => {
+  const {page} = await setup(t, false, {...taskPage, taskRows:[], deferLists:true});
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  for (const seq of [31,32]) {
+    await page.evaluate(n => {
+      window.emitTasksChanged(n);
+      window.pendingListTasks.shift()([], "failed");
+    }, seq);
+    if (seq === 31) await page.waitForFunction(() => window.listTaskCalls === 2);
+  }
+  assert.equal(await page.evaluate(() => window.listTaskCalls), 2);
+  await page.evaluate(() => window.emitTasksChanged(33));
+  await page.waitForFunction(() => window.listTaskCalls === 3);
+  await page.evaluate(row => window.pendingListTasks.shift()([row]), modelTask);
+  await page.getByRole("button", {name:"Run now", exact:true}).waitFor();
+});
+
+test("Issue #73: a missing notification target consumes one nonce after a single extra read", async t => {
+  const {page, update} = await setup(t, false, {...taskPage, taskRows:[modelTask]});
+  await page.getByRole("button", {name:"Run now", exact:true}).waitFor();
+  const initial = await page.evaluate(() => window.listTaskCalls);
+  await update({focusRequest:{nonce:123, taskId:"archived"}, deferLists:true});
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  await page.evaluate(() => window.pendingListTasks.shift()([]));
+  await page.waitForFunction(() => window.consumedFocus === 1);
+  await update({revision:42});
+  assert.equal(await page.evaluate(() => window.listTaskCalls), initial + 1);
+});
+
+test("Issue #73: live details preserve record-only choice and never present unmeasured zero as disk usage", async t => {
+  const {page, calls} = await setup(t, false, {...taskPage, taskRows:[completedCopy], deferDetails:true});
+  await page.getByRole("button", {name:"More task actions"}).click();
+  assert.equal(await page.getByText("Disk usage: 0 B", {exact:true}).count(), 0);
+  await page.getByRole("button", {name:trashAction}).click();
+  const dialog = page.getByRole("dialog");
+  const move = dialog.getByRole("button", {name:trashAction});
+  const toggle = dialog.getByRole("switch");
+  await toggle.click();
+  assert.ok(await move.isDisabled());
+  await page.evaluate(fresh => window.pendingDetails.shift().resolve(fresh), liveCopy);
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await move.click();
+  assert.deepEqual((await calls()).at(-1).args, {
+    taskId:"qa", includeWorktree:false, forceUnmergedWorktree:false,
+  });
+});
+
+test("Issue #73: stale, rejected and null trash details cannot authorize cleanup and retry recovers", async t => {
+  const {page, calls} = await setup(t, false, {...taskPage, taskRows:[completedCopy], deferDetails:true});
+  const first = await openTaskTrash(page);
+  await first.getByRole("button", {name:"Cancel"}).click();
+  await first.waitFor({state:"hidden"});
+  const dialog = await openTaskTrash(page);
+  const move = dialog.getByRole("button", {name:trashAction});
+  const retry = dialog.getByRole("button", {name:"Retry"});
+  await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
+  assert.ok(await move.isDisabled());
+  await page.evaluate(() => window.pendingDetails.shift().reject(new Error("offline")));
+  await retry.waitFor();
+  assert.ok(await move.isDisabled());
+  await retry.click();
+  await page.evaluate(() => window.pendingDetails.shift().resolve(null));
+  await retry.waitFor();
+  assert.ok(await move.isDisabled());
+  assert.equal((await calls()).length, 0);
+  await retry.click();
+  await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.ok(await move.isEnabled());
+});
+
+test("archive lets the mouse reach the last task in a long group", async t => {
+  const taskRows = Array.from({length:16}, (_, index) => ({
+    ...liveCopy, archived:true, task_id:"archived-" + index,
+    spec:{...liveCopy.spec, title:"Demo " + index},
+  }));
+  const {page} = await setup(t, false, {
+    ...taskPage, archiveView:true, taskRows,
+    agent_tasks:{...taskPage.agent_tasks, spaces:[{...taskPage.agent_tasks.spaces[0], archived_tasks:taskRows.length}]},
+  });
+  const first = page.getByText("Demo 0", {exact:true});
+  const last = page.getByText("Demo 15", {exact:true});
+  await first.hover();
+  await page.mouse.wheel(0, 1100);
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[role="dialog"] button');
+    const last = [...buttons].filter(button => button.textContent.trim() === "Unarchive").at(-1);
+    if (!last) return false;
+    const box = last.getBoundingClientRect();
+    return last.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  });
+  assert.ok((await last.boundingBox()).y < 680);
+  await page.getByRole("button", {name:"Unarchive", exact:true}).last().click({trial:true});
+});
+
+test("Issue #73: archive ignores late and closed responses and supports same-count refresh", async t => {
+  const row = {...liveCopy, archived:true};
+  const summary = n => ({...taskPage.agent_tasks, spaces:[{...taskPage.agent_tasks.spaces[0], archived_tasks:n}]});
+  const {page, update} = await setup(t, false, {
+    ...taskPage, archiveView:true, agent_tasks:summary(1), deferLists:true,
+  });
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.lastListOptions), {spaceId:null,includeArchived:true,includeDiskUsage:true});
+  await update({agent_tasks:summary(0)});
+  await page.waitForFunction(() => window.pendingListTasks.length === 2);
+  await page.evaluate(old => {
+    window.pendingListTasks.pop()([]);
+    window.pendingListTasks.pop()([old]);
+  }, row);
+  const refresh = page.getByRole("button", {name:"Refresh", exact:true});
+  await page.waitForFunction(() => !document.body.innerText.includes("Loading"));
+  assert.equal(await page.getByText("Demo",{exact:true}).count(), 0);
+  await refresh.click();
+  await update({open:false});
+  await update({open:true});
+  await page.waitForFunction(() => window.pendingListTasks.length === 2);
+  await page.evaluate(old => {
+    window.pendingListTasks.pop()([]);
+    window.pendingListTasks.pop()([old]);
+  }, row);
+  await page.waitForFunction(() => !document.body.innerText.includes("Loading"));
+  assert.equal(await page.getByText("Demo",{exact:true}).count(), 0);
+  await refresh.click();
+  await page.evaluate(r => window.pendingListTasks.pop()([r]), row);
+  await page.getByText("Demo", {exact:true}).waitFor();
+  await update({revision:99});
+  assert.equal(await page.evaluate(() => window.listTaskCalls), 5);
+});
+
+test("Issue #73: manual refresh rechecks the selected worktree after external merge", async t => {
+  const row = {...completedCopy, worktree_merged:false, worktree_has_unmerged:true, last_change_seq:30};
+  const {page, update} = await setup(t, false, {...taskPage, taskRows:[row]});
+  await page.waitForFunction(() => window.getTaskCalls === 1);
+  await update({
+    taskRows:[{...row, worktree_has_unmerged:false}],
+    taskDetails:{qa:{...completedCopy,last_change_seq:31,disk_usage:liveCopy.disk_usage}},
+  });
+  await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  await page.waitForFunction(() => window.listTaskCalls === 2 && window.getTaskCalls === 2);
+  await page.getByRole("button",{name:"More task actions"}).click();
+  await page.getByText("Clean up copy",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Discard isolated copy",{exact:true}).count(),0);
+});
+
+test("reassignment menu strictly uses backend connected_mcp_workers and ignores substring client names", async t => {
+  const targeted = {
+    ...modelTask,
+    last_change_seq: 18,
+    target_worker: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "codex"},
+  };
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [targeted],
+    agent_tasks: {
+      ...modelState.agent_tasks,
+      connected_mcp_workers: ["cursor"],
+      mcp_clients: [
+        {
+          client_id: "company-mcp",
+          name: "company-mcp",
+          worker_kind: null,
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 2,
+        },
+        {
+          client_id: "cursor-other",
+          name: "cursor-other",
+          worker_kind: "cursor-other",
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 1,
+        },
+        {
+          client_id: "cursor",
+          name: "cursor/0.49.0",
+          worker_kind: "cursor",
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 5,
+        },
+      ],
+    },
+  });
+  await page.getByRole("button", {name: "Execution tool · Codex"}).click();
+  await page.getByText("Connected local MCP").waitFor();
+  await page.getByRole("button", {name: "Cursor"}).waitFor();
+  assert.equal(await page.getByRole("button", {name: "omp"}).count(), 0);
+});
+
+test("remote approval console renders effective_target_worker route on pending collaboration tasks", async t => {
+  const {page} = await setup(t, true, {
+    has_pin: false,
+    pending_approvals: [],
+    pending_task_approvals: [
+      {
+        task_id: "tsk_remote_target_1",
+        space_id: "default",
+        token_id: "tok_1",
+        token_label: "Muse Work",
+        target_worker: "claude",
+        effective_target_worker: "cursor",
+        routing_generation: 1,
+        direction: "muse_to_agent",
+        from: {kind: "muse", token_id: "tok_1", label: "Muse Work"},
+        to: {kind: "agent"},
+        title: "Verify remote target display",
+        goal: "Ensure mobile reviewer sees effective assigned worker",
+        root: "workspace",
+        cwd: "app",
+        spec_hash: "sha256-demo",
+        workspace_mode: "managed_worktree",
+        require_plan_review: true,
+        acceptance_count: 1,
+        out_of_scope_count: 1,
+        created_at: "2026-12-25T00:00:00Z",
+        expires_in_sec: 300,
+      },
+    ],
+  });
+  await page.locator("#task-pending-list").getByText("Muse Work → Cursor").waitFor();
 });

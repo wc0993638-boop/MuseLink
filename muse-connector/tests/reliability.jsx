@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 import Tasks from "@/pages/tasks";
+import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import Connect from "@/components/local-mcp-card";
 import Roots from "@/pages/roots";
 import Logs from "@/pages/logs";
@@ -36,8 +37,35 @@ window.__TAURI_INTERNALS__ = {
       if (window.deferCanPrune) return new Promise(resolve => { window.resolveCanPrune = resolve; });
       return !window.unreadableStore;
     }
-    if (command === "list_agent_tasks") return state.taskRows;
+    if (command === "list_agent_tasks") {
+      window.listTaskCalls = (window.listTaskCalls ?? 0) + 1;
+      window.lastListOptions = args;
+      if (window.deferListTasks || state.deferLists) {
+        return new Promise((resolve, reject) => {
+          window.pendingListTasks = window.pendingListTasks ?? [];
+          window.pendingListTasks.push((rows = state.taskRows, error) =>
+            error ? reject(new Error(error)) : resolve(rows),
+          );
+        });
+      }
+      return state.taskRows;
+    }
+    if (command === "get_agent_task") {
+      window.getTaskCalls = (window.getTaskCalls ?? 0) + 1;
+      if (state.deferDetails) {
+        return new Promise((resolve, reject) => {
+          window.pendingDetails ??= [];
+          window.pendingDetails.push({ resolve, reject });
+        });
+      }
+      return (
+        state.taskDetails?.[args.taskId] ??
+        (state.taskRows ?? []).find((t) => t.task_id === args.taskId) ??
+        null
+      );
+    }
     if (command === "cli_model_config") {
+      if (state.cli_models) return state.cli_models;
       return {
         configured: { codex: { name: "local-profile", source: "user", alias: false, effort: "medium" } },
         recent: { codex: ["custom/model"] },
@@ -121,6 +149,7 @@ window.__TAURI_INTERNALS__ = {
 };
 window.emitClear = () => listeners["bridge-log-gap"]({ payload: "cleared" });
 window.emitLog = payload => listeners["bridge-log"]({ payload });
+window.emitTasksChanged = (seq = 1) => listeners["agent-tasks-changed"]?.({ payload: seq });
 
 const state = {
   view: "roots", open: true, tokens: [], timed_grants: [],
@@ -140,6 +169,9 @@ window.renderQA = (patch) => {
     windowVisible: true,
     async run(_, command, args) {
       window.calls.push({ command, args });
+      if (state.commandErrors?.[command]) {
+        return { ok: false, error: state.commandErrors[command] };
+      }
       if (command === "resolve_network_folder") return args.path.startsWith("/Volumes/")
         ? { ok: true, data: args.path } : { ok: false, error: "invalid mount" };
       if (command === "pick_directory") return { ok: true, data: state.path ?? null };
@@ -175,6 +207,18 @@ window.renderQA = (patch) => {
       if (command === "clear_logs") {
         return { ok: true, data: { removed: state.clearRemoved ?? 2 } };
       }
+      if (command === "decide_agent_task_approval") {
+        return {
+          ok: true,
+          data: {
+            task_id: args.taskId,
+            status: args.approve ? "queued" : "denied",
+            last_change_seq: 99,
+            terminal_reason: args.approve ? null : "denied by user",
+            updated_at: "2026-12-24T10:00:00Z",
+          },
+        };
+      }
       return { ok: true, data: { revoked_grants: 1, skipped_grants: 0, aborted_jobs: 0, cleared_sessions: 0 } };
     },
   };
@@ -186,7 +230,7 @@ window.renderQA = (patch) => {
             <Connect bridge={bridge} snapshot={bridge.snapshot} confirm={() => {}} />
           </div>
         ) : state.view === "page" ? (
-          <div className="flex h-screen"><Tasks bridge={bridge} confirm={() => {}} /></div>
+          <TasksTest bridge={bridge} />
         ) : state.view === "timer" ? (
           <>
             <GrantAnnouncements snapshot={bridge.snapshot} />
@@ -216,6 +260,36 @@ window.renderQA = (patch) => {
     </LanguageProvider>,
   ));
 };
+
+function TasksTest({ bridge }) {
+  const [confirmation, setConfirmation] = useState(null);
+  return (
+    <>
+      <div className="flex h-screen">
+        {state.archiveView ? (
+          <ArchivedCollabDialog open={state.open} onOpenChange={() => {}} bridge={bridge} confirm={setConfirmation} />
+        ) : (
+          <Tasks
+            bridge={bridge}
+            confirm={setConfirmation}
+            focusTaskRequest={state.focusRequest}
+            onConsumeFocusTask={() => {
+              window.consumedFocus = (window.consumedFocus ?? 0) + 1;
+              window.renderQA({ focusRequest: null });
+            }}
+          />
+        )}
+      </div>
+      <ConfirmAction
+        value={confirmation}
+        close={() => setConfirmation(null)}
+        busy={!!bridge.busy}
+        error={bridge.error}
+        restoreFocus={() => {}}
+      />
+    </>
+  );
+}
 
 function SettingsTest({ bridge }) {
   const [confirmation, setConfirmation] = useState(null);
