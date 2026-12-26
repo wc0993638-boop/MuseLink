@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::core::cli_runner::{TargetWorker, parse_target_worker};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -136,6 +137,8 @@ pub enum WorkspaceMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker: Option<TargetWorker>,
     pub title: String,
     pub goal: String,
     pub root: String,
@@ -193,6 +196,8 @@ fn default_max_revisions() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskSubmitRequest {
+    #[serde(default, alias = "target_agent")]
+    pub target_worker: Option<String>,
     pub title: String,
     pub goal: String,
     pub root: String,
@@ -297,6 +302,11 @@ impl AgentTaskSubmitRequest {
         }
 
         Ok(TaskSpec {
+            target_worker: self
+                .target_worker
+                .as_deref()
+                .map(parse_target_worker)
+                .transpose()?,
             title,
             goal,
             root,
@@ -456,6 +466,12 @@ pub struct GitBaseline {
     /// 主仓库初始脏文件快照（仅托管隔离副本模式采集），用于交付时检测主目录意外写入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_preexisting_dirty_files: Option<Vec<String>>,
+    /// 若基线采集过程中短 HEAD 或脏文件检查失败，标记为 `Some(false)`，防止后续误判为“完整、无变更”。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_complete: Option<bool>,
+    /// 任务基线采集时已确认为 0 commit 空 Git 仓库（unborn HEAD），用于交付时准确采集首次提交证据而不误报残缺。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started_unborn: bool,
     pub captured_at: String,
 }
 
@@ -483,6 +499,10 @@ pub struct GitEvidence {
     pub diff_stat: String,
     #[serde(default)]
     pub drift_warnings: Vec<String>,
+    /// 持久化与接口输出的 Git 证据采集完整性标记（`v0.7.3` 旧记录缺省为 `None`；新采集写入 `Some(true/false)`），
+    /// 供交付审阅、Muse 远端复核及后续自动验收策略区分「干净无差异」与「采集不完整」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_complete: Option<bool>,
     /// 仅内存态标记：区分「Git 仓库可用且本次所需 status/diff 子命令全部成功（包括合法空差异）」
     /// 与「能定位仓库但索引/差异命令失败」，避免采集失败时误将已封存的历史改动清空。
     #[serde(skip)]
@@ -617,13 +637,27 @@ pub struct RevisionFeedback {
     pub created_at: String,
 }
 
+fn deserialize_opt_status_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<AgentTaskStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| serde_json::from_value::<AgentTaskStatus>(v).ok()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskEvent {
     pub seq: u64,
     pub ts: String,
     pub kind: String,
     pub actor: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_status_lossy"
+    )]
     pub status: Option<AgentTaskStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -776,6 +810,17 @@ pub struct PreviousAttempt {
 }
 
 impl TaskRecord {
+    pub(super) fn auto_dispatch_eligible(&self) -> bool {
+        self.previous_attempt.is_none()
+            || self
+                .last_requeued_routing_gen
+                .is_some_and(|last| self.routing_generation > last)
+    }
+
+    pub fn effective_target_worker(&self) -> Option<TargetWorker> {
+        self.routing_override.or(self.spec.target_worker)
+    }
+
     pub fn visible_to_muse(&self) -> bool {
         self.direction != TaskDirection::AgentToMuse
             || (self.status != AgentTaskStatus::AwaitingApproval && self.approved_by.is_some())
@@ -869,6 +914,15 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_override: Option<TargetWorker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_override_by: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub routing_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Last handoff or durably claimed automatic pickup. Missing legacy values stay disarmed.
+    pub last_requeued_routing_gen: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_executions: Vec<crate::core::cli_model::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -992,6 +1046,9 @@ pub struct TaskApprovalHint {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskApprovalView {
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
+    pub routing_generation: u64,
     pub direction: TaskDirection,
     pub from: TaskEndpoint,
     pub to: TaskEndpoint,
@@ -1044,6 +1101,9 @@ pub struct MuseResultNoticeView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
+    pub routing_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1113,6 +1173,10 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
+    pub routing_generation: u64,
+    pub routing_override: Option<TargetWorker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1215,6 +1279,8 @@ pub struct AgentTasksSnapshot {
     pub mcp_last_auth_error_at: Option<String>,
     #[serde(default)]
     pub mcp_clients: Vec<ConnectedMcpClient>,
+    #[serde(default)]
+    pub connected_mcp_workers: Vec<TargetWorker>,
     pub default_workspace_mode: WorkspaceMode,
     pub inbox_mode: super::super::agent_tokens::AgentTaskInboxMode,
     pub spaces: Vec<TaskSpaceSummary>,
@@ -1227,6 +1293,8 @@ pub struct AgentTasksSnapshot {
     pub archived_spaces_count: usize,
     pub archived_tasks_count: usize,
     pub archived_bytes: u64,
+    #[serde(default)]
+    pub change_seq: u64,
 }
 
 pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
@@ -1480,4 +1548,114 @@ pub(crate) fn clean_context_pointers(items: Vec<ContextPointer>) -> Vec<ContextP
         }
     }
     out
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use serde_json::json;
+
+    const SPEC: &str = r#"{
+        "title":"Demo","goal":"Review sample","root":"demo","cwd":"repo",
+        "acceptance_criteria":["ok"],"out_of_scope":["docs"],"scope_paths":["src"],
+        "context_refs":["src/lib.rs"],"instructions":"Read sample","require_plan_review":true,
+        "workspace_mode":"managed_worktree","space":"demo","parent_task_id":"demo-parent",
+        "depends_on":["demo-parent"],"timeout_sec":600,"max_revisions":2,"idempotency_key":"demo-key"
+    }"#;
+    const HASH: &str = "sha256-330243745ae0ba99f2acfd810066205763358b3e30ce8488a9cbce55418f06fd";
+
+    #[test]
+    fn v073_approval_hash() {
+        let spec: TaskSpec = serde_json::from_str(SPEC).unwrap();
+        assert_eq!(spec.compute_hash(), HASH);
+        assert_eq!(
+            serde_json::to_value(spec).unwrap(),
+            serde_json::from_str::<Value>(SPEC).unwrap()
+        );
+    }
+
+    #[test]
+    fn v073_task_space_and_records_round_trip() {
+        let ts = "2026-01-01T00:00:00Z";
+        let space = json!({"space_id":"s1","name":"demo","description":"sample",
+            "default_root":"demo","default_cwd_rel":"repo","archived":false,
+            "created_at":ts,"updated_at":ts});
+        let parsed: TaskSpace = serde_json::from_value(space.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), space);
+
+        for (status, archived) in [
+            ("awaiting_approval", false),
+            ("queued", false),
+            ("claimed", false),
+            ("planning", false),
+            ("running", false),
+            ("awaiting_review", false),
+            ("completed", false),
+            ("awaiting_muse_ack", false),
+            ("completed", true),
+        ] {
+            let mut sample = json!({
+                "task_id":"demo-task","space_id":"s1","token_id":"demo-token-hash",
+                "token_label":"demo","spec":serde_json::from_str::<Value>(SPEC).unwrap(),
+                "spec_hash":HASH,"status":status,"archived":archived,
+                "workspace_mode":"managed_worktree","source_cwd":"/demo/repo",
+                "effective_cwd":"/demo/repo","revision":1,"event_seq":5,
+                "last_change_seq":9,"handoff_count":0,"max_handoffs":3,
+                "host_restarted_stale":false,"dependency_override":false,
+                "direction":if status == "awaiting_muse_ack" {"agent_to_muse"} else {"muse_to_agent"},
+                "from":null,"to":null,"messages":[],"muse_ack_note":null,"muse_acked_at":null,
+                "inherited_from_task_id":null,"clarifications":[],"revisions":[],
+                "created_at":ts,"updated_at":ts
+            });
+            if archived {
+                sample["archived_at"] = json!(ts);
+            }
+            if status == "completed" {
+                sample["effective_cwd"] = json!("/demo/worktrees/demo-task");
+                sample["managed_worktree"] = json!({
+                    "repo_root":"/demo/repo","worktree_dir":"/demo/worktrees/demo-task",
+                    "effective_cwd":"/demo/worktrees/demo-task","branch":"muselink/demo-task",
+                    "base_commit":"0123456789ab","target_branch":"main","merged":false,"cleaned":false
+                });
+                sample["handoff_count"] = json!(1);
+                sample["previous_attempt"] = json!({
+                    "worker":null,"reason":"handoff","progress_summary":"sample","auto_drafted":false,
+                    "released_by":"demo","released_at":ts,"changed_files":["src/lib.rs"],
+                    "diff_stat":"one file","worktree_preserved":true
+                });
+                sample["cli_executions"] = json!([{
+                    "run_id":"demo-run","tool":"codex","started_at":ts,"finished_at":ts,
+                    "outcome":"exited","requested":"demo-model","source":"once",
+                    "requested_effort":"high","configured":null,"reported":["demo-model"],
+                    "reported_effort":"high","claimed":true,"worker_id":"demo-worker","handoff":1
+                }]);
+            }
+            let task: TaskRecord = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(task.spec.compute_hash(), task.spec_hash);
+            let saved = serde_json::to_value(task).unwrap();
+            assert_eq!(saved, sample, "{status}");
+            let reloaded: TaskRecord = serde_json::from_value(saved).unwrap();
+            assert_eq!(serde_json::to_value(reloaded).unwrap(), sample);
+        }
+    }
+
+    #[test]
+    fn task_event_preserves_row_on_future_unknown_status() {
+        let future_line = json!({
+            "seq": 7,
+            "ts": "2026-12-25T00:00:00Z",
+            "kind": "cli_exit_verifying",
+            "actor": "system:cli",
+            "status": "verifying",
+            "detail": "awaiting result verification handshake"
+        });
+        let parsed: TaskEvent = serde_json::from_value(future_line).unwrap();
+        assert_eq!(parsed.seq, 7);
+        assert_eq!(parsed.kind, "cli_exit_verifying");
+        assert_eq!(parsed.status, None);
+        assert_eq!(
+            parsed.detail.as_deref(),
+            Some("awaiting result verification handshake")
+        );
+    }
 }

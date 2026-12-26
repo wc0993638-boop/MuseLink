@@ -173,7 +173,8 @@ impl AgentTaskRuntime {
                 .tasks
                 .values()
                 .filter(|t| {
-                    !t.dependency_override
+                    !st.deleting.contains(&t.task_id)
+                        && !t.dependency_override
                         && matches!(t.status, WaitingDependencies | Queued | BlockedByDependency)
                         && t.spec.depends_on.contains(&parent)
                 })
@@ -210,6 +211,9 @@ impl AgentTaskRuntime {
 
     pub fn unblock_task(&self, id: &str, actor_label: &str) -> Result<TaskDetailView, TaskError> {
         let mut st = self.current_state();
+        if st.deleting.contains(id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let t = st.tasks.get_mut(id).ok_or(TaskError::NotFound)?;
         if t.status != BlockedByDependency {
             return Err(TaskError::Conflict(
@@ -362,6 +366,9 @@ impl AgentTaskRuntime {
         let is_desktop = worker_id.is_none() && actor == "desktop:local";
         // Capture the owner's exact version before leaving the mutex for Git.
         let (version, cwd, mode, baseline, scope, excluded, worktree) = {
+            if st.deleting.contains(id) {
+                return Err(TaskError::Conflict("task is being deleted".to_owned()));
+            }
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
             if st.is_effectively_archived(t) {
                 return Err(TaskError::Conflict(
@@ -432,7 +439,15 @@ impl AgentTaskRuntime {
         let pointers = clean_context_pointers(details.pointers);
         let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
         let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
+        #[cfg(test)]
+        if let Some(hook) = self.before_requeue_commit.get() {
+            hook();
+        }
         let mut st = self.current_state();
+        // Deletion reserves the task without changing its version.
+        if st.deleting.contains(id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let (archived, inactive, current_version) = {
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
             (
@@ -551,6 +566,7 @@ impl AgentTaskRuntime {
             });
         }
         t.to = Some(TaskEndpoint::agent(None));
+        t.last_requeued_routing_gen = Some(t.routing_generation);
         t.mcp_reported_model = None;
         t.host_restarted_stale = false;
         if t.max_handoffs == 0 {
