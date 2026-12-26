@@ -7,7 +7,7 @@ import { AppTooltip } from "@/components/ui/tooltip";
 import { AgentBrandLogo } from "./brand-logos";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { cliToolMeta, targetWorkerMeta } from "@/lib/cli-tools";
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type {
@@ -17,6 +17,7 @@ import type {
   CliModelChoices,
   DetectedCliTool,
   LocalCliTool,
+  TargetWorker,
   TaskDetailView,
 } from "@/lib/use-bridge";
 
@@ -168,6 +169,7 @@ function isCustomModelAllowed(query: string): boolean {
 function ModelListPanel({
   tool,
   tools,
+  assignedTool,
   onSelectTool,
   value,
   saved,
@@ -180,6 +182,7 @@ function ModelListPanel({
 }: {
   tool: LocalCliTool;
   tools?: DetectedCliTool[];
+  assignedTool?: TargetWorker | null;
   onSelectTool?: (next: LocalCliTool) => void;
   value?: string;
   saved?: string;
@@ -192,16 +195,21 @@ function ModelListPanel({
 }) {
   const { t } = useLanguage();
   const [search, setSearch] = useState("");
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [highlightActive, setHighlightActive] = useState(false);
   const [loadedAgy, setLoadedAgy] = useState<AgyModelEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const effortRailRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const agyReqIdRef = useRef(0);
 
   useEffect(() => {
     agyReqIdRef.current += 1;
     setLoading(false);
     setSearch("");
+    setHighlightedIndex(0);
+    setHighlightActive(false);
     setFailed(false);
   }, [tool]);
 
@@ -223,19 +231,19 @@ function ModelListPanel({
 
   const query = search.trim();
   const customAllowed = isCustomModelAllowed(query);
-  const selected = value ?? (saved ? undefined : "");
+  const selected = value !== undefined ? value : (saved ?? "");
   const effectiveModelId = value !== undefined ? value || undefined : saved;
-  const defaultText = saved
-    ? `${t("使用 MuseLink 默认")} · ${saved}`
-    : t("跟随 CLI 默认");
 
   const effortChoices = effortOptionsFor(models, tool, effectiveModelId);
   const agyTierBuiltIn = hasAgyBuiltinTier(tool, effectiveModelId);
-  const activeEffortValue = effort ?? (savedEffort ? undefined : "");
+  const activeEffortValue = effort !== undefined ? effort : (savedEffort ?? "");
 
   useEffect(() => {
-    const activeEl = effortRailRef.current?.querySelector<HTMLElement>('[aria-pressed="true"]');
-    activeEl?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    const rail = effortRailRef.current;
+    const activeEl = rail?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (rail && activeEl && rail.scrollWidth > rail.clientWidth) {
+      activeEl.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
   }, [tool, activeEffortValue, effectiveModelId]);
 
   useEffect(() => {
@@ -272,15 +280,17 @@ function ModelListPanel({
     }
   }
 
-  const options: { id: string | undefined; text: string; sub?: string; group?: string }[] = [];
-  if (!query) {
-    if (saved) options.push({ id: undefined, text: defaultText });
-    options.push({ id: "", text: t("跟随 CLI 默认") });
-  }
+  type ModelOption = {
+    id: string | undefined;
+    text: string;
+    sub?: string;
+    isCustom?: boolean;
+    dividerBefore?: boolean;
+  };
+  const matchedOptions: ModelOption[] = [];
   const seen = new Set<string>();
   const qLower = query.toLowerCase();
-  function add(group: string, names: string[]) {
-    let first = true;
+  function add(names: string[]) {
     for (const id of names) {
       const pretty = labelMap[id];
       const matches =
@@ -288,46 +298,115 @@ function ModelListPanel({
         Boolean(pretty && pretty.toLowerCase().includes(qLower));
       if (seen.has(id) || !matches) continue;
       seen.add(id);
-      options.push({
+      matchedOptions.push({
         id,
         text: tool === "antigravity" && pretty ? pretty : id,
         sub: tool === "antigravity" && pretty ? id : undefined,
-        group: first ? group : undefined,
       });
-      first = false;
     }
   }
-  add(t("最近使用"), recent);
-  if (config) add(t("本机配置"), [config]);
-  add(t("可用模型"), available);
-  if (value) add(t("指定模型"), [value]);
-  if (customAllowed && !seen.has(query)) {
-    options.push({
-      id: query,
-      text: t("使用「{0}」", query),
-      group: t("自定义模型 ID 或名称"),
-    });
+  if (saved) add([saved]);
+  add(recent);
+  if (config) add([config]);
+  add(available);
+  if (value) add([value]);
+  if (query) {
+    const exactIdx = matchedOptions.findIndex((opt) => opt.id === query);
+    const ciExactIdx =
+      exactIdx >= 0
+        ? exactIdx
+        : matchedOptions.findIndex((opt) => opt.id?.toLowerCase() === qLower);
+    if (ciExactIdx > 0) {
+      const [exactItem] = matchedOptions.splice(ciExactIdx, 1);
+      matchedOptions.unshift(exactItem);
+    }
   }
+  const hasExactMatch = seen.has(query);
+  const customOption: ModelOption | null =
+    customAllowed && !hasExactMatch
+      ? {
+          id: query,
+          text: t("使用「{0}」", query),
+          isCustom: true,
+        }
+      : null;
+  // Promote exact custom IDs containing structural delimiters (e.g. `gemini-4-neon`
+  // when `gemini-4-neon-high` also exists) so Enter picks the typed ID instead of a suffixed match.
+  const promoteCustom = Boolean(customOption && /[-./:]/.test(query));
+  const baseOptions = customOption
+    ? promoteCustom
+      ? [customOption, ...matchedOptions]
+      : [...matchedOptions, customOption]
+    : matchedOptions;
+  const options: ModelOption[] = !query
+    ? [
+        ...baseOptions,
+        {
+          id: "",
+          text: t("不指定模型"),
+          dividerBefore: baseOptions.length > 0,
+        },
+      ]
+    : baseOptions;
 
-  const docked = Boolean((tools && tools.length > 1 && onSelectTool) || onSelectEffort);
+  const safeHighlight =
+    options.length > 0 ? Math.min(Math.max(highlightedIndex, 0), options.length - 1) : -1;
+  const showHighlight = safeHighlight >= 0 && (Boolean(query) || highlightActive);
+
+  useEffect(() => {
+    setHighlightedIndex(0);
+    setHighlightActive(false);
+  }, [query]);
+
+  useEffect(() => {
+    if (!showHighlight || safeHighlight < 0) return;
+    const item = listRef.current?.querySelectorAll<HTMLElement>("[data-model-item]")[safeHighlight];
+    item?.scrollIntoView({ block: "nearest" });
+  }, [showHighlight, safeHighlight, options.length]);
+
+  const overrideAssigned = Boolean(assignedTool && tool !== assignedTool);
+  const showToolSwitcher = Boolean(
+    tools && onSelectTool && (tools.length > 1 || (tools.length === 1 && tools[0].tool !== tool)),
+  );
+  const docked = Boolean(showToolSwitcher || onSelectEffort || overrideAssigned);
 
   return (
     <div
       className={cn("flex min-h-0 flex-1 flex-col", docked ? "" : "gap-1.5")}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing || !["ArrowDown", "ArrowUp"].includes(e.key)) return;
-        const items = Array.from(
-          e.currentTarget.querySelectorAll<HTMLElement>("[data-model-item]"),
-        );
-        if (!items.length) return;
+        if (!options.length) return;
         e.preventDefault();
-        const index = items.indexOf(e.target as HTMLElement);
-        const next = index + (e.key === "ArrowDown" ? 1 : -1);
-        if (index < 0 && e.key === "ArrowUp") items[items.length - 1].focus();
-        else (items[next] ?? searchRef.current)?.focus();
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.matches?.("[data-model-item]")) {
+          const items = Array.from(
+            listRef.current?.querySelectorAll<HTMLElement>("[data-model-item]") ?? [],
+          );
+          if (!items.length) return;
+          const focusedIdx = items.indexOf(targetEl);
+          const cur = focusedIdx >= 0 ? focusedIdx : safeHighlight;
+          const nextIdx =
+            e.key === "ArrowDown"
+              ? (cur + 1) % items.length
+              : (cur - 1 + items.length) % items.length;
+          setHighlightActive(true);
+          setHighlightedIndex(nextIdx);
+          items[nextIdx]?.focus();
+          return;
+        }
+        setHighlightActive(true);
+        setHighlightedIndex((prev) => {
+          const cur = Math.min(Math.max(prev, 0), options.length - 1);
+          if (!query && !highlightActive) {
+            return e.key === "ArrowDown" ? 0 : options.length - 1;
+          }
+          return e.key === "ArrowDown"
+            ? (cur + 1) % options.length
+            : (cur - 1 + options.length) % options.length;
+        });
       }}
     >
-      {tools && tools.length > 1 && onSelectTool ? (
+      {showToolSwitcher && tools && onSelectTool ? (
         <div className="shrink-0 border-b border-border/60 bg-muted/20 p-2">
           <div
             role="group"
@@ -355,6 +434,37 @@ function ModelListPanel({
               );
             })}
           </div>
+          {overrideAssigned && assignedTool ? (
+            <p
+              role="status"
+              className="mt-1.5 flex items-center gap-1.5 rounded-md bg-banner-sandbox-bg/40 px-2 py-1 text-[11px] leading-snug text-status-warning"
+            >
+              <AlertTriangle className="size-3 shrink-0" />
+              <span>
+                {t(
+                  "此次执行将改派给 {0}，覆盖原定的 {1}",
+                  cliToolMeta(tool).label,
+                  targetWorkerMeta(assignedTool).label,
+                )}
+              </span>
+            </p>
+          ) : null}
+        </div>
+      ) : overrideAssigned && assignedTool ? (
+        <div className="shrink-0 border-b border-border/60 bg-muted/20 p-2">
+          <p
+            role="status"
+            className="flex items-center gap-1.5 rounded-md bg-banner-sandbox-bg/40 px-2 py-1 text-[11px] leading-snug text-status-warning"
+          >
+            <AlertTriangle className="size-3 shrink-0" />
+            <span>
+              {t(
+                "此次执行将改派给 {0}，覆盖原定的 {1}",
+                cliToolMeta(tool).label,
+                targetWorkerMeta(assignedTool).label,
+              )}
+            </span>
+          </p>
         </div>
       ) : null}
 
@@ -382,31 +492,47 @@ function ModelListPanel({
             onKeyDown={(e) => {
               if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
               e.preventDefault();
-              if (!query || !options.length) return;
-              onChoose(seen.has(query) ? query : options[0].id);
+              if (!options.length || (!query && !highlightActive)) return;
+              const target = options[safeHighlight];
+              if (target) onChoose(target.id);
             }}
           />
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-          {options.map(({ id, text, sub, group }) => {
+        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain pt-0.5">
+          {options.map(({ id, text, sub, isCustom, dividerBefore }, index) => {
             const isSelected = id === selected;
-            const isMonoId = Boolean(id && !sub && !(customAllowed && !seen.has(query) && id === query));
+            const isHighlighted = showHighlight && index === safeHighlight;
+            const isMonoId = Boolean(id && !sub && !isCustom);
+            const isSavedDefault = Boolean(saved && id === saved);
             return (
               <div key={id === undefined ? "default" : `id:${id}`}>
-                {group ? (
-                  <div className="px-2 pb-1 pt-2.5 text-[10.5px] font-medium text-muted-foreground/75">
-                    {group}
-                  </div>
-                ) : null}
+                {dividerBefore ? <div className="my-1 border-t border-border/50" /> : null}
                 <button
                   type="button"
                   data-model-item=""
+                  data-highlighted={isHighlighted ? "true" : undefined}
                   aria-pressed={isSelected}
+                  onFocus={() => {
+                    setHighlightedIndex(index);
+                    setHighlightActive(true);
+                  }}
+                  onMouseEnter={() => {
+                    const focused = document.activeElement as HTMLElement | null;
+                    if (focused?.matches?.("[data-model-item]")) return;
+                    setHighlightedIndex(index);
+                    setHighlightActive(true);
+                  }}
                   onClick={() => onChoose(id)}
                   className={cn(
                     "flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 focus-visible:bg-accent focus-visible:outline focus-visible:outline-ring",
-                    isSelected ? "bg-accent/80 font-medium text-foreground" : "text-foreground/90",
+                    isSelected
+                      ? "bg-accent/80 font-medium text-foreground"
+                      : isHighlighted
+                        ? "bg-accent/65 text-foreground"
+                        : id === ""
+                          ? "text-muted-foreground hover:text-foreground"
+                          : "text-foreground/90",
                   )}
                 >
                   <span className="flex min-w-0 flex-1 flex-col">
@@ -419,7 +545,14 @@ function ModelListPanel({
                       </span>
                     ) : null}
                   </span>
-                  {isSelected ? <Check className="size-3.5 shrink-0 text-foreground" /> : null}
+                  <span className="inline-flex shrink-0 items-center gap-1.5">
+                    {isSavedDefault ? (
+                      <span className="text-[10px] font-normal text-muted-foreground">
+                        {t("默认")}
+                      </span>
+                    ) : null}
+                    {isSelected ? <Check className="size-3.5 shrink-0 text-foreground" /> : null}
+                  </span>
                 </button>
               </div>
             );
@@ -470,21 +603,6 @@ function ModelListPanel({
               aria-label={t("思考档位")}
               className="flex flex-nowrap items-center gap-0.5 overflow-x-auto rounded-md border border-border/60 bg-segmented-bg p-0.5 [scrollbar-width:thin]"
             >
-              {savedEffort ? (
-                <button
-                  type="button"
-                  aria-pressed={activeEffortValue === undefined}
-                  onClick={() => onSelectEffort(undefined)}
-                  className={cn(
-                    "inline-flex h-6 min-w-fit flex-1 cursor-pointer items-center justify-center whitespace-nowrap rounded px-2 text-[11px] transition-colors focus-visible:outline focus-visible:outline-ring",
-                    activeEffortValue === undefined
-                      ? "bg-accent font-medium text-foreground shadow-xs"
-                      : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
-                  )}
-                >
-                  {t("默认")} ({formatEffortLabel(t, savedEffort)})
-                </button>
-              ) : null}
               <button
                 type="button"
                 aria-pressed={activeEffortValue === ""}
@@ -496,7 +614,7 @@ function ModelListPanel({
                     : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
                 )}
               >
-                {t("CLI 默认")}
+                {t("默认")}
               </button>
               {effortChoices.map((lv) => {
                 const isActive = activeEffortValue === lv;
@@ -543,11 +661,7 @@ function ModelPicker({
   const { t } = useLanguage();
   const [open, setOpen] = useState(false);
   const field = useRef<HTMLInputElement>(null);
-  const selected = value ?? (saved ? undefined : "");
-  const defaultText = saved
-    ? `${t("使用 MuseLink 默认")} · ${saved}`
-    : t("跟随 CLI 默认");
-  const current = selected === undefined ? defaultText : selected || t("跟随 CLI 默认");
+  const current = (value !== undefined ? value : saved) || t("不指定模型");
   const label = `${cliToolMeta(tool).label} · ${t("执行模型")}`;
 
   return (
@@ -595,6 +709,8 @@ function ModelPicker({
 
 export function LaunchModelPopover({
   choice,
+  assignedTool,
+  allowToolSwitch = true,
   saved,
   savedEfforts = {},
   tools,
@@ -603,6 +719,8 @@ export function LaunchModelPopover({
   onApply,
 }: {
   choice: LaunchChoice;
+  assignedTool?: TargetWorker | null;
+  allowToolSwitch?: boolean;
   saved: SavedMap;
   savedEfforts?: SavedMap;
   tools: DetectedCliTool[];
@@ -619,15 +737,13 @@ export function LaunchModelPopover({
   const models = useModels(refreshTick);
 
   useEffect(() => {
-    if (!open) {
-      setDraftTool(choice.tool);
-      setDraftEffort(choice.effort);
-    }
-  }, [choice.tool, choice.effort, open]);
+    setDraftTool(choice.tool);
+    setDraftEffort(choice.effort);
+  }, [choice.tool, choice.effort, assignedTool]);
 
   const toolMeta = cliToolMeta(choice.tool);
   const effectiveModel = choice.model !== undefined ? choice.model || undefined : saved[choice.tool];
-  const currentName = effectiveModel || t("跟随 CLI 默认");
+  const currentName = effectiveModel || t("不指定模型");
   const rawEffectiveEffort =
     choice.effort !== undefined ? choice.effort || undefined : savedEfforts[choice.tool];
   const hideEffort = hasAgyBuiltinTier(choice.tool, effectiveModel);
@@ -696,28 +812,38 @@ export function LaunchModelPopover({
       >
         <ModelListPanel
           tool={draftTool}
-          tools={tools}
-          onSelectTool={(nextTool) => {
-            setDraftTool(nextTool);
-            setDraftEffort(nextTool === choice.tool ? choice.effort : undefined);
-            window.requestAnimationFrame(() => field.current?.focus());
-          }}
+          tools={allowToolSwitch ? tools : undefined}
+          assignedTool={allowToolSwitch ? assignedTool : undefined}
+          onSelectTool={
+            allowToolSwitch
+              ? (nextTool) => {
+                  setDraftTool(nextTool);
+                  setDraftEffort(nextTool === choice.tool ? choice.effort : undefined);
+                  window.requestAnimationFrame(() => field.current?.focus());
+                }
+              : undefined
+          }
           value={draftModel}
           saved={saved[draftTool]}
           effort={draftEffort}
           savedEffort={savedEfforts[draftTool]}
           onSelectEffort={(nextEffort) => {
-            setDraftEffort(nextEffort);
+            const normalized =
+              savedEfforts[draftTool] && nextEffort === savedEfforts[draftTool]
+                ? undefined
+                : nextEffort;
+            setDraftEffort(normalized);
             onApply({
               tool: draftTool,
               model: draftModel,
-              effort: nextEffort,
+              effort: normalized,
             });
           }}
           models={models}
           searchRef={field}
           onChoose={(id) => {
-            const nextModel = id !== undefined ? id || undefined : saved[draftTool];
+            const normalizedId = saved[draftTool] && id === saved[draftTool] ? undefined : id;
+            const nextModel = normalizedId !== undefined ? normalizedId || undefined : saved[draftTool];
             const candidateEffort =
               draftEffort !== undefined ? draftEffort || undefined : savedEfforts[draftTool];
             let nextEffort = draftEffort;
@@ -734,7 +860,7 @@ export function LaunchModelPopover({
                   : undefined;
             }
             setDraftEffort(nextEffort);
-            onApply({ tool: draftTool, model: id, effort: nextEffort });
+            onApply({ tool: draftTool, model: normalizedId, effort: nextEffort });
             setOpen(false);
           }}
         />
@@ -763,7 +889,7 @@ export function ModelDefaults({
   const savedEffort = bridge.snapshot?.desktop.agent_task_cli_efforts?.[tool.tool] || "";
   const summaryParts = [
     tool.label,
-    savedModel || t("跟随 CLI 默认"),
+    savedModel || t("不指定模型"),
     savedEffort && !hasAgyBuiltinTier(tool.tool, savedModel)
       ? formatEffortLabel(t, savedEffort)
       : null,
@@ -828,7 +954,7 @@ function EffortPicker({
     ? t("模型自带档位")
     : value
       ? formatEffortLabel(t, value)
-      : t("CLI 默认档位");
+      : t("默认");
   const ariaLabel = `${label} · ${t("思考档位")}`;
 
   return (
@@ -872,7 +998,7 @@ function EffortPicker({
               !value ? "bg-muted/70 font-medium text-foreground" : "text-foreground/90",
             )}
           >
-            <span className="truncate">{t("CLI 默认档位")}</span>
+            <span className="truncate">{t("默认")}</span>
             {!value ? <Check className="size-3.5 shrink-0" /> : null}
           </button>
           {choices.map((lv) => {

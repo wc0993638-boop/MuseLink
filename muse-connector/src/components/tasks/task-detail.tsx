@@ -18,6 +18,7 @@ import {
   ChevronUp,
   Copy,
   FileText,
+  FolderMinus,
   GitBranch,
   GitMerge,
   LayoutGrid,
@@ -31,6 +32,7 @@ import {
   SkipForward,
   Square,
   Trash2,
+  Undo2,
   X,
   XCircle,
 } from "lucide-react";
@@ -44,7 +46,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { cliToolMeta, isManagedCliTool, targetWorkerMeta } from "@/lib/cli-tools";
 import { DiffViewer } from "@/components/tasks/diff-viewer";
 import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
@@ -74,9 +76,58 @@ import {
   type CliRunView,
   type DetectedCliTool,
   type LocalCliTool,
+  type TargetWorker,
   type TaskDetailView,
 } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
+
+function TaskApprovalCountdown({
+  baseExpiresInSec,
+  receivedTick,
+}: {
+  baseExpiresInSec: number;
+  receivedTick?: number;
+}) {
+  const { t } = useLanguage();
+  const [tick, setTick] = useState(() => performance.now());
+  useEffect(() => {
+    setTick(performance.now());
+    const timer = window.setInterval(() => setTick(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [baseExpiresInSec, receivedTick]);
+
+  const elapsedSec = receivedTick !== undefined ? Math.max(0, (tick - receivedTick) / 1000) : 0;
+  const remaining = Math.max(0, Math.ceil(baseExpiresInSec - elapsedSec));
+  const urgent = remaining <= 120;
+  const text =
+    remaining > 0
+      ? (() => {
+          const s = Math.max(0, Math.floor(remaining));
+          const hrs = Math.floor(s / 3600);
+          const mins = Math.floor((s % 3600) / 60);
+          const secs = s % 60;
+          const pad = (n: number) => String(n).padStart(2, "0");
+          const formatted = hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+          return t("剩余 {0}", formatted);
+        })()
+      : t("即将过期");
+
+  return (
+    <>
+      <span aria-hidden="true" className="opacity-55">
+        ·
+      </span>
+      <span
+        className={cn(
+          "tabular-nums",
+          urgent ? "font-medium text-status-warning" : "text-muted-foreground",
+        )}
+      >
+        {text}
+      </span>
+    </>
+  );
+}
 
 export function TaskDetail({
   task,
@@ -104,9 +155,14 @@ export function TaskDetail({
   onMergeWorktree,
   onDiscardWorktree,
   onSelectDependencyTask,
+  detectedCliTools = [],
   availableCliTools = [],
+  connectedMcpWorkers = [],
   defaultCliTool = null,
   cliRun = null,
+  approvalExpiresInSec = null,
+  approvalReceivedTick,
+  onOverrideWorker,
   onRunWithCli,
   onChangeNextRun,
   savedModels = {},
@@ -152,14 +208,24 @@ export function TaskDetail({
   onMergeWorktree: (task: TaskDetailView) => void;
   onDiscardWorktree: (task: TaskDetailView) => void;
   onSelectDependencyTask?: (taskId: string, spaceId: string) => void;
+  detectedCliTools?: DetectedCliTool[];
   availableCliTools?: DetectedCliTool[];
+  connectedMcpWorkers?: TargetWorker[];
   defaultCliTool?: LocalCliTool | null;
   cliRun?: CliRunView | null;
+  approvalExpiresInSec?: number | null;
+  approvalReceivedTick?: number;
+  onOverrideWorker?: (task: TaskDetailView, newTool: TargetWorker | null) => void;
   onChangeNextRun?: (choice: LaunchChoice | null) => void;
   savedModels?: Partial<Record<LocalCliTool, string>>;
   savedEfforts?: Partial<Record<LocalCliTool, string>>;
   nextRun?: LaunchChoice | null;
-  onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool, model?: string, effort?: string) => void;
+  onRunWithCli?: (
+    task: TaskDetailView,
+    tool?: LocalCliTool,
+    model?: string,
+    effort?: string,
+  ) => void;
   onStopCliRun?: (task: TaskDetailView) => void;
   mcpClientsCount?: number;
   hasRecentMcpClient?: boolean;
@@ -176,6 +242,7 @@ export function TaskDetail({
   const [pickupCopied, setPickupCopied] = useState(false);
   const [noticeCopied, setNoticeCopied] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [overrideOpen, setOverrideOpen] = useState(false);
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
@@ -203,6 +270,7 @@ export function TaskDetail({
 
   useEffect(() => {
     setSummaryExpanded(false);
+    setOverrideOpen(false);
   }, [taskIdForReset, task?.latest_result?.revision]);
 
   useEffect(() => {
@@ -323,6 +391,160 @@ export function TaskDetail({
   const meta = taskStatusMeta(t, task);
   const shortCodeLabel = formatTaskShortCode(task.short_code);
   const reverse = isReverseHandoff(task);
+  const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
+  const effectiveTarget =
+    task.effective_target_worker ?? task.routing_override ?? originalTarget;
+  const effectiveTargetMeta = effectiveTarget ? targetWorkerMeta(effectiveTarget) : null;
+  const effectiveTargetManaged = isManagedCliTool(effectiveTarget);
+  const effectiveTargetAvailable = Boolean(
+    effectiveTargetManaged && availableCliTools.some((item) => item.tool === effectiveTarget),
+  );
+  const cliActiveNow = cliRun?.state === "starting" || cliRun?.state === "running";
+  const canOverrideWorker =
+    !reverse &&
+    !task.archived &&
+    (task.status === "awaiting_approval" || task.status === "queued") &&
+    !cliActiveNow &&
+    Boolean(onOverrideWorker);
+  const targetWorkerTooltip =
+    effectiveTarget && originalTarget && effectiveTarget !== originalTarget
+      ? t(
+          "已改派给 {0}（原定 {1}）",
+          targetWorkerMeta(effectiveTarget).label,
+          targetWorkerMeta(originalTarget).label,
+        )
+      : effectiveTargetMeta
+        ? t("指定由 {0} 执行", effectiveTargetMeta.label)
+        : "";
+  const overrideOptions: Array<{ tool: LocalCliTool; label: string; available: boolean }> =
+    (detectedCliTools.length > 0
+      ? detectedCliTools
+      : (["claude", "codex", "antigravity"] as LocalCliTool[]).map((tool) => ({
+          tool,
+          label: cliToolMeta(tool).label,
+          available: availableCliTools.some((a) => a.tool === tool),
+        })));
+  const externalOverrideOptions = connectedMcpWorkers.filter(
+    (w) => !isManagedCliTool(w),
+  );
+  const inlineTargetControl =
+    !reverse && !task.worker && effectiveTargetMeta ? (
+      canOverrideWorker && onOverrideWorker ? (
+        <Popover open={overrideOpen} onOpenChange={setOverrideOpen}>
+          <AppTooltip content={`${targetWorkerTooltip} · ${t("点击改派执行工具")}`} side="bottom" align="start">
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`${t("执行工具")} · ${effectiveTargetMeta.label}`}
+                className="inline-flex h-5 cursor-pointer items-center gap-1 rounded px-1 leading-none text-foreground/90 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+              >
+                <AgentBrandLogo brand={effectiveTargetMeta.brand} className="size-3.5 shrink-0" />
+                <span>{effectiveTargetMeta.label}</span>
+                <ChevronDown className="size-3 shrink-0 text-muted-foreground/80" />
+              </button>
+            </PopoverTrigger>
+          </AppTooltip>
+          <PopoverContent align="start" className="w-56 p-1.5">
+            <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+              {t("改派执行工具")}
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {overrideOptions.map((opt) => {
+                const active = opt.tool === effectiveTarget;
+                return (
+                  <button
+                    key={opt.tool}
+                    type="button"
+                    disabled={busy || active}
+                    onClick={() => {
+                      setOverrideOpen(false);
+                      onOverrideWorker(task, opt.tool);
+                    }}
+                    className={cn(
+                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 disabled:pointer-events-none",
+                      active ? "bg-accent font-medium text-foreground" : "text-foreground/90",
+                    )}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <AgentBrandLogo brand={cliToolMeta(opt.tool).brand} className="size-3.5 shrink-0" />
+                      <span className="truncate">{opt.label}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-1">
+                      {!opt.available ? (
+                        <span className="text-[10px] text-muted-foreground">{t("未安装")}</span>
+                      ) : null}
+                      {active ? <Check className="size-3 text-foreground" /> : null}
+                    </span>
+                  </button>
+                );
+              })}
+              {externalOverrideOptions.length > 0 ? (
+                <>
+                  <Separator className="my-1" />
+                  <div className="px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    {t("已接入的本机 MCP")}
+                  </div>
+                  {externalOverrideOptions.map((worker) => {
+                    const wMeta = targetWorkerMeta(worker);
+                    const active = worker === effectiveTarget;
+                    return (
+                      <button
+                        key={worker}
+                        type="button"
+                        disabled={busy || active}
+                        onClick={() => {
+                          setOverrideOpen(false);
+                          onOverrideWorker(task, worker);
+                        }}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 disabled:pointer-events-none",
+                          active ? "bg-accent font-medium text-foreground" : "text-foreground/90",
+                        )}
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          <AgentBrandLogo brand={wMeta.brand} className="size-3.5 shrink-0" />
+                          <span className="truncate">{wMeta.label}</span>
+                        </span>
+                        {active ? <Check className="size-3 shrink-0 text-foreground" /> : null}
+                      </button>
+                    );
+                  })}
+                </>
+              ) : null}
+              {task.routing_override ? (
+                <>
+                  <Separator className="my-1" />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setOverrideOpen(false);
+                      onOverrideWorker(task, null);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
+                  >
+                    <RotateCcw className="size-3 shrink-0" />
+                    <span>
+                      {originalTarget
+                        ? t("恢复原定（{0}）", targetWorkerMeta(originalTarget).label)
+                        : t("清除改派")}
+                    </span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </PopoverContent>
+        </Popover>
+      ) : (
+        <AppTooltip content={targetWorkerTooltip} side="bottom" align="start">
+          <span className="inline-flex h-5 items-center gap-1 leading-none text-foreground/90">
+            <AgentBrandLogo brand={effectiveTargetMeta.brand} className="size-3.5 shrink-0" />
+            <span>{effectiveTargetMeta.label}</span>
+          </span>
+        </AppTooltip>
+      )
+    ) : null;
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
   const showWaitingPickup =
     !reverse &&
@@ -390,9 +612,19 @@ export function TaskDetail({
       await navigator.clipboard.writeText(prompt);
       setPickupCopied(true);
       toast.success(
-        task.previous_attempt
-          ? t("任务指令已复制，新 Agent 领单后将自动获取独立副本与历史上下文")
-          : t("任务指令已复制，可直接粘贴给本机 Agent"),
+        effectiveTargetMeta
+          ? task.previous_attempt
+            ? t(
+                "任务指令已复制，请粘贴给 {0} 客户端接续上次进度",
+                effectiveTargetMeta.label,
+              )
+            : t(
+                "任务指令已复制，请粘贴给 {0} 客户端接手执行",
+                effectiveTargetMeta.label,
+              )
+          : task.previous_attempt
+            ? t("任务指令已复制，新 Agent 领单后将自动获取独立副本与历史上下文")
+            : t("任务指令已复制，可直接粘贴给本机 Agent"),
       );
       window.setTimeout(() => setPickupCopied(false), 2200);
     } catch {
@@ -514,11 +746,6 @@ export function TaskDetail({
       ? `${task.spec.root}/${task.spec.cwd}`
       : task.spec.root
     : "";
-  const routeText = reverse
-    ? `${workerLabel} → ${museLabel}`
-    : workerLabel
-      ? `${museLabel} → ${workerLabel}`
-      : museLabel;
   const hasModelSummary = Boolean(
     modelSummary(task, t) || (task.cli_executions && task.cli_executions.length > 0),
   );
@@ -533,13 +760,61 @@ export function TaskDetail({
     <div className="flex min-w-0 flex-col gap-0.5">
       <div
         className={cn(
-          "flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 leading-snug text-muted-foreground",
+          "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 leading-none text-muted-foreground",
           isCanvas ? "text-[11px]" : "text-xs",
         )}
       >
-        <AppTooltip content={routeTip} side="bottom" align="start">
-          <span className="shrink-0 font-mono">{routeText}</span>
-        </AppTooltip>
+        {reverse ? (
+          <span className="inline-flex h-5 shrink-0 items-center gap-1.5 leading-none">
+            <AppTooltip content={routeTip} side="bottom" align="start">
+              <span className="inline-flex items-center gap-1 text-foreground/90">
+                <AgentBrandLogo
+                  workerKind={task.worker?.worker_kind}
+                  workerName={task.worker?.worker_name}
+                  className="size-3.5 shrink-0"
+                />
+                <span>{workerLabel}</span>
+              </span>
+            </AppTooltip>
+            <ArrowRight className="size-3 shrink-0 opacity-55" />
+            <span className="inline-flex items-center gap-1">
+              <MuseLogo className="size-3.5 shrink-0" />
+              <span>{museLabel}</span>
+            </span>
+          </span>
+        ) : (
+          <span className="inline-flex h-5 shrink-0 items-center gap-1.5 leading-none">
+            <span className="inline-flex items-center gap-1">
+              <MuseLogo className="size-3.5 shrink-0" />
+              <span>{museLabel}</span>
+            </span>
+            {inlineTargetControl ? (
+              <>
+                <ArrowRight className="size-3 shrink-0 opacity-55" />
+                {inlineTargetControl}
+              </>
+            ) : task.worker ? (
+              <>
+                <ArrowRight className="size-3 shrink-0 opacity-55" />
+                <AppTooltip content={routeTip} side="bottom" align="start">
+                  <span className="inline-flex items-center gap-1 text-foreground/90">
+                    <AgentBrandLogo
+                      workerKind={task.worker.worker_kind}
+                      workerName={task.worker.worker_name}
+                      className="size-3.5 shrink-0"
+                    />
+                    <span>{workerLabel}</span>
+                  </span>
+                </AppTooltip>
+              </>
+            ) : workerLabel ? (
+              <>
+                <ArrowRight className="size-3 shrink-0 opacity-55" />
+                <span>{workerLabel}</span>
+              </>
+            ) : null}
+          </span>
+        )}
         {hasModelSummary ? (
           <>
             <span aria-hidden="true" className="opacity-55">
@@ -1054,105 +1329,118 @@ export function TaskDetail({
       </PopoverTrigger>
       <PopoverContent align="end" sideOffset={6} className="w-[220px] rounded-lg border-border bg-popover p-1.5">
         <div className="flex flex-col gap-0.5 text-xs">
-          {task.worktree_branch && !task.worktree_cleaned && !task.worktree_merged && task.status !== "completed" ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setMoreOpen(false);
-                onMergeWorktree(task);
-              }}
-              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
-            >
-              <GitMerge className="size-3.5 shrink-0 text-muted-foreground" />
-              <span>{t("合并改动到主目录")}</span>
-            </button>
-          ) : null}
+          {(() => {
+            const hasMergeAction = Boolean(
+              task.worktree_branch && !task.worktree_cleaned && !task.worktree_merged && task.status !== "completed",
+            );
+            const hasWorktreeAction = Boolean(task.worktree_branch && !task.worktree_cleaned);
+            const hasLifecycleAction = Boolean(canArchive || !isTerminal(task.status) || isTerminal(task.status));
+            const safeToClean = Boolean(task.worktree_merged && !task.worktree_has_unmerged);
+            return (
+              <>
+                {hasMergeAction ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onMergeWorktree(task);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <GitMerge className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span>{t("合并改动到主目录")}</span>
+                  </button>
+                ) : null}
 
-          {task.worktree_branch && !task.worktree_cleaned ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setMoreOpen(false);
-                onDiscardWorktree(task);
-              }}
-              className={cn(
-                "flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
-                task.worktree_merged
-                  ? "text-foreground hover:bg-accent"
-                  : "text-status-error hover:bg-status-error/10",
-              )}
-            >
-              <Trash2 className="size-3.5 shrink-0" />
-              <span>{task.worktree_merged ? t("清理临时副本") : t("放弃本次副本改动")}</span>
-            </button>
-          ) : null}
+                {hasWorktreeAction ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onDiscardWorktree(task);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {safeToClean ? (
+                      <FolderMinus className="size-3.5 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <Undo2 className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <span>{safeToClean ? t("清理临时副本") : t("放弃本次副本改动")}</span>
+                  </button>
+                ) : null}
 
-          {canArchive ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setMoreOpen(false);
-                onToggleArchive(task, !task.archived);
-              }}
-              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
-            >
-              {task.archived ? (
-                <>
-                  <ArchiveRestore className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span>{t("还原任务")}</span>
-                </>
-              ) : (
-                <>
-                  <Archive className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span>{t("归档")}</span>
-                </>
-              )}
-            </button>
-          ) : null}
+                {(hasMergeAction || hasWorktreeAction) && hasLifecycleAction ? (
+                  <Separator className="my-0.5" />
+                ) : null}
 
-          {!isTerminal(task.status) ? (
+                {canArchive ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onToggleArchive(task, !task.archived);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    {task.archived ? (
+                      <>
+                        <ArchiveRestore className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span>{t("还原任务")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Archive className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span>{t("归档")}</span>
+                      </>
+                    )}
+                  </button>
+                ) : null}
+
+                {!isTerminal(task.status) ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onCancel(task);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <XCircle className="size-3.5 shrink-0" />
+                    <span>{t("取消任务")}</span>
+                  </button>
+                ) : null}
+
+                {isTerminal(task.status) ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onOpenTrash(task);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <Trash2 className="size-3.5 shrink-0" />
+                    <span>{trash.moveSystem}</span>
+                  </button>
+                ) : null}
+              </>
+            );
+          })()}
+
+          {task.disk_usage.total_bytes > 0 ? (
             <>
               <Separator className="my-0.5" />
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setMoreOpen(false);
-                  onCancel(task);
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-50"
-              >
-                <XCircle className="size-3.5 shrink-0" />
-                <span>{t("取消任务")}</span>
-              </button>
+              <div className="px-2 py-1 text-[11px] text-muted-foreground tabular-nums">
+                {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
+              </div>
             </>
           ) : null}
-
-          {isTerminal(task.status) ? (
-            <>
-              <Separator className="my-0.5" />
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  setMoreOpen(false);
-                  onOpenTrash(task);
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-50"
-              >
-                <Trash2 className="size-3.5 shrink-0" />
-                <span>{trash.moveSystem}</span>
-              </button>
-            </>
-          ) : null}
-
-          <Separator className="my-0.5" />
-          <div className="px-2 py-1 text-[11px] text-muted-foreground tabular-nums">
-            {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
-          </div>
         </div>
       </PopoverContent>
     </Popover>
@@ -1168,10 +1456,18 @@ export function TaskDetail({
     if (task.status === "awaiting_approval") {
       return (
         <div className={stickyRowClass}>
-          <span className="text-xs text-muted-foreground">
-            {reverse
-              ? t("确认无误后将发送至 {0} 收件箱", museLabel)
-              : t("核对信息后即可确认此任务")}
+          <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+            <span>
+              {reverse
+                ? t("确认无误后将发送至 {0} 收件箱", museLabel)
+                : t("核对信息后即可确认此任务")}
+            </span>
+            {typeof approvalExpiresInSec === "number" ? (
+              <TaskApprovalCountdown
+                baseExpiresInSec={approvalExpiresInSec}
+                receivedTick={approvalReceivedTick}
+              />
+            ) : null}
           </span>
           <div className="flex items-center gap-2">
             <Button
@@ -1200,10 +1496,25 @@ export function TaskDetail({
     if (task.status === "queued" && !reverse) {
       const cliActive = cliRun?.state === "starting" || cliRun?.state === "running";
       const activeToolLabel = cliRun ? cliToolMeta(cliRun.tool).label : "";
-      const primaryCliTool =
-        availableCliTools.find((item) => item.tool === defaultCliTool) ??
-        availableCliTools[0] ??
-        null;
+      const primaryCliTool = effectiveTarget
+        ? effectiveTargetManaged
+          ? (availableCliTools.find((item) => item.tool === effectiveTarget) ?? null)
+          : null
+        : (availableCliTools.find((item) => item.tool === defaultCliTool) ??
+          availableCliTools[0] ??
+          null);
+      const assignedUnavailableBanner =
+        effectiveTargetMeta && effectiveTargetManaged && !effectiveTargetAvailable ? (
+          <div className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-2.5 py-1.5 text-[11px] text-status-warning">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>
+              {t(
+                "指定的 {0} 当前不可用，请检查安装或在上方改派其他工具",
+                effectiveTargetMeta.label,
+              )}
+            </span>
+          </div>
+        ) : null;
 
       if (cliActive && onStopCliRun) {
         return (
@@ -1255,15 +1566,42 @@ export function TaskDetail({
           </div>
         ) : null;
 
-      const copyPickupTip = task.previous_attempt
-        ? t("复制含上次进度的交接指令，粘贴到 Cursor、终端等已接入 MCP 的新 Agent 对话中即可接续执行")
-        : t("复制任务交接指令，粘贴到 Cursor、终端等已接入本机 MCP 的任意 Agent 对话中手动接手执行");
+      const copyPickupTip = effectiveTargetMeta
+        ? task.previous_attempt
+          ? t(
+              "复制含上次进度的交接指令，粘贴到已接入本机 MCP 的 {0} 会话中即可接续执行",
+              effectiveTargetMeta.label,
+            )
+          : t(
+              "复制任务交接指令，粘贴到已接入本机 MCP 的 {0} 会话中手动接手执行",
+              effectiveTargetMeta.label,
+            )
+        : task.previous_attempt
+          ? t("复制含上次进度的交接指令，粘贴到 Cursor、终端等已接入 MCP 的新 Agent 对话中即可接续执行")
+          : t("复制任务交接指令，粘贴到 Cursor、终端等已接入本机 MCP 的任意 Agent 对话中手动接手执行");
 
-      if (primaryCliTool && onRunWithCli) {
-        const choice: LaunchChoice = nextRun ?? { tool: primaryCliTool.tool };
+      const copyPickupLabel = effectiveTargetMeta
+        ? t("复制给 {0}", effectiveTargetMeta.label)
+        : t("复制任务指令");
+
+      if (
+        (primaryCliTool || (availableCliTools.length > 0 && (!effectiveTarget || effectiveTargetManaged))) &&
+        onRunWithCli
+      ) {
+        const allowBottomToolSwitch = !effectiveTargetManaged;
+        const choice: LaunchChoice = effectiveTargetManaged
+          ? {
+              tool: effectiveTarget,
+              model: nextRun?.tool === effectiveTarget ? nextRun.model : undefined,
+              effort: nextRun?.tool === effectiveTarget ? nextRun.effort : undefined,
+            }
+          : (nextRun ?? { tool: primaryCliTool!.tool });
         const missing = !availableCliTools.some((item) => item.tool === choice.tool);
+        const explicitTool =
+          allowBottomToolSwitch && (nextRun || !effectiveTarget) ? choice.tool : undefined;
         return (
           <div className="flex min-w-0 flex-col gap-2">
+            {assignedUnavailableBanner}
             {mcpSetupHintBanner}
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <AppTooltip content={copyPickupTip} side="top" align="start">
@@ -1274,24 +1612,28 @@ export function TaskDetail({
                   onClick={() => void copyPickupPrompt()}
                 >
                   {pickupCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                  {pickupCopied ? t("已复制") : t("复制任务指令")}
+                  {pickupCopied ? t("已复制") : copyPickupLabel}
                 </Button>
               </AppTooltip>
               <div className="flex min-w-0 max-w-full flex-1 basis-64 items-center justify-end gap-2">
-                <LaunchModelPopover
-                  choice={choice}
-                  saved={savedModels}
-                  savedEfforts={savedEfforts}
-                  tools={availableCliTools}
-                  disabled={busy}
-                  buttonClassName={stickyBtnClass}
-                  onApply={(next) => onChangeNextRun?.(next)}
-                />
+                {!missing || allowBottomToolSwitch ? (
+                  <LaunchModelPopover
+                    choice={choice}
+                    assignedTool={effectiveTarget}
+                    allowToolSwitch={allowBottomToolSwitch}
+                    saved={savedModels}
+                    savedEfforts={savedEfforts}
+                    tools={availableCliTools}
+                    disabled={busy}
+                    buttonClassName={stickyBtnClass}
+                    onApply={(next) => onChangeNextRun?.(next)}
+                  />
+                ) : null}
                 <Button
                   size="sm"
                   disabled={busy || missing}
                   className={stickyBtnClass}
-                  onClick={() => onRunWithCli(task, choice.tool, choice.model, choice.effort)}
+                  onClick={() => onRunWithCli(task, explicitTool, choice.model, choice.effort)}
                 >
                   <Play data-icon="inline-start" className="size-3.5" />
                   {t("立即执行")}
@@ -1304,12 +1646,30 @@ export function TaskDetail({
 
       return (
         <div className="flex flex-col gap-2">
+          {assignedUnavailableBanner}
           {mcpSetupHintBanner}
           <div className={stickyRowClass}>
-            <span className="text-xs text-muted-foreground">
-              {task.previous_attempt
-                ? t("复制后发给新 Agent，即可接续上次进度")
-                : t("复制后发给本机 Agent，即可开始执行任务")}
+            <span className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              {effectiveTargetMeta && !effectiveTargetManaged ? (
+                <>
+                  <AgentBrandLogo brand={effectiveTargetMeta.brand} className="size-3.5 shrink-0" />
+                  <span>
+                    {task.previous_attempt
+                      ? t(
+                          "已限定由 {0} 接续上次进度（其他 Agent 无法认领）；复制指令发给它，或在上方改派",
+                          effectiveTargetMeta.label,
+                        )
+                      : t(
+                          "已限定由 {0} 接手（其他 Agent 无法认领）；复制指令发给它，或在上方改派",
+                          effectiveTargetMeta.label,
+                        )}
+                  </span>
+                </>
+              ) : task.previous_attempt ? (
+                t("复制后发给新 Agent，即可接续上次进度")
+              ) : (
+                t("复制后发给本机 Agent，即可开始执行任务")
+              )}
             </span>
             <AppTooltip content={copyPickupTip} side="top" align="end">
               <Button size="sm" className={stickyBtnClass} onClick={() => void copyPickupPrompt()}>
@@ -1318,7 +1678,7 @@ export function TaskDetail({
                 ) : (
                   <Copy data-icon="inline-start" className="size-3.5" />
                 )}
-                {pickupCopied ? t("已复制") : t("复制任务指令")}
+                {pickupCopied ? t("已复制") : copyPickupLabel}
               </Button>
             </AppTooltip>
           </div>
@@ -2151,7 +2511,8 @@ export function TaskDetail({
               <div className="flex flex-col gap-0.5 rounded bg-muted/35 px-2 py-1.5 font-mono text-[11px]">
                 <span className="select-text break-all text-foreground/85">{task.effective_cwd}</span>
                 <span className="text-[10px] text-muted-foreground tabular-nums">
-                  {task.task_id} · {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
+                  {task.task_id}
+                  {task.disk_usage.total_bytes > 0 ? ` · ${t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}` : null}
                 </span>
               </div>
             ) : null}
