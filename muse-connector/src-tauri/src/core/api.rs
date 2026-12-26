@@ -210,7 +210,17 @@ fn edit_version(bytes: &[u8]) -> String {
     format!("sha256-{:x}", Sha256::digest(bytes))
 }
 
+#[derive(Default)]
+pub(crate) struct AgentTaskCapabilities {
+    pub enabled: bool,
+    pub default_worker: Option<super::cli_runner::LocalCliTool>,
+    pub available_workers: Vec<super::cli_runner::LocalCliTool>,
+    pub connected_mcp_workers: Vec<super::cli_runner::TargetWorker>,
+}
+type CapabilityReader = Arc<dyn Fn() -> AgentTaskCapabilities + Send + Sync>;
+
 struct Inner {
+    task_capabilities: std::sync::OnceLock<CapabilityReader>,
     paths: BridgePaths,
     token: RwLock<String>,
     config: RwLock<BridgeConfig>,
@@ -267,6 +277,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    task_capabilities: std::sync::OnceLock::new(),
                     agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
@@ -307,6 +318,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    task_capabilities: std::sync::OnceLock::new(),
                     agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
@@ -361,6 +373,10 @@ impl ApiState {
     pub(crate) fn attach_exec(&self, exec: Arc<ExecRuntime>) {
         let _ = self.inner.exec.set(exec);
     }
+    pub(crate) fn attach_task_capabilities(&self, reader: CapabilityReader) {
+        let _ = self.inner.task_capabilities.set(reader);
+    }
+
     pub(crate) fn attach_agent_tasks(&self, tasks: Arc<AgentTaskRuntime>) {
         let _ = self.inner.agent_tasks.set(tasks);
     }
@@ -889,6 +905,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/exec/{job_id}", get(agent_exec_status))
         .route("/exec/{job_id}/cancel", post(agent_exec_cancel))
         .route("/agent-tasks", post(agent_task_submit).get(agent_task_list))
+        .route("/agent-tasks/capabilities", get(agent_task_capabilities))
         .route("/agent-tasks/spaces", get(agent_task_spaces))
         .route("/agent-tasks/feed", get(agent_task_feed))
         .route("/agent-tasks/{task_id}/ack", post(agent_task_ack))
@@ -2433,6 +2450,50 @@ enum TaskInspection {
     List,
     Spaces,
     Feed,
+}
+
+async fn agent_task_capabilities(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        // The normal gate persists first/last use. Capability polling only
+        // authenticates against the current in-memory Agent token store.
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            state.hit(false);
+            return if allow_unauth(&state, &client_of(&parts)) {
+                exec_no_store_response(401, &json!({"error":"unauthorized"}))
+            } else {
+                exec_no_store_response(429, &json!({"error":"rate limit exceeded"}))
+            };
+        };
+        state.hit(true);
+        if !principal.allows_agent_tasks()
+            || !state.agent_tasks().is_some_and(|tasks| tasks.is_enabled())
+        {
+            return exec_no_store_response(
+                403,
+                &json!({"error":"agent_tasks_disabled","message":"agent tasks are disabled"}),
+            );
+        }
+        let caps = state
+            .inner
+            .task_capabilities
+            .get()
+            .map(|read| read())
+            .unwrap_or_default();
+        exec_no_store_response(
+            200,
+            &json!({
+                "protocol_version": 1,
+                "features": {"target_worker": true},
+                "auto_dispatch_enabled": caps.enabled,
+                "default_worker": caps.default_worker,
+                "available_workers": caps.available_workers,
+                "connected_mcp_workers": caps.connected_mcp_workers,
+            }),
+        )
+    })
+    .await
 }
 
 async fn agent_task_list(State(state): State<ApiState>, request: Request) -> Response {
@@ -5294,6 +5355,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_unicode_alias_and_path_are_decoded_once() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: e.root.parent().unwrap().join("agent-encoding"),
+            onboarding_qa: false,
+        };
+        let aliases = ["仕事", "项目 文档"];
+        let dir = "中文/資料 +%";
+        let name = "中 日+%.txt";
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            read: GrantScope::Folders,
+            ..Default::default()
+        };
+        for alias in aliases {
+            let root = profile.home.join(alias);
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), alias).unwrap();
+            policy.roots.insert(alias.to_owned(), root);
+        }
+        let (access, error) = AccessRuntime::open(&profile);
+        assert!(error.is_none());
+        e.state.attach_access(access.clone());
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        let token = access
+            .issue_agent_token(|key| e.state.audit().protect_secret(key))
+            .unwrap();
+        let auth = Some(token.as_str());
+
+        for alias in aliases {
+            for space in ["%20", "+"] {
+                let encode = |text: &str| urlencode(text).replace("%20", space);
+                let root = encode(alias);
+                let directory = encode(dir);
+                let file = format!("{directory}%2F{}", encode(name));
+                assert!(file.contains("%2B%25"));
+                let list = format!("/agent/v1/list?root={root}&path={directory}");
+                let (code, body, _) = call(&e.app, "GET", &list, auth, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+                assert_eq!(body["entries"][0]["name"], name);
+
+                let read = format!("/agent/v1/read?root={root}&path={file}");
+                let (code, body, _) = call(&e.app, "GET", &read, auth, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert_eq!(body["content"], alias);
+                let malformed = format!("{read}&raw=invalid");
+                assert_eq!(call(&e.app, "GET", &malformed, auth, "").await.0, 400);
+                let req = Request::builder()
+                    .uri(format!("{read}&raw=1"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = e.app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                assert_eq!(
+                    to_bytes(resp.into_body(), 1024).await.unwrap().as_ref(),
+                    alias.as_bytes()
+                );
+
+                for (endpoint, path) in [
+                    ("list?", directory.as_str()),
+                    ("read?", &file),
+                    ("read?raw=1&", &file),
+                ] {
+                    let prefix = format!("/agent/v1/{endpoint}root=");
+                    let denied = format!("{prefix}{}&path={path}", urlencode(&root));
+                    let (code, body, _) = call(&e.app, "GET", &denied, auth, "").await;
+                    assert_eq!(code, 403);
+                    assert_eq!(body, json!({"error":"file access denied"}));
+                    for (bad, expected) in [
+                        (path.replacen("%E4%B8%AD", "%25E4%25B8%25AD", 1), 404),
+                        ("%2E%2E%2Foutside".to_owned(), 400),
+                        ("%00".to_owned(), 400),
+                    ] {
+                        let uri = format!("{prefix}{root}&path={bad}");
+                        let (code, body, _) = call(&e.app, "GET", &uri, auth, "").await;
+                        assert_eq!(code, expected, "{uri}: {body}");
+                    }
+                }
+            }
+        }
+        // v0.7.3 exposes raw bytes through read?raw=1 only.
+        let req = Request::builder()
+            .uri(format!(
+                "/agent/v1/raw?root={}&path={}",
+                urlencode(aliases[0]),
+                urlencode(&format!("{dir}/{name}"))
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(e.app.clone().oneshot(req).await.unwrap().status(), 404);
+    }
+
+    #[tokio::test]
     async fn both_file_apis_support_long_unicode_paths() {
         let e = setup(false, default_opts());
         let agent = setup(false, default_opts());
@@ -6515,6 +6677,7 @@ mod tests {
     }
 
     struct CollaborationEnv {
+        readonly: crate::core::agent_tokens::IssuedAgentToken,
         env: Env,
         mcp: Router,
         local: String,
@@ -6574,7 +6737,7 @@ mod tests {
             };
             let a = issue("Muse A", true);
             let b = issue("Muse B", true);
-            let _readonly = issue("Read only", false);
+            let readonly = issue("Read only", false);
             env.state.attach_access(access.clone());
             let tasks = AgentTaskRuntime::new(
                 &home,
@@ -6588,6 +6751,7 @@ mod tests {
             let local = mcp_state.token_secret();
             Self {
                 env,
+                readonly,
                 mcp: mcp_server::router(mcp_state),
                 local,
                 a,
@@ -6645,6 +6809,273 @@ mod tests {
                 "acceptance_criteria":["ok"],"out_of_scope":["no network"],"require_plan_review":false,
                 "workspace_mode":"inplace","space":"Private space","idempotency_key":key,"depends_on":deps})),202).await
         }
+    }
+
+    #[tokio::test]
+    async fn p2_capabilities_only_publish_permitted_cached_ids() {
+        use crate::core::cli_runner::{CliRunner, LocalCliTool::*};
+        let e = CollaborationEnv::new();
+        let mut runner = CliRunner::new(Default::default(), Arc::new(|| {}));
+        runner.install_test_cache(&[Claude, Codex]);
+        let runner = Arc::new(runner);
+        let reader = runner.clone();
+        let desktop = crate::profile::DesktopState {
+            agent_task_auto_run_enabled: true,
+            agent_task_auto_run_tool: Some(Claude),
+            agent_task_allowed_auto_tools: Some([Claude, Antigravity].into()),
+            ..Default::default()
+        };
+        e.env
+            .state
+            .attach_task_capabilities(Arc::new(move || reader.capabilities(&desktop)));
+        let tokens = e.env.state.access().unwrap().agent_tokens_path();
+        let before = std::fs::read(tokens).unwrap();
+        let path = "/capabilities";
+        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true},
+            "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"],
+            "connected_mcp_workers":[]});
+        assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
+        runner.set_test_cooldown(
+            Claude,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        expected["default_worker"] = Value::Null;
+        expected["available_workers"] = json!([]);
+        assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
+        e.http(&e.readonly.secret, path, None, 403).await;
+        e.http("invalid", path, None, 401).await;
+        e.env.state.agent_tasks().unwrap().set_enabled(false);
+        e.http(&e.a.secret, path, None, 403).await;
+        assert!(std::fs::read(tokens).unwrap() == before);
+    }
+
+    fn p2_target_request(key: &str, target: &str) -> Value {
+        json!({"title":"Targeted task","goal":"Inspect workspace","root":"work","cwd":"repo",
+            "acceptance_criteria":["ok"],"out_of_scope":["no network"],"require_plan_review":false,
+            "workspace_mode":"inplace","idempotency_key":key,"target_worker":target})
+    }
+
+    #[tokio::test]
+    async fn p2_target_validation_and_idempotency_conflict() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        for invalid in [
+            "",
+            "   ",
+            "claude\n",
+            "c:\u{5c}codex.exe",
+            "other",
+            "codex\u{0}",
+            &"a".repeat(33),
+        ] {
+            e.http(a, "", Some(p2_target_request("bad", invalid)), 400)
+                .await;
+        }
+        let task = e
+            .http(
+                a,
+                "",
+                Some(p2_target_request("route", " CLAUDE-code ")),
+                202,
+            )
+            .await;
+        assert_eq!(task["target_worker"], "claude");
+        let retry = e
+            .http(a, "", Some(p2_target_request("route", "claude_code")), 202)
+            .await;
+        assert_eq!(task["task_id"], retry["task_id"]);
+        let conflict = e
+            .http(a, "", Some(p2_target_request("route", "codex")), 409)
+            .await;
+        assert_eq!(
+            conflict["error"],
+            "idempotency_key already exists with a different target_worker"
+        );
+        let agy = e
+            .http(a, "", Some(p2_target_request("agy", "AGY")), 202)
+            .await;
+        assert_eq!(agy["target_worker"], "antigravity");
+    }
+
+    #[tokio::test]
+    async fn p2_mcp_filters_and_enforces_assignment_before_claim() {
+        let e = CollaborationEnv::new();
+        let task = e
+            .http(
+                &e.a.secret,
+                "",
+                Some(p2_target_request("route", "claude")),
+                202,
+            )
+            .await;
+        let id = task["task_id"].as_str().unwrap();
+        let generic = e.submit("generic", json!([])).await;
+        let all = e.rpc("muselink_list_tasks", json!({}), true).await;
+        assert_eq!(all["count"], 2);
+        assert!(
+            all["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == id
+                    && t["target_worker"] == "claude"
+                    && t["effective_target_worker"] == "claude")
+        );
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let before = tasks.get_task_detail(id).unwrap();
+        for kind in ["codex", "unknown"] {
+            let filtered = e
+                .rpc("muselink_list_tasks", json!({"worker_kind":kind}), true)
+                .await;
+            assert_eq!(filtered["count"], 1);
+            assert_eq!(filtered["tasks"][0]["task_id"], generic["task_id"]);
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_id":"wrong","worker_kind":kind}),
+                false,
+            )
+            .await;
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"wrong","worker_kind":"claude","cli_run_id":"foreign"}),
+            false,
+        )
+        .await;
+        let after = tasks.get_task_detail(id).unwrap();
+        assert_eq!(before.last_change_seq, after.last_change_seq);
+        assert_eq!(before.event_seq, after.event_seq);
+        assert_eq!(before.status, after.status);
+        assert!(after.worker.is_none() && after.worktree_branch.is_none());
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"right","worker_kind":"claude_code"}),
+            true,
+        )
+        .await;
+        assert_eq!(
+            tasks.get_task_detail(id).unwrap().worker.unwrap().worker_id,
+            "right"
+        );
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":generic["task_id"],"worker_id":"external","worker_kind":"unknown"}),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn issue71_target_agent_alias_external_mcp_routing_and_connected_capabilities() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+
+        // 1. `target_agent` alias is accepted and normalized, including external MCP clients like `cursor` and `omp`.
+        let cursor_req = json!({
+            "title": "Cursor diagram task",
+            "goal": "Render diagram via Cursor",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-cursor",
+            "target_agent": "Cursor-IDE"
+        });
+        let cursor_task = e.http(a, "", Some(cursor_req), 202).await;
+        let cursor_id = cursor_task["task_id"].as_str().unwrap();
+        assert_eq!(cursor_task["target_worker"], "cursor");
+        assert_eq!(cursor_task["effective_target_worker"], "cursor");
+
+        let omp_req = json!({
+            "title": "OMP task",
+            "goal": "Run via omp MCP",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-omp",
+            "target_agent": "oh-my-pi"
+        });
+        let omp_task = e.http(a, "", Some(omp_req), 202).await;
+        assert_eq!(omp_task["target_worker"], "omp");
+
+        // Supplying both `target_worker` and `target_agent` is rejected cleanly with 400.
+        let both_req = json!({
+            "title": "Duplicate fields",
+            "goal": "Reject conflicting aliases",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "idempotency_key": "issue71-dup",
+            "target_worker": "codex",
+            "target_agent": "cursor"
+        });
+        e.http(a, "", Some(both_req), 400).await;
+
+        // 2. Non-target workers (codex / antigravity) cannot see or steal the Cursor task.
+        for wrong in ["codex", "antigravity"] {
+            let filtered = e
+                .rpc("muselink_list_tasks", json!({"worker_kind": wrong}), true)
+                .await;
+            assert_eq!(filtered["count"], 0);
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": cursor_id, "worker_id": "stealer", "worker_kind": wrong}),
+                false,
+            )
+            .await;
+        }
+        let cursor_list = e
+            .rpc(
+                "muselink_list_tasks",
+                json!({"worker_kind": "cursor"}),
+                true,
+            )
+            .await;
+        assert_eq!(cursor_list["count"], 1);
+        assert_eq!(cursor_list["tasks"][0]["task_id"], cursor_id);
+
+        // Passing an arbitrary cli_run_id to an external MCP targeted task is rejected.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": cursor_id, "worker_id": "cur-1", "worker_kind": "cursor", "cli_run_id": "run_fake"}),
+            false,
+        )
+        .await;
+
+        // Matching Cursor client claims successfully.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": cursor_id, "worker_id": "cur-1", "worker_kind": "cursor-ide"}),
+            true,
+        )
+        .await;
+
+        // 3. capabilities exposes abstract `connected_mcp_workers` without leaking unknown client names.
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.record_mcp_client_activity(Some("cursor-vscode"), Some("1.9.0"), None);
+        tasks.record_mcp_client_activity(Some("omp"), Some("19.8.11"), Some("omp"));
+        tasks.record_mcp_client_activity(Some("private-internal-secret-client"), Some("9.9"), None);
+        let tasks_ref = tasks.clone();
+        e.env.state.attach_task_capabilities(Arc::new(move || {
+            crate::core::api::AgentTaskCapabilities {
+                enabled: false,
+                default_worker: None,
+                available_workers: Vec::new(),
+                connected_mcp_workers: tasks_ref.connected_mcp_workers(),
+            }
+        }));
+        let caps = e.http(a, "/capabilities", None, 200).await;
+        assert_eq!(
+            caps["connected_mcp_workers"],
+            json!(["codex", "antigravity", "cursor", "omp"])
+        );
+        assert!(!caps.to_string().contains("private-internal-secret-client"));
     }
 
     #[tokio::test]

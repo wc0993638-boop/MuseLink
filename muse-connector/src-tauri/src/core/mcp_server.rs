@@ -586,13 +586,20 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 .get("status")
                 .and_then(Value::as_str)
                 .and_then(|s| serde_json::from_value::<AgentTaskStatus>(json!(s)).ok());
-            let items = tasks.list_tasks_for_mcp(space_id, status_filter);
+            let items = match args.get("worker_kind") {
+                Some(kind) => tasks.list_tasks_for_worker(
+                    space_id,
+                    status_filter,
+                    Some(worker_kind_arg(kind)?),
+                ),
+                None => tasks.list_tasks_for_mcp(space_id, status_filter),
+            };
             Ok(json!({ "tasks": items, "count": items.len() }))
         }
         "muselink_claim_task" => {
             let task_id = req_str(&args, "task_id")?;
             let worker = WorkerIdentity {
-                worker_kind: req_str(&args, "worker_kind")?.to_owned(),
+                worker_kind: worker_kind_arg(&args["worker_kind"])?.to_owned(),
                 worker_id: req_str(&args, "worker_id")?.to_owned(),
                 worker_name: args
                     .get("worker_name")
@@ -607,13 +614,13 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 identity_source: "self_reported".to_owned(),
             };
             let ext_wt = args.get("external_worktree_path").and_then(Value::as_str);
+            let cli_run_id = match args.get("cli_run_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                _ => return Err("cli_run_id must be a non-empty string".to_owned()),
+            };
             let payload = tasks
-                .claim_with_run(
-                    task_id,
-                    worker,
-                    ext_wt,
-                    args.get("cli_run_id").and_then(Value::as_str),
-                )
+                .claim_with_run(task_id, worker, ext_wt, cli_run_id)
                 .map_err(map_task_err)?;
             serde_json::to_value(payload).map_err(|e| e.to_string())
         }
@@ -804,6 +811,14 @@ fn validate_handoff_arrays(
     Ok(())
 }
 
+fn worker_kind_arg(value: &Value) -> Result<&str, String> {
+    let raw = value.as_str().ok_or("worker_kind must be a string")?;
+    if raw.chars().any(char::is_control) || raw.trim().is_empty() {
+        return Err("invalid worker_kind".into());
+    }
+    Ok(raw.trim())
+}
+
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -899,6 +914,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "worker_kind": { "type": "string", "description": "Include untargeted tasks and tasks assigned to this worker kind (standard IDs: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline)" },
                     "space_id": { "type": "string", "description": "Optional task space ID filter" },
                     "status": { "type": "string", "description": "Optional status filter (e.g. queued, running, planning)" }
                 }
@@ -912,8 +928,8 @@ fn tool_definitions() -> Value {
                 "required": ["task_id", "worker_kind", "worker_id"],
                 "properties": {
                     "task_id": { "type": "string" },
-                    "cli_run_id": { "type": "string", "description": "Optional local launch reference, only when supplied in a MuseLink pickup prompt." },
-                    "worker_kind": { "type": "string", "description": "Client kind, e.g. antigravity, cursor, codex, claude_code, orca" },
+                    "cli_run_id": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S", "description": "Optional non-blank local launch reference (string or null), only when supplied in a MuseLink pickup prompt." },
+                    "worker_kind": { "type": "string", "description": "Client kind (use standard ID when matching a targeted task: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline)" },
                     "worker_id": { "type": "string", "description": "Unique identifier for this worker session" },
                     "worker_name": { "type": "string", "description": "Human-readable client display name" },
                     "worker_session_id": { "type": "string" },
@@ -1163,6 +1179,15 @@ mod tests {
     use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
     use crate::profile::{ProfileKind, RuntimeProfile};
 
+    #[test]
+    fn worker_kind_rejects_control_chars_before_trimming() {
+        for raw in ["\tcursor", "cursor\n", "cur\rsor", "  "] {
+            assert!(worker_kind_arg(&json!(raw)).is_err());
+        }
+        assert_eq!(worker_kind_arg(&json!(" cursor ")).unwrap(), "cursor");
+        assert_eq!(worker_kind_arg(&json!("curser")).unwrap(), "curser");
+    }
+
     #[tokio::test]
     async fn mcp_jsonrpc_auth_and_end_to_end_task_flow() {
         let base = std::env::temp_dir().join(format!("muselink-mcp-test-{}", token::generate()));
@@ -1247,6 +1272,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "MCP smoke task".to_owned(),
                     goal: "Verify local MCP tool flow".to_owned(),
                     root: "work".to_owned(),
@@ -1584,6 +1610,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "MCP ledger roundtrip".into(),
                     goal: "Verify release and submit ledger fields".into(),
                     root: "work".into(),
@@ -1763,6 +1790,7 @@ mod tests {
         // #03 + #22: Oversized arrays (>12 side_effects) and >200-char targets must be rejected
         // explicitly without mutating task state, and null arrays must be accepted consistently.
         let req2 = AgentTaskSubmitRequest {
+            target_worker: None,
             title: "MCP validation guard".into(),
             goal: "Verify oversized arrays are rejected".into(),
             root: "work".into(),
@@ -1950,6 +1978,58 @@ mod tests {
         )
         .await;
         assert_eq!(ok_null["status"], "queued");
+
+        // P2-01: muselink_claim_task rejects invalid cli_run_id types or blank strings, while allowing null.
+        for bad_run_id in [json!(123), json!({}), json!("   ")] {
+            let err_claim = send_raw(
+                18,
+                "muselink_claim_task",
+                json!({
+                    "task_id": t2.task_id,
+                    "worker_kind": "claude-code",
+                    "worker_id": "mcp-val-w1",
+                    "cli_run_id": bad_run_id
+                }),
+            )
+            .await;
+            assert!(
+                err_claim["result"]["isError"].as_bool().unwrap_or(false),
+                "expected invalid cli_run_id to be rejected: {err_claim}"
+            );
+            assert_eq!(
+                rt.get_task_detail(&t2.task_id).unwrap().status,
+                AgentTaskStatus::Queued
+            );
+        }
+        let ok_null_claim = call(
+            19,
+            "muselink_claim_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_kind": "claude-code",
+                "worker_id": "mcp-val-w1",
+                "cli_run_id": null
+            }),
+        )
+        .await;
+        assert_eq!(ok_null_claim["status"], "running");
+
+        // C1: muselink_claim_task schema advertises cli_run_id as ["string", "null"].
+        let defs = tool_definitions();
+        let claim_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "muselink_claim_task")
+            .unwrap();
+        assert_eq!(
+            claim_tool["inputSchema"]["properties"]["cli_run_id"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(
+            claim_tool["inputSchema"]["properties"]["cli_run_id"]["pattern"],
+            json!("\\S")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

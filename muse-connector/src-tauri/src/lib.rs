@@ -347,12 +347,20 @@ async fn clear_mcp_clients(state: tauri::State<'_, Services>) -> Result<(), Stri
 #[tauri::command]
 async fn list_agent_tasks(
     space_id: Option<String>,
+    include_archived: Option<bool>,
+    include_disk_usage: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<Vec<core::cli_model::DesktopTask>, String> {
     let controller = state.inner().clone();
+    let include_archived = include_archived.unwrap_or(false);
+    let include_disk_usage = include_disk_usage.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         controller
-            .list_agent_tasks(space_id.as_deref())
+            .list_agent_tasks_with_options(
+                space_id.as_deref(),
+                include_archived,
+                include_disk_usage,
+            )
             .into_iter()
             .map(|t| controller.desktop_task(t))
             .collect()
@@ -456,6 +464,34 @@ async fn cancel_agent_task(
     .map_err(|_| "failed to cancel agent task".to_owned())?
 }
 #[tauri::command]
+async fn set_agent_task_allowed_auto_tools(
+    tools: Vec<core::cli_runner::LocalCliTool>,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_agent_task_allowed_auto_tools(tools)
+    })
+    .await
+    .map_err(|_| "failed to save automatic CLI tools".to_owned())?
+}
+
+#[tauri::command]
+async fn override_agent_task_worker(
+    task_id: String,
+    new_tool: Option<core::cli_runner::TargetWorker>,
+    expected_change_seq: u64,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.override_agent_task_worker(&task_id, new_tool, expected_change_seq)
+    })
+    .await
+    .map_err(|_| "failed to override task worker".to_owned())?
+}
+
+#[tauri::command]
 async fn set_agent_task_cli_settings(
     auto_run_enabled: bool,
     auto_run_tool: Option<core::cli_runner::LocalCliTool>,
@@ -518,11 +554,18 @@ async fn run_agent_task_with_cli(
     effort: Option<String>,
     task_id: String,
     tool: Option<core::cli_runner::LocalCliTool>,
+    expected_change_seq: Option<u64>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::cli_runner::CliRunView, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.run_agent_task_with_cli(model.as_deref(), effort.as_deref(), &task_id, tool)
+        controller.run_agent_task_with_cli(
+            model.as_deref(),
+            effort.as_deref(),
+            &task_id,
+            tool,
+            expected_change_seq,
+        )
     })
     .await
     .map_err(|_| "failed to run task with local CLI".to_owned())?
@@ -625,12 +668,20 @@ async fn merge_task_worktree(
 #[tauri::command]
 async fn discard_task_worktree(
     task_id: String,
+    force_unmerged: Option<bool>,
+    expected_change_seq: Option<u64>,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     let controller = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || controller.discard_task_worktree(&task_id))
-        .await
-        .map_err(|_| "failed to discard worktree".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.discard_task_worktree(
+            &task_id,
+            force_unmerged.unwrap_or(false),
+            expected_change_seq,
+        )
+    })
+    .await
+    .map_err(|_| "failed to discard worktree".to_owned())?
 }
 #[tauri::command]
 async fn set_agent_task_archived(
@@ -3358,7 +3409,7 @@ pub fn run() {
                 let transition_task_id = last_notified_task_id.clone();
                 let mut rx = startup.agent_tasks().subscribe();
                 let mut tracker = notifications::TaskNotificationTracker::default();
-                tracker.seed(&startup.list_agent_tasks(None));
+                tracker.seed(&startup.list_agent_tasks_for_notifications());
                 tauri::async_runtime::spawn(async move {
                     while rx.changed().await.is_ok() {
                         if let Some(window) = task_handle.get_webview_window("main") {
@@ -3368,7 +3419,7 @@ pub fn run() {
                         }
                         tray::refresh(&task_handle);
                         let desktop = task_ctrl.desktop_state();
-                        let tasks = task_ctrl.list_agent_tasks(None);
+                        let tasks = task_ctrl.list_agent_tasks_for_notifications();
                         let pending = tracker.collect_transitions(desktop.language, &tasks);
                         if desktop.task_notifications_enabled
                             && !notifications::is_main_window_focused(&task_handle)
@@ -3450,6 +3501,8 @@ pub fn run() {
             requeue_agent_task,
             unblock_agent_task,
             cancel_agent_task,
+            set_agent_task_allowed_auto_tools,
+            override_agent_task_worker,
             set_agent_task_cli_settings,
             set_agent_task_cli_path,
             refresh_local_cli_tools,
