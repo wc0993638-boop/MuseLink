@@ -12,6 +12,11 @@ const IDLE_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-idle.mp4`;
 const WORKING_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-working.mp4`;
 // 文件活动是瞬时的，活动后保持工作动画几秒再回待机，避免频繁闪烁。
 const ACTIVITY_HOLD_MS = 4000;
+// 阴影边距（逻辑像素）：窗口比胶囊大一圈透明边，B 版阴影（0 4px 18px）才不会被窗口裁掉。
+// 左右 20 / 上 16 / 下 24 覆盖阴影扩散范围；胶囊贴边、保存位置都按胶囊本身算（见 float_icon.rs）。
+const SHADOW_PAD_X = 20;
+const SHADOW_PAD_TOP = 16;
+const SHADOW_PAD_BOTTOM = 24;
 
 function snapshotBusy(snapshot: Snapshot): boolean {
   return (
@@ -74,10 +79,16 @@ export default function FloatBall() {
       void getCurrentWindow()
         .outerPosition()
         .then(position => {
-          if (last && (position.x !== last.x || position.y !== last.y)) {
-            void invoke("float_save_position", { x: position.x, y: position.y }).catch(() => {});
+          // 保存胶囊本身的位置（窗口位置 + 阴影边距），旧版保存的也是胶囊位置，升级后不跳位。
+          const scale = window.devicePixelRatio || 1;
+          const pill = {
+            x: position.x + Math.round(SHADOW_PAD_X * scale),
+            y: position.y + Math.round(SHADOW_PAD_TOP * scale),
+          };
+          if (last && (pill.x !== last.x || pill.y !== last.y)) {
+            void invoke("float_save_position", { x: pill.x, y: pill.y }).catch(() => {});
           }
-          last = { x: position.x, y: position.y };
+          last = pill;
         })
         .catch(() => {});
     }, 2000);
@@ -126,7 +137,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
   const press = useRef<{ x: number; y: number; at: number; dragged: boolean; winX: number; winY: number } | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
 
-  // 窗口尺寸与胶囊完全一致：窗口比胶囊宽时，贴边的是窗口、胶囊离边缘还隔着透明边。
+  // 窗口 = 胶囊 + 一圈透明阴影边距；贴边按胶囊算（后端弹回时扣除边距），胶囊仍贴边零间隙。
   useEffect(() => {
     if (!isTauri() || !pillRef.current) return;
     let lastWidth = 0;
@@ -134,7 +145,9 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
       const width = Math.ceil(entries[0].borderBoxSize?.[0]?.inlineSize ?? entries[0].contentRect.width);
       if (width > 0 && Math.abs(width - lastWidth) > 1) {
         lastWidth = width;
-        void getCurrentWindow().setSize(new LogicalSize(width, 40)).catch(() => {});
+        void getCurrentWindow()
+          .setSize(new LogicalSize(width + SHADOW_PAD_X * 2, 40 + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM))
+          .catch(() => {});
       }
     });
     observer.observe(pillRef.current);
@@ -170,21 +183,25 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
 
   return (
     <div
-      role="button"
-      aria-label={title}
-      title={title}
       style={{
         width: "100%",
         height: "100%",
         display: "grid",
-        placeItems: "center",
+        justifyItems: "center",
+        alignContent: "start",
+        paddingTop: SHADOW_PAD_TOP,
+        paddingBottom: SHADOW_PAD_BOTTOM,
+        boxSizing: "border-box",
         background: "transparent",
-        cursor: "pointer",
-        userSelect: "none",
-        WebkitUserSelect: "none",
-        touchAction: "none",
+        pointerEvents: "none",
       }}
-      onPointerDown={event => {
+    >
+      <div
+        ref={pillRef}
+        role="button"
+        aria-label={title}
+        title={title}
+        onPointerDown={event => {
         if (event.button !== 0) return;
         event.currentTarget.setPointerCapture(event.pointerId);
         press.current = { x: event.screenX, y: event.screenY, at: Date.now(), dragged: false, winX: 0, winY: 0 };
@@ -194,7 +211,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           }).catch(() => {});
         }
       }}
-      onPointerMove={event => {
+        onPointerMove={event => {
         const current = press.current;
         if (!current || !isTauri()) return;
         const scale = window.devicePixelRatio || 1;
@@ -204,7 +221,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
         current.dragged = true;
         void getCurrentWindow().setPosition(new PhysicalPosition(Math.round(current.winX + dx), Math.round(current.winY + dy))).catch(() => {});
       }}
-      onPointerUp={event => {
+        onPointerUp={event => {
         const current = press.current;
         press.current = null;
         if (!current || current.dragged || event.button !== 0) return;
@@ -212,13 +229,10 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           void invoke("float_open_main").catch(() => {});
         }
       }}
-      onContextMenu={event => {
+        onContextMenu={event => {
         event.preventDefault();
         if (isTauri()) void invoke("float_menu").catch(() => {});
       }}
-    >
-      <div
-        ref={pillRef}
         style={{
           position: "relative",
           width: "fit-content",
@@ -233,7 +247,13 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
           padding: "0 14px 0 4px",
           overflow: "hidden",
           boxSizing: "border-box",
-          boxShadow: "none",
+          cursor: "pointer",
+          userSelect: "none",
+          WebkitUserSelect: "none",
+          touchAction: "none",
+          pointerEvents: "auto",
+          boxShadow:
+            "0 4px 18px rgba(0,0,0,.28), 0 1px 4px rgba(0,0,0,.18), 0 0 0 1px rgba(0,0,0,.06)",
         }}
       >
         <div style={{ position: "relative", width: 32, height: 32, flex: "none", borderRadius: "50%", overflow: "hidden", background: "transparent" }}>

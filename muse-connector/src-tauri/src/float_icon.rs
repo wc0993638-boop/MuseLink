@@ -9,7 +9,12 @@ use tauri::{AppHandle, Emitter, Manager};
 pub const FLOAT_LABEL: &str = "float";
 const FLOAT_WIDTH: f64 = 120.0;
 const FLOAT_HEIGHT: f64 = 40.0;
-/// 弹回后与屏幕工作区边缘保持的距离（逻辑像素）；0 表示贴到屏幕边缘才弹回、弹回后贴边。
+/// 阴影边距（逻辑像素，与前端 float-ball.tsx 一致）：窗口比胶囊大一圈透明边，
+/// B 版阴影才不会被窗口裁掉。贴边、默认位、保存位置都按胶囊本身算，扣除这圈边。
+const SHADOW_PAD_X: f64 = 20.0;
+const SHADOW_PAD_TOP: f64 = 16.0;
+const SHADOW_PAD_BOTTOM: f64 = 24.0;
+/// 弹回后胶囊与屏幕工作区边缘保持的距离（逻辑像素）；0 表示胶囊贴边零间隙。
 const EDGE_MARGIN: f64 = 0.0;
 static MOVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SNAPPING: AtomicBool = AtomicBool::new(false);
@@ -74,16 +79,21 @@ fn snap_back_inner(app: &AppHandle) {
         return;
     };
     let work = monitor.work_area();
-    let margin = (EDGE_MARGIN * monitor.scale_factor()).round() as i32;
+    let scale = monitor.scale_factor();
+    let margin = (EDGE_MARGIN * scale).round() as i32;
+    let pad_x = (SHADOW_PAD_X * scale).round() as i32;
+    let pad_top = (SHADOW_PAD_TOP * scale).round() as i32;
+    let pad_bottom = (SHADOW_PAD_BOTTOM * scale).round() as i32;
+    // 按胶囊贴边：窗口可以越出工作区一圈阴影边距，胶囊本身贴边零间隙。
     let target_x = position.x.clamp(
-        work.position.x + margin,
-        (work.position.x + work.size.width as i32 - size.width as i32 - margin)
-            .max(work.position.x + margin),
+        work.position.x + margin - pad_x,
+        (work.position.x + work.size.width as i32 - size.width as i32 - margin + pad_x)
+            .max(work.position.x + margin - pad_x),
     );
     let target_y = position.y.clamp(
-        work.position.y + margin,
-        (work.position.y + work.size.height as i32 - size.height as i32 - margin)
-            .max(work.position.y + margin),
+        work.position.y + margin - pad_top,
+        (work.position.y + work.size.height as i32 - size.height as i32 - margin + pad_bottom)
+            .max(work.position.y + margin - pad_top),
     );
     if target_x == position.x && target_y == position.y {
         return;
@@ -104,7 +114,12 @@ fn snap_back_inner(app: &AppHandle) {
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
     if let Some(state) = app.try_state::<Services>() {
-        let _ = state.save_float_position(target_x, target_y);
+        // 保存胶囊位置（窗口位置 + 阴影边距），与前端保存口径一致。
+        let scale = monitor.scale_factor();
+        let _ = state.save_float_position(
+            target_x + (SHADOW_PAD_X * scale).round() as i32,
+            target_y + (SHADOW_PAD_TOP * scale).round() as i32,
+        );
     }
 }
 
@@ -192,7 +207,10 @@ fn create_float_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         tauri::WebviewUrl::App("index.html?float=1".into()),
     )
     .title("MuseLink")
-    .inner_size(FLOAT_WIDTH, FLOAT_HEIGHT)
+    .inner_size(
+        FLOAT_WIDTH + SHADOW_PAD_X * 2.0,
+        FLOAT_HEIGHT + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM,
+    )
     .resizable(false)
     .decorations(false)
     .transparent(true)
@@ -220,29 +238,37 @@ fn float_position(
     };
     let work = monitor.work_area();
     let scale = monitor.scale_factor();
-    // 窗口已由前端缩到与胶囊同宽同高，夹回时用实际尺寸，贴边零间隙。
-    let (ball_w, ball_h) = actual_size.unwrap_or((
-        (FLOAT_WIDTH * scale).round() as i32,
-        (FLOAT_HEIGHT * scale).round() as i32,
+    // actual_size 是窗口尺寸（含一圈阴影边距）；胶囊尺寸扣除边距，贴边按胶囊算。
+    let (win_w, win_h) = actual_size.unwrap_or((
+        ((FLOAT_WIDTH + SHADOW_PAD_X * 2.0) * scale).round() as i32,
+        ((FLOAT_HEIGHT + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM) * scale).round() as i32,
     ));
+    let pad_x = (SHADOW_PAD_X * scale).round() as i32;
+    let pad_top = (SHADOW_PAD_TOP * scale).round() as i32;
+    let pad_bottom = (SHADOW_PAD_BOTTOM * scale).round() as i32;
+    let ball_w = (win_w - pad_x * 2).max(1);
+    let ball_h = (win_h - pad_top - pad_bottom).max(1);
     let margin = (24.0 * scale).round() as i32;
     let edge = (EDGE_MARGIN * scale).round() as i32;
+    // 默认位：胶囊右下角离工作区边缘 24，窗口再往外让出阴影边距。
     let default = (
-        work.position.x + work.size.width as i32 - ball_w - margin,
-        work.position.y + work.size.height as i32 - ball_h - margin,
+        work.position.x + work.size.width as i32 - ball_w - margin - pad_x,
+        work.position.y + work.size.height as i32 - ball_h - margin - pad_top,
     );
     match (saved_x, saved_y) {
+        // 保存的是胶囊位置（旧版窗口与胶囊同位，口径相同，升级不跳位）；
+        // 先把胶囊夹回工作区，再换算成窗口位置。
         (Some(x), Some(y)) => Some((
             x.clamp(
                 work.position.x + edge,
                 (work.position.x + work.size.width as i32 - ball_w - edge)
                     .max(work.position.x + edge),
-            ),
+            ) - pad_x,
             y.clamp(
                 work.position.y + edge,
                 (work.position.y + work.size.height as i32 - ball_h - edge)
                     .max(work.position.y + edge),
-            ),
+            ) - pad_top,
         )),
         _ => Some(default),
     }

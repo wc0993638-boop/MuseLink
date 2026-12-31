@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.21] - 2026-12-31
+
+### Improved
+- **Shadow for the floating pill**: the white pill now has a clear shadow and fine outline so it stays visible on white backgrounds; the window keeps a transparent shadow margin so the shadow is not clipped and no white corners appear, while edge snapping, dragging, and the click area are unchanged. Local port 18890, permanent authorization, own update key, auto-reconnect, 5-second update check, and the code-control switch are preserved.
+
 ## [v0.7.20] - 2026-12-26
 
 ### Improved
