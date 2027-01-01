@@ -217,6 +217,26 @@ impl Stats {
         }
     }
     pub fn snapshot(&self) -> Value {
+        // 趋势始终补齐最近 15 分钟的每分钟桶（无活动的分钟为 0）。
+        // 只返回有请求的分钟时，活动稀疏（例如一分钟内集中传文件、其余
+        // 时间走命令执行）就只剩 0~1 个桶，前端要求至少 2 个点才画线，
+        // 曲线会长期不显示；补零后画的是真实的零活动，不是假数据。
+        let now_minute = chrono::Utc::now().timestamp() / 60;
+        let recorded: std::collections::HashMap<i64, Value> = self
+            .trend
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|bucket| bucket["minute"].as_i64().map(|m| (m, bucket.clone())))
+            .collect();
+        let trend: Vec<Value> = (now_minute - 14..=now_minute)
+            .map(|minute| {
+                recorded
+                    .get(&minute)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"minute": minute, "requests": 0, "errors": 0}))
+            })
+            .collect();
         json!({
             "total": self.total.load(Ordering::Relaxed),
             "authed": self.authed.load(Ordering::Relaxed),
@@ -226,7 +246,7 @@ impl Stats {
             "errors": self.errors.load(Ordering::Relaxed),
             "read_bytes": self.read_bytes.load(Ordering::Relaxed),
             "written_bytes": self.written_bytes.load(Ordering::Relaxed),
-            "trend": self.trend.lock().unwrap().iter().filter(|bucket| bucket["minute"].as_i64().unwrap_or(0) >= chrono::Utc::now().timestamp()/60 - 14).cloned().collect::<Vec<_>>(),
+            "trend": trend,
         })
     }
 }
@@ -6187,6 +6207,15 @@ mod tests {
         );
         let activity = e.state.stats_snapshot()["file_activity"].clone();
         assert_eq!(activity["written_bytes"], 4);
+        // 趋势补齐最近 15 分钟：活动只在一分钟内也有 15 个桶，前端能画线。
+        let trend = activity["trend"].as_array().unwrap();
+        assert_eq!(trend.len(), 15);
+        assert_eq!(trend.last().unwrap()["requests"], 1);
+        assert!(
+            trend[..14]
+                .iter()
+                .all(|bucket| bucket["requests"] == 0 && bucket["errors"] == 0)
+        );
         assert!(activity["last_request"].is_string());
         for _ in 0..3 {
             call(&e.app, "GET", "/api/health", Some(&e.token), "").await;

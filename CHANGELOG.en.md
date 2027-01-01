@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.8.2] - 2027-01-01
+
+### Fixed
+- **File activity chart never appeared**: the trend only returned minutes with file requests, so sparse activity left 0-1 points and no line could be drawn; it now covers every minute of the last 15 minutes (real zeros when idle). Local port 18890, permanent grants, own update key, floating pill, auto-reconnect, 5-second update check and code-control switch are preserved.
+
 ## [v0.8.1] - 2027-01-01
 
 ### Changed
