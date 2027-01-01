@@ -61,6 +61,8 @@ pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_effort: Option<String>,
     pub claimed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
     pub worker_id: Option<String>,
     pub handoff: u32,
 }
@@ -948,6 +950,7 @@ impl Execution {
             reported: vec![],
             reported_effort: None,
             claimed: false,
+            delivered: false,
             worker_id: None,
             handoff: 0,
         }

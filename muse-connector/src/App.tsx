@@ -179,6 +179,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
   const openUpdatePromptRef = useRef<() => void>(() => {});
   const updater = useUpdater(s, bridge.windowVisible, () => openUpdatePromptRef.current());
   const activeTimedGrants = s?.timed_grants ?? [];
+  const upcomingScheduleAlerts = s?.scheduled_grants?.upcoming_alerts ?? [];
   const scroll = useRef<HTMLDivElement>(null);
   const confirmationTrigger = useRef<HTMLElement | null>(null);
   const clearGuideTestError = useRef(false);
@@ -567,8 +568,8 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
           "group relative flex w-full cursor-pointer items-center rounded-md text-[13px] font-medium transition-colors focus-visible:outline focus-visible:outline-ring",
           railCollapsed ? "h-[34px] justify-center px-0" : "h-[34px] justify-between gap-2 px-2.5",
           active
-            ? "bg-muted text-foreground"
-            : "text-muted-foreground hover:bg-muted/55 hover:text-foreground",
+            ? "bg-surface-rail-active text-foreground"
+            : "text-muted-foreground hover:bg-surface-rail-hover hover:text-foreground",
         )}
       >
         <span className={cn("flex min-w-0 items-center", railCollapsed ? "justify-center" : "gap-2.5")}>
@@ -927,6 +928,71 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
           );
         })}
 
+        {s && upcomingScheduleAlerts.length > 0 ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-1.5 text-xs text-foreground"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Badge variant={upcomingScheduleAlerts[0].tier === "full" ? "danger" : "warning"}>
+                {upcomingScheduleAlerts[0].tier === "full" ? t("完全放行") : t("沙箱内免审批")}
+              </Badge>
+              <span className="truncate font-medium">
+                {t(
+                  "即将按预约自动放行 · {0}",
+                  upcomingScheduleAlerts[0].label || upcomingScheduleAlerts[0].token_label,
+                )}
+              </span>
+              <span className="rounded-full border border-border px-2 py-0.5 font-mono tabular-nums text-muted-foreground">
+                <GrantTime snapshot={s} expires={upcomingScheduleAlerts[0].start_at_ms} />
+              </span>
+              {upcomingScheduleAlerts.length > 1 ? (
+                <span className="text-muted-foreground">
+                  {t("另有 {0} 项即将开始", upcomingScheduleAlerts.length - 1)}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs"
+                disabled={!!busy}
+                onClick={() =>
+                  void bridge.run(
+                    t("正在跳过下一次预约"),
+                    "skip_next_scheduled_grant",
+                    {
+                      ruleId: upcomingScheduleAlerts[0].rule_id,
+                      expectedStartAtMs: upcomingScheduleAlerts[0].start_at_ms,
+                    },
+                    t("已跳过本次预约窗口"),
+                  )
+                }
+              >
+                {t("跳过本次")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                disabled={!!busy}
+                onClick={() =>
+                  void bridge.run(
+                    t("正在暂停预约规则"),
+                    "set_scheduled_grant_status",
+                    { ruleId: upcomingScheduleAlerts[0].rule_id, enabled: false },
+                    t("预约规则已暂停"),
+                  )
+                }
+              >
+                {t("暂停规则")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {/* 主体左右工作台壳层（Vercel Geist 暗色风格） */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* 左侧导航轨：展开 216px / 折叠 56px 图标轨 */}
@@ -1086,8 +1152,8 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                         className={cn(
                           "relative flex h-9 w-full cursor-pointer items-center justify-center rounded-md border transition-colors",
                           page === "agents"
-                            ? "border-foreground/30 bg-muted text-foreground"
-                            : "border-border bg-card/70 text-foreground hover:border-foreground/30 hover:bg-muted/65",
+                            ? "border-foreground/30 bg-surface-rail-active text-foreground"
+                            : "border-border bg-card/70 text-foreground hover:border-foreground/30 hover:bg-surface-rail-hover",
                         )}
                       >
                         <Bot className="size-4" />

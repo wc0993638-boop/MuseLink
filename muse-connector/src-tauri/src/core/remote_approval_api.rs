@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+use super::agent_tasks::{AgentTaskReplyRequest, TaskError, model::AgentTaskReplyAction};
 use super::api::ApiState;
 use super::audit::{AuditEntry, now_iso};
 use super::exec_policy::RiskTier;
@@ -53,6 +54,23 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route(
             "/api/task-approvals/{id}/decide",
             post(api_decide_task_approval),
+        )
+        .route(
+            "/api/task-reviews/{id}/decide",
+            post(api_decide_task_review),
+        )
+        .route(
+            "/api/scheduled-grants/{id}/skip-next",
+            post(api_schedule_skip),
+        )
+        .route("/api/scheduled-grants/{id}/pause", post(api_schedule_pause))
+        .route(
+            "/api/scheduled-grants/{id}/resume",
+            post(api_schedule_resume),
+        )
+        .route(
+            "/api/scheduled-grants/emergency-stop",
+            post(api_schedule_stop),
         )
         .route("/api/timed-grants", post(api_grant_timed))
         .route("/api/timed-grants/revoke", post(api_revoke_timed))
@@ -298,7 +316,19 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
 
     // Order state captures per ApiState instance (never a global static Mutex)
     // so equal-seq refreshes (expiry, device name, token updates) are monotonic.
-    let (revision, seq, remote_snap, host_name, language, exposure, exec_enabled, views, tokens) = {
+    let (
+        revision,
+        seq,
+        remote_snap,
+        host_name,
+        language,
+        exposure,
+        exposure_channel,
+        exec_enabled,
+        views,
+        scheduled,
+        tokens,
+    ) = {
         let mut rev_guard = state
             .remote_state_revision()
             .lock()
@@ -309,20 +339,26 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         let seq = state.exec().map_or(0, |exec| exec.event_sequence());
         let remote = state.remote_approval();
         let remote_snap = remote.map(|r| r.snapshot());
-        let (host_name, language, exposure, exec_enabled) = match state.controller() {
-            Some(ctrl) => (
-                ctrl.remote_host_name(),
-                ctrl.language_code().to_owned(),
-                ctrl.exposure_mode().to_owned(),
-                ctrl.exec_enabled(),
-            ),
-            None => (
-                "MuseLink".to_owned(),
-                "zh-CN".to_owned(),
-                "local".to_owned(),
-                state.exec().is_some_and(|e| e.is_enabled()),
-            ),
-        };
+        let (host_name, language, exposure, exposure_channel, exec_enabled) =
+            match state.controller() {
+                Some(ctrl) => {
+                    let (exposure, exposure_channel) = ctrl.exposure_info();
+                    (
+                        ctrl.remote_host_name(),
+                        ctrl.language_code().to_owned(),
+                        exposure.to_owned(),
+                        exposure_channel.to_owned(),
+                        ctrl.exec_enabled(),
+                    )
+                }
+                None => (
+                    "MuseLink".to_owned(),
+                    "zh-CN".to_owned(),
+                    "local".to_owned(),
+                    "local".to_owned(),
+                    state.exec().is_some_and(|e| e.is_enabled()),
+                ),
+            };
         let views = state.exec().map(|e| e.views()).unwrap_or_else(|| {
             let mut empty = super::exec_runtime::ExecViews::default();
             empty.server_now_ms = chrono::Utc::now().timestamp_millis();
@@ -362,8 +398,14 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
             host_name,
             language,
             exposure,
+            exposure_channel,
             exec_enabled,
             views,
+            state
+                .exec()
+                .and_then(|e| e.scheduled_grants())
+                .map(|rt| rt.snapshot())
+                .unwrap_or_default(),
             tokens,
         )
     };
@@ -371,6 +413,10 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
     let (pending_task_approvals, awaiting_muse_handoffs, recent_muse_results) = state
         .agent_tasks()
         .map(|t| t.remote_approval_views())
+        .unwrap_or_default();
+    let pending_task_reviews = state
+        .agent_tasks()
+        .map(|t| t.remote_review_views())
         .unwrap_or_default();
 
     json!({
@@ -383,6 +429,7 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "host_name": host_name,
         "language": language,
         "exposure": exposure,
+        "exposure_channel": exposure_channel,
         "exec_enabled": exec_enabled,
         "mode": remote_snap.as_ref().map(|s| s.mode),
         "has_pin": remote_snap.as_ref().is_some_and(|s| s.has_pin),
@@ -392,11 +439,16 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "run_id": state.exec().map(|exec| &exec.run_id),
         "revision": revision,
         "server_now_ms": views.server_now_ms,
+        "host_utc_offset_min": chrono::Local::now().offset().local_minus_utc() / 60,
         "pending_approvals": views.pending_approvals,
         "pending_task_approvals": pending_task_approvals,
+        "pending_task_reviews": pending_task_reviews,
         "awaiting_muse_handoffs": awaiting_muse_handoffs,
         "recent_muse_results": recent_muse_results,
         "timed_grants": views.timed_grants,
+        "scheduled_grants": scheduled.rules,
+        "scheduled_grants_tampered": scheduled.tampered_alert,
+        "upcoming_alerts": scheduled.upcoming_alerts,
         "sessions": views.sessions,
         "tokens": tokens,
         "recent_execs": views.recent_execs,
@@ -835,6 +887,35 @@ async fn api_decide_approval(
     )
 }
 
+fn task_approval_error(err: &TaskError) -> (StatusCode, &'static str) {
+    match err {
+        TaskError::NotFound => (StatusCode::NOT_FOUND, "task_not_found"),
+        TaskError::Disabled => (StatusCode::NOT_FOUND, "agent_tasks_unavailable"),
+        TaskError::Conflict(msg) => (
+            StatusCode::CONFLICT,
+            if msg.contains("not awaiting approval") {
+                "task_not_awaiting_approval"
+            } else if msg.contains("being deleted") {
+                "task_being_deleted"
+            } else if msg.contains("expired") {
+                "task_approval_expired"
+            } else if msg.contains("disabled") {
+                "agent_tasks_unavailable"
+            } else if msg.contains("review version changed") {
+                "review_version_changed"
+            } else if msg.contains("archived") {
+                "task_or_space_archived"
+            } else {
+                "task_approval_conflict"
+            },
+        ),
+        TaskError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        TaskError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        TaskError::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "task_busy"),
+        TaskError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
 async fn api_decide_task_approval(
     State(state): State<ApiState>,
     AxumPath(id): AxumPath<String>,
@@ -905,19 +986,145 @@ async fn api_decide_task_approval(
             )
         }
         Err(err) => {
+            let (status, code) = task_approval_error(&err);
             record_audit(
                 &state,
                 "POST",
                 "/approval/api/task-approvals/decide",
                 true,
                 Some(format!("rejected:{id}")),
-                404,
+                status.as_u16(),
                 Some(actor_label),
             );
             json_response(
-                StatusCode::NOT_FOUND,
+                status,
                 json!({
-                    "error": err.message(),
+                    "error": code,
+                    "state": build_state_payload(&state, Some(&device)),
+                }),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskReviewDecideRequest {
+    action: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    pin: Option<String>,
+    #[serde(default)]
+    expected_review_seq: Option<u64>,
+}
+
+async fn api_decide_task_review(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let payload: TaskReviewDecideRequest = match read_json_body(body).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let action = match payload.action.as_str() {
+        "approve_plan" => AgentTaskReplyAction::ApprovePlan,
+        "reject_plan" => AgentTaskReplyAction::RejectPlan,
+        "accept" => AgentTaskReplyAction::Accept,
+        "request_revision" => AgentTaskReplyAction::RequestRevision,
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_action",
+                    "allowed": ["approve_plan", "reject_plan", "accept", "request_revision"],
+                }),
+            );
+        }
+    };
+    let Some(expected_review_seq) = payload.expected_review_seq else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "review_version_required",
+                "state": build_state_payload(&state, Some(&device)),
+            }),
+        );
+    };
+    let Some(tasks) = state.agent_tasks() else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": "agent_tasks_unavailable"}),
+        );
+    };
+    let remote = state.remote_approval().unwrap();
+    let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
+    // All four review decisions (including reject_plan/request_revision which can trigger managed auto-continue)
+    // require PIN verification whenever a remote approval PIN is configured.
+    if remote.has_pin()
+        && let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref())
+    {
+        record_audit(
+            &state,
+            "POST",
+            "/approval/api/task-reviews/decide",
+            true,
+            Some(format!("pin_failed:{id}")),
+            if err == PinVerifyError::Locked {
+                429
+            } else {
+                403
+            },
+            Some(actor_label),
+        );
+        return pin_error_response(err);
+    }
+    let reply_req = AgentTaskReplyRequest {
+        action,
+        message: payload
+            .message
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        expected_review_seq: Some(expected_review_seq),
+        ..Default::default()
+    };
+    match tasks.reply_task(None, &actor_label, &id, reply_req) {
+        Ok(_) => {
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-reviews/decide",
+                true,
+                Some(format!("{id}:action={}", payload.action)),
+                200,
+                Some(actor_label),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({"ok": true, "state": build_state_payload(&state, Some(&device))}),
+            )
+        }
+        Err(err) => {
+            let (status, code) = task_approval_error(&err);
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-reviews/decide",
+                true,
+                Some(format!("rejected:{id}")),
+                status.as_u16(),
+                Some(actor_label),
+            );
+            json_response(
+                status,
+                json!({
+                    "error": code,
                     "state": build_state_payload(&state, Some(&device)),
                 }),
             )
@@ -938,6 +1145,190 @@ struct TimedGrantRequest {
     confirmed: bool,
     #[serde(default)]
     pin: Option<String>,
+}
+
+// Only loss-of-authority operations are representable on this surface.
+enum ScheduleStop {
+    Skip(String),
+    Pause(String),
+    All,
+}
+async fn api_schedule_skip(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    schedule_stop(state, req, ScheduleStop::Skip(id)).await
+}
+async fn api_schedule_pause(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    schedule_stop(state, req, ScheduleStop::Pause(id)).await
+}
+async fn api_schedule_resume(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ResumePayload {
+        #[serde(default)]
+        pin: Option<String>,
+    }
+    let Ok(bytes) = to_bytes(body, MAX_JSON_BODY).await else {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "payload_too_large"}),
+        );
+    };
+    let payload = if bytes.is_empty() {
+        ResumePayload::default()
+    } else if let Ok(p) = serde_json::from_slice::<ResumePayload>(&bytes) {
+        p
+    } else {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "invalid_json"}));
+    };
+    let Some(exec) = state.exec() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "exec_disabled"}));
+    };
+    if !exec.is_enabled() {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "exec_disabled"}));
+    }
+    let Some(rt) = exec.scheduled_grants() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "schedule_unavailable"}),
+        );
+    };
+    let remote = state.remote_approval().unwrap();
+    let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
+    let mandatory_pin = rt.rule_tier(&id) == Some(TimedGrantTier::Full);
+    let pin_verification = if mandatory_pin && !remote.has_pin() {
+        Err(PinVerifyError::Missing)
+    } else {
+        remote.verify_pin_if_configured(payload.pin.as_deref())
+    };
+    if let Err(err) = pin_verification {
+        record_audit(
+            &state,
+            "POST",
+            "/approval/api/scheduled-grants",
+            true,
+            Some("pin_failed:schedule_resume".into()),
+            if err == PinVerifyError::Locked {
+                429
+            } else {
+                403
+            },
+            Some(actor_label),
+        );
+        return pin_error_response(err);
+    }
+    let (status, response) = match rt.resume_user_paused(id).await {
+        Ok(v) => (StatusCode::OK, json!({"ok": true, "rule": v})),
+        Err(reason) => (StatusCode::CONFLICT, json!({"error": reason})),
+    };
+    record_audit(
+        &state,
+        "POST",
+        "/approval/api/scheduled-grants",
+        true,
+        Some(parts.uri.path().to_owned()),
+        status.as_u16(),
+        Some(actor_label),
+    );
+    json_response(status, response)
+}
+async fn api_schedule_stop(State(state): State<ApiState>, req: Request) -> Response {
+    schedule_stop(state, req, ScheduleStop::All).await
+}
+async fn schedule_stop(state: ApiState, req: Request, action: ScheduleStop) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let Some(rt) = state.exec().and_then(|e| e.scheduled_grants()) else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"schedule_unavailable"}),
+        );
+    };
+    let result = match action {
+        ScheduleStop::Skip(id) => {
+            #[derive(Default, Deserialize)]
+            struct SkipPayload {
+                #[serde(default)]
+                expected_start_at_ms: Option<i64>,
+            }
+            let Ok(bytes) = to_bytes(body, MAX_JSON_BODY).await else {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error":"payload_too_large"}),
+                );
+            };
+            let payload = if bytes.is_empty() {
+                SkipPayload::default()
+            } else if let Ok(p) = serde_json::from_slice::<SkipPayload>(&bytes) {
+                p
+            } else {
+                return json_response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}));
+            };
+            rt.skip_next(id, payload.expected_start_at_ms)
+                .await
+                .map(|v| json!({"ok":true,"rule":v}))
+        }
+        ScheduleStop::Pause(id) => rt
+            .pause_remote(id)
+            .await
+            .map(|v| json!({"ok":true,"rule":v})),
+        ScheduleStop::All => {
+            #[derive(Default, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Emergency {
+                #[serde(default)]
+                abort_running: bool,
+            }
+            let Ok(bytes) = to_bytes(body, MAX_JSON_BODY).await else {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error":"payload_too_large"}),
+                );
+            };
+            let payload = if bytes.is_empty() {
+                Emergency::default()
+            } else if let Ok(p) = serde_json::from_slice(&bytes) {
+                p
+            } else {
+                return json_response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}));
+            };
+            rt.emergency_stop(payload.abort_running)
+                .await
+                .map(|_| json!({"ok":true}))
+        }
+    };
+    let (status, response) = match result {
+        Ok(v) => (StatusCode::OK, v),
+        Err(reason) => (StatusCode::CONFLICT, json!({"error":reason})),
+    };
+    record_audit(
+        &state,
+        "POST",
+        "/approval/api/scheduled-grants",
+        true,
+        Some(parts.uri.path().to_owned()),
+        status.as_u16(),
+        Some(format!("remote_web:{}:{}", device.device_id, device.label)),
+    );
+    json_response(status, response)
 }
 
 async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Response {
@@ -985,47 +1376,58 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
     }
     let remote = state.remote_approval().unwrap();
     let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
-    if payload.tier.requires_remote_pin(payload.duration_sec) && remote.has_pin() {
-        if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
-            let tag = if payload.tier == TimedGrantTier::Full {
-                "pin_failed:timed_full"
+    let mandatory = payload.tier.requires_configured_pin(payload.duration_sec);
+    let grant_result = {
+        let _pin_gate = mandatory.then(|| exec.remote_pin_gate.lock().unwrap());
+        if payload.tier.requires_remote_pin(payload.duration_sec) {
+            let verification = if mandatory && !remote.has_pin() {
+                Err(PinVerifyError::Missing)
             } else {
-                "pin_failed:timed_sandbox_long"
+                remote.verify_pin_if_configured(payload.pin.as_deref())
             };
-            record_audit(
-                &state,
-                "POST",
-                "/approval/api/timed-grants",
-                true,
-                Some(tag.into()),
-                if err == PinVerifyError::Locked {
-                    429
+            if let Err(err) = verification {
+                drop(_pin_gate);
+                let tag = if payload.tier == TimedGrantTier::Full {
+                    "pin_failed:timed_full"
                 } else {
-                    403
-                },
-                Some(actor_label),
-            );
-            return pin_error_response(err);
+                    "pin_failed:timed_sandbox_long"
+                };
+                record_audit(
+                    &state,
+                    "POST",
+                    "/approval/api/timed-grants",
+                    true,
+                    Some(tag.into()),
+                    if err == PinVerifyError::Locked {
+                        429
+                    } else {
+                        403
+                    },
+                    Some(actor_label),
+                );
+                return pin_error_response(err);
+            }
         }
-    }
 
-    let Some(expected) = payload.expected.as_ref() else {
-        return json_response(
-            StatusCode::CONFLICT,
-            json!({"error": super::exec_runtime::ERR_GRANT_CHANGED}),
-        );
+        let Some(expected) = payload.expected.as_ref() else {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({"error": super::exec_runtime::ERR_GRANT_CHANGED}),
+            );
+        };
+        let actor = ApprovalActor::RemoteWeb {
+            device_id: device.device_id.clone(),
+            label: device.label.clone(),
+        };
+        exec.grant_timed_auto_approve_batch(
+            &token_ids,
+            payload.tier,
+            payload.duration_sec,
+            actor,
+            expected,
+        )
     };
-    let actor = ApprovalActor::RemoteWeb {
-        device_id: device.device_id.clone(),
-        label: device.label.clone(),
-    };
-    match exec.grant_timed_auto_approve_batch(
-        &token_ids,
-        payload.tier,
-        payload.duration_sec,
-        actor,
-        expected,
-    ) {
+    match grant_result {
         Ok(views) => {
             let joined_ids: Vec<&str> = views.iter().map(|v| v.token_id.as_str()).collect();
             record_audit(
@@ -1052,10 +1454,28 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
                 }),
             )
         }
-        Err(msg) if msg == super::exec_runtime::ERR_GRANT_CHANGED => {
-            json_response(StatusCode::CONFLICT, json!({"error": msg}))
+        Err(msg) => {
+            let (status, body) = timed_grant_error_response(msg);
+            json_response(status, body)
         }
-        Err(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg})),
+    }
+}
+
+fn timed_grant_error_response(msg: String) -> (StatusCode, Value) {
+    if msg == super::exec_runtime::ERR_GRANT_CHANGED {
+        (StatusCode::CONFLICT, json!({"error": msg}))
+    } else if super::exec_runtime::is_full_other_token_active_error(&msg) {
+        (
+            StatusCode::CONFLICT,
+            json!({"error": "full_grant_conflict"}),
+        )
+    } else if super::exec_runtime::is_full_single_token_error(&msg) {
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "full_single_token_only"}),
+        )
+    } else {
+        (StatusCode::BAD_REQUEST, json!({"error": msg}))
     }
 }
 
@@ -1249,6 +1669,40 @@ async fn api_disable_token(
 mod tests {
     use super::*;
 
+    #[test]
+    fn v075_task_approval_errors_use_stable_status_and_code() {
+        for (err, status, code) in [
+            (TaskError::NotFound, 404, "task_not_found"),
+            (TaskError::Disabled, 404, "agent_tasks_unavailable"),
+            (
+                TaskError::Conflict("task is not awaiting approval".into()),
+                409,
+                "task_not_awaiting_approval",
+            ),
+            (
+                TaskError::Conflict("task is already being deleted".into()),
+                409,
+                "task_being_deleted",
+            ),
+            (
+                TaskError::Conflict("approval expired".into()),
+                409,
+                "task_approval_expired",
+            ),
+            (
+                TaskError::Conflict("other conflict".into()),
+                409,
+                "task_approval_conflict",
+            ),
+            (TaskError::Invalid("invalid".into()), 400, "invalid_request"),
+        ] {
+            assert_eq!(
+                task_approval_error(&err),
+                (StatusCode::from_u16(status).unwrap(), code)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn poll_catches_changes_on_either_side_of_presence_registration() {
         for online_event in [false, true] {
@@ -1342,5 +1796,605 @@ mod tests {
             ("host", "[::1]:18790"),
             ("x-forwarded-proto", "https, http"),
         ])));
+    }
+
+    #[test]
+    fn task_approval_error_never_leaks_internal_paths_or_raw_messages() {
+        let internal = TaskError::Internal(r"failed to write C:\Users\secret\tasks.json".into());
+        let (status, code) = task_approval_error(&internal);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code, "internal_error");
+        assert!(!code.contains("secret"));
+
+        for (err, expected_status, expected_code) in [
+            (
+                TaskError::Conflict("agent tasks are disabled".into()),
+                StatusCode::CONFLICT,
+                "agent_tasks_unavailable",
+            ),
+            (
+                TaskError::Conflict("task or space is archived".into()),
+                StatusCode::CONFLICT,
+                "task_or_space_archived",
+            ),
+            (
+                TaskError::Conflict("task approval expired".into()),
+                StatusCode::CONFLICT,
+                "task_approval_expired",
+            ),
+            (
+                TaskError::Conflict("some unexpected internal conflict".into()),
+                StatusCode::CONFLICT,
+                "task_approval_conflict",
+            ),
+            (
+                TaskError::Invalid("bad C:\\path".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                TaskError::Forbidden("denied detail".into()),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+        ] {
+            let (s, c) = task_approval_error(&err);
+            assert_eq!(s, expected_status);
+            assert_eq!(c, expected_code);
+        }
+    }
+
+    #[tokio::test]
+    async fn c01_timed_grants_distinguish_multi_token_400_from_active_conflict_409() {
+        use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::core::access_runtime::AccessRuntime;
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::api::{ApiOptions, BridgePaths};
+        use crate::core::config::BridgeConfig;
+        use crate::core::exec_runtime::ExecRuntime;
+        use crate::core::remote_approval::{RemoteApprovalMode, RemoteApprovalRuntime};
+        use crate::core::token;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+        use std::collections::BTreeMap;
+        use tower::ServiceExt;
+
+        let base = std::env::temp_dir().join(format!("ml-c01-{}", token::generate()));
+        let home = base.join("home");
+        let work = base.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let (access, err) = AccessRuntime::open(&RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        assert!(err.is_none());
+        access
+            .save_and_reconcile(
+                AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: BTreeMap::from([("work".into(), work)]),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                },
+                true,
+                || {},
+            )
+            .unwrap();
+        let tok_a = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "A".into(),
+                    scopes: AgentTokenScopes {
+                        read: true,
+                        write: true,
+                        search: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token
+            .id;
+        let tok_b = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "B".into(),
+                    scopes: AgentTokenScopes {
+                        read: true,
+                        write: true,
+                        search: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token
+            .id;
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        let (remote, remote_err) =
+            RemoteApprovalRuntime::open(&home, true, RemoteApprovalMode::RemotePreferred);
+        assert!(remote_err.is_none());
+        let pair = remote.create_pairing_code("Test Phone").unwrap();
+        let (device, cookie_secret) = remote
+            .redeem_pairing_code(&pair.code, Some("Test Phone"), Some("Test"), |_| {})
+            .unwrap();
+        let (state, _rx) = ApiState::new(
+            BridgeConfig::default(),
+            "legacy_tok".into(),
+            BridgePaths {
+                config: home.join("config.json"),
+                token: home.join("token.txt"),
+                audit: home.join("audit.log"),
+            },
+            ApiOptions::default(),
+        );
+        state.attach_access(access.clone());
+        state.attach_exec(exec.clone());
+        state.attach_remote_approval(remote);
+        let app = router(state);
+        let post_timed = |payload: Value| {
+            let app = app.clone();
+            let cookie = format!("{APPROVAL_COOKIE_NAME}={cookie_secret}");
+            let csrf = device.csrf_token.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/timed-grants")
+                        .header(header::HOST, "127.0.0.1:18790")
+                        .header(header::COOKIE, cookie)
+                        .header(APPROVAL_CSRF_HEADER, csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let views = access.agent_token_views(true);
+        let gv_a = views
+            .iter()
+            .find(|v| v.id == tok_a)
+            .unwrap()
+            .grant_version
+            .clone();
+        let gv_b = views
+            .iter()
+            .find(|v| v.id == tok_b)
+            .unwrap()
+            .grant_version
+            .clone();
+
+        // 1. Multi-token Full request when NO Full grant exists -> 400 full_single_token_only.
+        let r_multi = post_timed(json!({
+            "token_ids": [tok_a.as_str(), tok_b.as_str()],
+            "tier": "full",
+            "duration_sec": 3600,
+            "confirmed": true,
+            "expected": {
+                "run_id": exec.run_id,
+                "targets": {
+                    tok_a.clone(): { "grant_version": gv_a, "grant_id": null },
+                    tok_b.clone(): { "grant_version": gv_b, "grant_id": null }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(r_multi.status(), StatusCode::BAD_REQUEST);
+        let b_multi: Value =
+            serde_json::from_slice(&to_bytes(r_multi.into_body(), MAX_JSON_BODY).await.unwrap())
+                .unwrap();
+        assert_eq!(b_multi["error"], "full_single_token_only");
+
+        // 2. Grant Full on token A -> 200 OK.
+        let r_a = post_timed(json!({
+            "token_ids": [tok_a.as_str()],
+            "tier": "full",
+            "duration_sec": 3600,
+            "confirmed": true,
+            "expected": {
+                "run_id": exec.run_id,
+                "targets": {
+                    tok_a.clone(): { "grant_version": gv_a, "grant_id": null }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(r_a.status(), StatusCode::OK);
+
+        // 3. Single-token Full on token B while A holds Full -> 409 full_grant_conflict.
+        let r_b = post_timed(json!({
+            "token_ids": [tok_b.as_str()],
+            "tier": "full",
+            "duration_sec": 3600,
+            "confirmed": true,
+            "expected": {
+                "run_id": exec.run_id,
+                "targets": {
+                    tok_b.clone(): { "grant_version": gv_b, "grant_id": null }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(r_b.status(), StatusCode::CONFLICT);
+        let b_b: Value =
+            serde_json::from_slice(&to_bytes(r_b.into_body(), MAX_JSON_BODY).await.unwrap())
+                .unwrap();
+        assert_eq!(b_b["error"], "full_grant_conflict");
+
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c01_timed_grant_error_mapping_is_independent_of_active_language() {
+        let (single_msgs, conflict_msgs) =
+            super::super::exec_runtime::full_grant_error_variants_for_test();
+        for msg in single_msgs {
+            let (status, body) = timed_grant_error_response(msg.to_owned());
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
+            assert_eq!(body["error"], "full_single_token_only", "{msg}");
+        }
+        for msg in conflict_msgs {
+            let (status, body) = timed_grant_error_response(msg.to_owned());
+            assert_eq!(status, StatusCode::CONFLICT, "{msg}");
+            assert_eq!(body["error"], "full_grant_conflict", "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn phase3_remote_task_reviews_plan_and_accept_honor_c04_and_pin() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::access_runtime::AccessRuntime;
+        use super::super::agent_tasks::{
+            AgentTaskRuntime, AgentTaskSubmitRequest, PlanSubmitInput, ResultSubmitInput,
+        };
+        use super::super::agent_tokens::{AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes};
+        use super::super::api::{ApiOptions, BridgePaths};
+        use super::super::config::BridgeConfig;
+        use super::super::remote_approval::{RemoteApprovalMode, RemoteApprovalRuntime};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+        use tower::ServiceExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "muselink-p3-review-{}",
+            super::super::token::generate()
+        ));
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: base.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        access
+            .save_and_reconcile(
+                AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), base.join("work"))].into(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                },
+                true,
+                || {},
+            )
+            .unwrap();
+        let issued = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "c04-locked".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+                    require_task_approval: true,
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap();
+        let principal = access.principal_by_id(&issued.token.id).unwrap();
+        let tasks = AgentTaskRuntime::new(
+            &base,
+            true,
+            super::super::agent_tasks::WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access.clone(),
+        );
+        let submitted = tasks
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Remote review target".into(),
+                    goal: "Verify plan approval and acceptance on /approval".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    instructions: None,
+                    require_plan_review: true,
+                    workspace_mode: None,
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: None,
+                    max_revisions: None,
+                    target_worker: None,
+                    idempotency_key: "p3-remote-review-key".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = submitted.1.task_id;
+        // Token has require_task_approval=true so initial intake enters AwaitingApproval first.
+        tasks
+            .decide_approval(&task_id, true, "desktop", None)
+            .unwrap();
+        tasks
+            .claim_task(
+                &task_id,
+                super::super::agent_tasks::WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "w1".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .unwrap();
+        tasks
+            .submit_plan(
+                &task_id,
+                "w1",
+                PlanSubmitInput {
+                    summary: "Plan to edit file".into(),
+                    files_to_touch: vec!["src/a.rs".into()],
+                    risks: vec!["low".into()],
+                },
+            )
+            .unwrap();
+
+        let (remote, rem_err) =
+            RemoteApprovalRuntime::open(&base, true, RemoteApprovalMode::RemotePreferred);
+        assert!(rem_err.is_none());
+        remote.set_pin("135790").unwrap();
+        let pair = remote.create_pairing_code("phone").unwrap();
+        let (device, cookie) = remote
+            .redeem_pairing_code(&pair.code, Some("phone"), Some("test"), |_| {})
+            .unwrap();
+        let (state, _rx) = ApiState::new(
+            BridgeConfig::default(),
+            "legacy".into(),
+            BridgePaths {
+                config: base.join("config.json"),
+                token: base.join("token"),
+                audit: base.join("remote.log"),
+            },
+            ApiOptions::default(),
+        );
+        state.attach_access(access);
+        state.attach_agent_tasks(tasks.clone());
+        state.attach_remote_approval(remote);
+        let app = router(state);
+
+        let call = |method: &str, path: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://localhost")
+                .header(header::COOKIE, format!("{APPROVAL_COOKIE_NAME}={cookie}"))
+                .header(APPROVAL_CSRF_HEADER, &device.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+
+        // 1. /api/state exposes the pending plan review cleanly (with review_seq).
+        let r_state = call("GET", "/api/state", json!({})).await.unwrap();
+        assert_eq!(r_state.status(), StatusCode::OK);
+        let st_body: Value =
+            serde_json::from_slice(&to_bytes(r_state.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(st_body["pending_task_reviews"][0]["task_id"], task_id);
+        assert_eq!(st_body["pending_task_reviews"][0]["kind"], "plan");
+        let plan_seq = st_body["pending_task_reviews"][0]["review_seq"]
+            .as_u64()
+            .unwrap();
+        assert!(plan_seq > 0);
+
+        // 2. Missing expected_review_seq returns 409 (P0-03).
+        let r_no_seq = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({ "action": "approve_plan", "pin": "135790" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_no_seq.status(), StatusCode::CONFLICT);
+
+        // 3. approve_plan and reject_plan without PIN are both rejected (403) when PIN is configured (P1-03).
+        for action in ["approve_plan", "reject_plan"] {
+            let r_no_pin = call(
+                "POST",
+                &format!("/api/task-reviews/{task_id}/decide"),
+                json!({ "action": action, "message": "feedback", "expected_review_seq": plan_seq }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_no_pin.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 4. Reject plan with PIN, worker submits plan v2 -> stale plan_seq is rejected (409) (P0-03).
+        let r_reject = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "reject_plan",
+                "message": "revise plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_reject.status(), StatusCode::OK);
+        tasks
+            .submit_plan(
+                &task_id,
+                "w1",
+                PlanSubmitInput {
+                    summary: "Revised plan v2".into(),
+                    files_to_touch: vec![
+                        "src/b.rs".into(),
+                        r"C:\Users\Alice\secret.txt".into(),
+                        "/etc/passwd".into(),
+                        "file:/Users/demo/private.txt".into(),
+                    ],
+                    risks: vec![],
+                },
+            )
+            .unwrap();
+        let r_stale = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "approve_plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_stale.status(), StatusCode::CONFLICT);
+        let stale_body: Value =
+            serde_json::from_slice(&to_bytes(r_stale.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(stale_body["error"], "review_version_changed");
+
+        // Verify absolute paths and single-slash file URIs in files_to_touch are redacted in remote state (P1-14).
+        let r_state2 = call("GET", "/api/state", json!({})).await.unwrap();
+        let st2: Value =
+            serde_json::from_slice(&to_bytes(r_state2.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let plan_seq_v2 = st2["pending_task_reviews"][0]["review_seq"]
+            .as_u64()
+            .unwrap();
+        assert!(plan_seq_v2 > plan_seq);
+        let items_json = st2["pending_task_reviews"][0]["items"].to_string();
+        assert!(items_json.contains("src/b.rs"));
+        assert!(!items_json.contains("Alice"));
+        assert!(!items_json.contains("/etc/passwd"));
+        assert!(!items_json.contains("private.txt"));
+
+        // 5. Disabling agent tasks rejects stale remote review decisions (P1-02).
+        tasks.set_enabled(false);
+        let r_disabled = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "approve_plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq_v2
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_disabled.status(), StatusCode::NOT_FOUND);
+        tasks.set_enabled(true);
+
+        // 6. approve_plan with fresh seq & PIN succeeds even though token has require_task_approval=true (C-04).
+        let r_plan = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "approve_plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq_v2
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_plan.status(), StatusCode::OK);
+
+        // 7. Submit result -> appears as kind="result" and accepts remotely with fresh review_seq & PIN.
+        tasks
+            .submit_result(
+                &task_id,
+                "w1",
+                ResultSubmitInput {
+                    summary: "Completed cleanly".into(),
+                    verification_runs: vec![],
+                    checklist: vec![],
+                    failed_attempts: vec![],
+                    unverified: vec![],
+                    side_effects: vec![],
+                    self_reported_usage: None,
+                    external_ref: None,
+                },
+            )
+            .unwrap();
+        let r_state3 = call("GET", "/api/state", json!({})).await.unwrap();
+        let st3: Value =
+            serde_json::from_slice(&to_bytes(r_state3.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let result_seq = st3["pending_task_reviews"][0]["review_seq"]
+            .as_u64()
+            .unwrap();
+        assert!(result_seq > plan_seq_v2);
+        let r_accept = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "accept",
+                "pin": "135790",
+                "message": "LGTM",
+                "expected_review_seq": result_seq
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_accept.status(), StatusCode::OK);
+        let acc_body: Value =
+            serde_json::from_slice(&to_bytes(r_accept.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            acc_body["pending_task_reviews"].as_array().map(Vec::len),
+            None
+        );
+        assert_eq!(
+            acc_body["state"]["pending_task_reviews"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

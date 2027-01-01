@@ -28,10 +28,14 @@ export default function TimedGrantDialog({
   open,
   onOpenChange,
   bridge,
+  initialTokenId = null,
+  initialTier = null,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   bridge: BridgeModel;
+  initialTokenId?: string | null;
+  initialTier?: TimedGrantTier | null;
 }) {
   const { t } = useLanguage();
   const tokens = useMemo(
@@ -58,11 +62,12 @@ export default function TimedGrantDialog({
   const isFull = tier === "full";
 
   const isPermanent = preset === "permanent";
+  const maxDays = isFull ? 3 : 7;
   const custom = preset === "custom" || preset === "custom_days";
   const days = preset === "custom_days";
   const rawDuration = days ? customDays : customHours;
   const validCustom = /^[0-9]+$/.test(rawDuration) && Number(rawDuration) >= 1
-    && Number(rawDuration) <= (days ? 7 : 24) && !(days && isFull);
+    && Number(rawDuration) <= (days ? maxDays : 24);
   // 永久授权后端约定 durationSec = 0；Number("permanent") 是 NaN，会被后端拒绝
   const durationSec = isPermanent ? 0 : custom
     ? validCustom ? Number(rawDuration) * (days ? 86400 : 3600) : 0
@@ -79,6 +84,9 @@ export default function TimedGrantDialog({
     : presetLabel ? t(presetLabel) : "—";
 
   const longConfirm = useMemo(() => {
+    if (isFull && durationSec > 24 * 3600) {
+      return { required: true, kind: "full_days" as const, expected: String(Math.round(durationSec / 86400)) };
+    }
     if (isFull && durationSec > 4 * 3600) {
       return { required: true, kind: "hours" as const, expected: String(Math.round(durationSec / 3600)) };
     }
@@ -89,17 +97,38 @@ export default function TimedGrantDialog({
   }, [isFull, durationSec, isPermanent]);
 
   const longConfirmOk = !longConfirm.required || longConfirmInput.trim() === longConfirm.expected;
+  const delaySeconds = isPermanent ? 0 : isFull && durationSec > 24 * 3600
+    ? 8
+    : isFull || durationSec > 24 * 3600
+      ? 5
+      : durationSec > 3600
+        ? 3
+        : 0;
+  const providerKind = bridge.snapshot?.desktop?.provider?.kind ?? "tailscale";
+  const isPublicExposure = providerKind !== "tailscale_serve";
+  const exposureChannelLabel =
+    providerKind === "cloudflare_named"
+      ? t("Cloudflare 命名隧道（公网）")
+      : providerKind === "tailscale"
+        ? t("Tailscale Funnel（公网）")
+        : t("Tailscale Serve（仅 Tailnet 内网）");
 
   useEffect(() => {
     if (!open) return;
-    setTier("sandbox");
     setPreset("1800");
     setCustomHours("2");
     setCustomDays("3");
+    if (initialTokenId && tokens.some((tok) => tok.id === initialTokenId)) {
+      const existing = (bridge.snapshot?.timed_grants ?? []).find((g) => g.token_id === initialTokenId);
+      setTier(initialTier ?? existing?.tier ?? "sandbox");
+      setSelectedIds([initialTokenId]);
+      return;
+    }
+    setTier("sandbox");
     const activeSet = new Set((bridge.snapshot?.timed_grants ?? []).map((g) => g.token_id));
     const preferred = tokens.find((tok) => !activeSet.has(tok.id)) ?? tokens[0];
     setSelectedIds(preferred ? [preferred.id] : []);
-  }, [open]);
+  }, [open, initialTokenId, initialTier]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -118,7 +147,22 @@ export default function TimedGrantDialog({
     if (!open) return;
     setAcknowledged(false);
     setLongConfirmInput("");
-  }, [open, tier, preset]);
+    if (delaySeconds <= 0) {
+      setCountdown(0);
+      return;
+    }
+    setCountdown(delaySeconds);
+    const timer = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          clearInterval(timer);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [open, selectionKey, delaySeconds, tier, preset, rawDuration, providerKind]);
 
   const overwriteCount = useMemo(
     () => selectedIds.filter((id) => grantsByToken.has(id)).length,
@@ -223,17 +267,15 @@ export default function TimedGrantDialog({
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-caption font-medium text-muted-foreground">{t("Muse 令牌")}</span>
-              {isMultiMode ? (
+              {isMultiMode && !isFull ? (
                 <div className="flex items-center gap-2.5 text-xs">
-                  {!isFull ? (
-                    <button
-                      type="button"
-                      onClick={handleQuickSelect}
-                      className="cursor-pointer font-medium text-foreground underline underline-offset-2 hover:opacity-80"
-                    >
-                      {quickSelectLabel}
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    onClick={handleQuickSelect}
+                    className="cursor-pointer font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+                  >
+                    {quickSelectLabel}
+                  </button>
                   <span className="tabular-nums text-muted-foreground">
                     {t("已选 {0}/{1}", selectedIds.length, tokens.length)}
                   </span>
@@ -335,7 +377,6 @@ export default function TimedGrantDialog({
                 onClick={() => {
                   if (tier === "full") return;
                   setTier("full");
-                  if (preset === "custom_days") setPreset("1800");
                   setSelectedIds((prev) => (prev.length > 1 ? [] : prev));
                 }}
                 className={`cursor-pointer rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
@@ -371,16 +412,14 @@ export default function TimedGrantDialog({
               >
                 {t("自定义小时")}
               </Button>
-              {!isFull ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={preset === "custom_days" ? "default" : "outline"}
-                  onClick={() => setPreset("custom_days")}
-                >
-                  {t("自定义天数")}
-                </Button>
-              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                variant={preset === "custom_days" ? "default" : "outline"}
+                onClick={() => setPreset("custom_days")}
+              >
+                {t("自定义天数")}
+              </Button>
               <Button
                 type="button"
                 size="sm"
@@ -405,12 +444,12 @@ export default function TimedGrantDialog({
                 />
                 <span className="text-caption text-muted-foreground">{t("小时（1–24，上限 24 小时）")}</span>
               </div>
-            ) : preset === "custom_days" && !isFull ? (
+            ) : preset === "custom_days" ? (
               <div className="mt-1 flex items-center gap-2">
                 <Input
                   type="number"
                   min={1}
-                  max={7}
+                  max={maxDays}
                   step={1}
                   value={customDays}
                   aria-label={t("自定义天数")}
@@ -418,7 +457,9 @@ export default function TimedGrantDialog({
                   onChange={(e) => setCustomDays(e.target.value)}
                   className="w-24 bg-transparent font-mono aria-invalid:border-status-error"
                 />
-                <span className="text-caption text-muted-foreground">{t("天（1–7，上限 7 天）")}</span>
+                <span className="text-caption text-muted-foreground">
+                  {isFull ? t("天（1–3，上限 72 小时）") : t("天（1–7，上限 7 天）")}
+                </span>
               </div>
             ) : null}
             {custom && !validCustom ? (
@@ -427,6 +468,31 @@ export default function TimedGrantDialog({
               </p>
             ) : null}
           </div>
+
+          {isFull ? (
+            <div
+              data-slot="exposure-callout"
+              className={`flex flex-col gap-1 rounded-xl border px-3.5 py-2.5 text-caption leading-5 ${
+                isPublicExposure
+                  ? "border-status-error/45 bg-danger-surface text-status-error"
+                  : "border-status-warning/45 bg-banner-sandbox-bg/25 text-status-warning"
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-medium">
+                <Globe className="size-3.5 shrink-0" />
+                <span>
+                  {t("当前连接暴露面：{0}", exposureChannelLabel)}
+                </span>
+              </div>
+              <p className="text-foreground/85">
+                {providerKind === "cloudflare_named"
+                  ? t("完全放行将在公网可达通道下开放无沙箱远程命令执行。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。")
+                  : providerKind === "tailscale"
+                    ? t("完全放行将在公网可达通道下开放无沙箱远程命令执行，且本机处于 Tailnet 组网中（建议核对本机共享或远程桌面开关）。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。")
+                    : t("当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备互访风险依然存在（建议确认未对外开放多余的文件共享或远程桌面）；授权仅存内存（重启或暂停即清空）。")}
+              </p>
+            </div>
+          ) : null}
 
           <div className="flex flex-col gap-3 rounded-2xl border border-border/80 bg-transparent p-4">
             <div className="flex items-start gap-3">
@@ -522,9 +588,11 @@ export default function TimedGrantDialog({
           {longConfirm.required ? (
             <div className="flex flex-col gap-1.5">
               <span id="long-duration-label" className={`text-caption font-medium ${isFull ? "text-status-error" : "text-status-warning"}`}>
-                {longConfirm.kind === "days"
-                  ? t("超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」", longConfirm.expected)
-                  : t("超过 4 小时的完全放行需二次确认：请输入时长数字「{0}」", longConfirm.expected)}
+                {longConfirm.kind === "full_days"
+                  ? t("超过 24 小时的完全放行需二次确认：请输入天数数字「{0}」", longConfirm.expected)
+                  : longConfirm.kind === "days"
+                    ? t("超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」", longConfirm.expected)
+                    : t("超过 4 小时的完全放行需二次确认：请输入时长数字「{0}」", longConfirm.expected)}
               </span>
               <Input
                 type="text"

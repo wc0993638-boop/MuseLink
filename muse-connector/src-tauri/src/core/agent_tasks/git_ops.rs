@@ -1,14 +1,18 @@
 //! Git 基线公证、隔离 Worktree 生命周期与漂移护栏检测。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
+use sha2::{Digest, Sha256};
+
 use super::super::access::reject_reparse_ancestors;
 use super::super::audit::now_iso;
+use super::super::{handle, path_guard};
 use super::model::{
     CommitInfo, GitBaseline, GitEvidence, ManagedWorktreeState, TaskFileDiff, WorkspaceMode,
     truncate_utf8_bytes,
@@ -31,6 +35,8 @@ const SENSITIVE_FILENAMES: &[&str] = &[
 
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const PATCH_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_SOURCE_UNTRACKED_FILES: usize = 256;
+const MAX_SOURCE_UNTRACKED_BYTES: u64 = 16 * 1024 * 1024;
 pub const INCOMPLETE_EVIDENCE_WARNING: &str = "Git evidence collection was incomplete (command failed, timed out, exceeded a limit, or encountered non-UTF-8 paths); verify repository changes manually before accepting";
 
 fn mark_evidence_incomplete(evidence: &mut GitEvidence) {
@@ -50,10 +56,10 @@ fn mark_evidence_incomplete(evidence: &mut GitEvidence) {
 }
 
 #[derive(Clone, Copy)]
-struct GitDeadline(Instant);
+pub(super) struct GitDeadline(Instant);
 
 impl GitDeadline {
-    fn after(seconds: u64) -> Self {
+    pub(super) fn after(seconds: u64) -> Self {
         Self(Instant::now() + Duration::from_secs(seconds))
     }
 
@@ -69,7 +75,12 @@ impl GitDeadline {
             _ => 10,
         };
         let limit = match args {
-            ["format-patch", ..] | ["diff", "HEAD" | "--no-color", ..] => PATCH_LIMIT,
+            ["format-patch", ..]
+            | [
+                "diff",
+                "HEAD" | "--no-color" | "--cached" | "--no-ext-diff" | "--raw",
+                ..,
+            ] => PATCH_LIMIT,
             _ => OUTPUT_LIMIT,
         };
         let end = self.0.min(Instant::now() + Duration::from_secs(seconds));
@@ -343,6 +354,7 @@ fn parse_porcelain_paths_checked(output: &[u8]) -> (BTreeSet<String>, bool) {
     (files, had_non_utf8)
 }
 
+#[cfg(test)]
 fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
     parse_porcelain_paths_checked(output).0
 }
@@ -384,6 +396,436 @@ pub fn capture_dirty_files(cwd: &Path) -> Option<Vec<String>> {
     (!invalid).then(|| paths.into_iter().collect())
 }
 
+/// 托管隔离副本模式的主仓库双向快照（HEAD + 脏路径清单 + 内容指纹）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedSourceSnapshot {
+    pub dirty_files: Vec<String>,
+    pub head_commit: String,
+    pub dirty_fingerprint: String,
+}
+
+fn collect_untracked_porcelain_paths(output: &[u8]) -> Option<BTreeSet<String>> {
+    let mut untracked = BTreeSet::new();
+    let mut iter = output.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if x == b'?' && y == b'?' {
+            let path = std::str::from_utf8(&entry[3..]).ok()?;
+            if path.is_empty() {
+                return None;
+            }
+            untracked.insert(path.to_owned());
+        } else if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let orig = iter.next()?;
+            std::str::from_utf8(orig).ok()?;
+        }
+    }
+    Some(untracked)
+}
+
+fn is_safe_repo_rel_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn hash_bytes_framed(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hasher.update(tag);
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn is_valid_git_commit_hex(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn strict_utf8_single_line(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let stripped = text
+        .strip_suffix('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .unwrap_or(text);
+    if stripped.is_empty() || stripped.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+fn capture_head_ref(deadline: GitDeadline, cwd: &Path) -> Option<String> {
+    let out = deadline.cmd(cwd, &["symbolic-ref", "-q", "HEAD"]).ok()?;
+    if out.status.success() {
+        return strict_utf8_single_line(&out.stdout);
+    }
+    if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+        return Some(String::new());
+    }
+    None
+}
+
+fn raw_diff_contains_gitlink(output: &[u8]) -> bool {
+    let mut iter = output.split(|&b| b == 0);
+    while let Some(seg) = iter.next() {
+        if seg.is_empty() {
+            continue;
+        }
+        if !seg.starts_with(b":") {
+            return true;
+        }
+        let Ok(header) = std::str::from_utf8(&seg[1..]) else {
+            return true;
+        };
+        let mut fields = header.split_whitespace();
+        let (Some(old_mode), Some(new_mode), Some(_), Some(_), Some(status)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return true;
+        };
+        if old_mode == "160000" || new_mode == "160000" {
+            return true;
+        }
+        if iter.next().is_none() {
+            return true;
+        }
+        if (status.starts_with('R') || status.starts_with('C')) && iter.next().is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_and_hash_handle(
+    file: &mut File,
+    remaining_bytes: u64,
+    mut main_hasher: Option<&mut Sha256>,
+    rel: &str,
+    buf: &mut [u8],
+) -> Option<([u8; 32], u64)> {
+    let mut file_hasher = Sha256::new();
+    let mut file_bytes: u64 = 0;
+    if let Some(h) = main_hasher.as_deref_mut() {
+        h.update(b"file\0");
+        hash_bytes_framed(h, b"path\0", rel.as_bytes());
+    }
+    loop {
+        let n = match file.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let n_u64 = n as u64;
+        file_bytes = file_bytes.checked_add(n_u64)?;
+        if file_bytes > remaining_bytes {
+            return None;
+        }
+        file_hasher.update(&buf[..n]);
+        if let Some(h) = main_hasher.as_deref_mut() {
+            h.update(&buf[..n]);
+        }
+    }
+    if let Some(h) = main_hasher {
+        h.update(file_bytes.to_le_bytes());
+    }
+    Some((file_hasher.finalize().into(), file_bytes))
+}
+
+fn resolve_strict_untracked(
+    roots_map: &BTreeMap<String, PathBuf>,
+    source_cwd: &Path,
+    rel_str: &str,
+) -> Option<path_guard::Resolved> {
+    let mut resolved = path_guard::resolve(roots_map, "source", rel_str).ok()?;
+    let lexical = rel_str
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .fold(source_cwd.to_path_buf(), |mut p, c| {
+            p.push(c);
+            p
+        });
+    reject_reparse_ancestors(&lexical).ok()?;
+    resolved.reject_reparse = true;
+    Some(resolved)
+}
+
+/// 采集托管隔离副本所对应主仓库的双向快照：
+/// - 严格校验 `HEAD`（完整 40/64 位十六进制 SHA）与当前分支引用（区分同提交切分支）
+/// - `git status --porcelain=v1 -z -uall --ignore-submodules=none` 精确字节
+/// - 非空脏状态下检查 `diff --raw`（遇到 `160000` 子模块 gitlink 直接 fail-closed）并哈希 staged / worktree `--no-ext-diff --binary` diff
+/// - 对未跟踪文件严格限定在 `source_cwd` 授权范围内，经 `path_guard::resolve` + `core::handle::read` 句柄读取并记录对象身份，拒绝符号链接/重解析点/目录/范围外文件
+/// - 采集前后复核 `HEAD`、分支引用、`status`、两份 diff 及未跟踪文件身份与内容哈希一致，任一不稳定即返回 `None`（fail-closed）
+///
+/// 任一命令失败、超限、遇到非 UTF-8 路径或未跟踪目录均返回 `None`（fail-closed）。
+pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourceSnapshot> {
+    let deadline = GitDeadline::after(20);
+    reject_reparse_ancestors(source_cwd).ok()?;
+    let root_out = deadline
+        .cmd(source_cwd, &["rev-parse", "--show-toplevel"])
+        .ok()?;
+    if !root_out.status.success() {
+        return None;
+    }
+    let repo_root = strict_utf8_single_line(&root_out.stdout)?;
+    let canon_source = std::fs::canonicalize(source_cwd).ok()?;
+    let canon_repo_root = std::fs::canonicalize(Path::new(&repo_root)).ok()?;
+    let cwd_prefix = canon_source.strip_prefix(&canon_repo_root).ok()?;
+
+    let head_out = deadline
+        .cmd(source_cwd, &["rev-parse", "--verify", "HEAD"])
+        .ok()?;
+    if !head_out.status.success() {
+        return None;
+    }
+    let head_before = strict_utf8_single_line(&head_out.stdout)?;
+    if !is_valid_git_commit_hex(&head_before) {
+        return None;
+    }
+    let head_ref_before = capture_head_ref(deadline, source_cwd)?;
+    let status_before = deadline
+        .cmd(
+            source_cwd,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "-uall",
+                "--ignore-submodules=none",
+            ],
+        )
+        .ok()?;
+    if !status_before.status.success() {
+        return None;
+    }
+    let (dirty_set, invalid) = parse_porcelain_paths_checked(&status_before.stdout);
+    if invalid {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"muselink-source-snapshot-v2\0");
+    hash_bytes_framed(&mut hasher, b"head_ref\0", head_ref_before.as_bytes());
+    hash_bytes_framed(&mut hasher, b"status\0", &status_before.stdout);
+
+    let mut cached_bytes: Option<Vec<u8>> = None;
+    let mut worktree_bytes: Option<Vec<u8>> = None;
+    let roots_map = BTreeMap::from([("source".to_owned(), source_cwd.to_path_buf())]);
+    let mut verified_untracked: Vec<(String, handle::DirectoryId, [u8; 32])> = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+
+    if status_before.stdout.is_empty() {
+        hasher.update(b"clean\0");
+    } else {
+        let raw_wt = deadline
+            .cmd(
+                source_cwd,
+                &[
+                    "diff",
+                    "--raw",
+                    "--no-ext-diff",
+                    "-z",
+                    "--ignore-submodules=none",
+                    "HEAD",
+                ],
+            )
+            .ok()?;
+        if !raw_wt.status.success() || raw_diff_contains_gitlink(&raw_wt.stdout) {
+            return None;
+        }
+        let raw_cached = deadline
+            .cmd(
+                source_cwd,
+                &[
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "--no-ext-diff",
+                    "-z",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .ok()?;
+        if !raw_cached.status.success() || raw_diff_contains_gitlink(&raw_cached.stdout) {
+            return None;
+        }
+
+        let cached_diff = deadline
+            .cmd(
+                source_cwd,
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--binary",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .ok()?;
+        if !cached_diff.status.success() {
+            return None;
+        }
+        hash_bytes_framed(&mut hasher, b"cached\0", &cached_diff.stdout);
+
+        let worktree_diff = deadline
+            .cmd(
+                source_cwd,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--binary",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .ok()?;
+        if !worktree_diff.status.success() {
+            return None;
+        }
+        hash_bytes_framed(&mut hasher, b"worktree\0", &worktree_diff.stdout);
+
+        let untracked = collect_untracked_porcelain_paths(&status_before.stdout)?;
+        if untracked.len() > MAX_SOURCE_UNTRACKED_FILES {
+            return None;
+        }
+        let mut total_bytes: u64 = 0;
+        for rel in untracked {
+            if !is_safe_repo_rel_path(&rel) {
+                return None;
+            }
+            // Refuse untracked files outside the authorized source_cwd without opening them.
+            let rel_in_source = Path::new(&rel).strip_prefix(cwd_prefix).ok()?;
+            let mut parts = Vec::new();
+            for comp in rel_in_source.components() {
+                match comp {
+                    Component::Normal(os) => parts.push(os.to_str()?),
+                    _ => return None,
+                }
+            }
+            let rel_str = parts.join("/");
+            if rel_str.is_empty() {
+                return None;
+            }
+            let resolved = resolve_strict_untracked(&roots_map, source_cwd, &rel_str)?;
+            let mut file = handle::read(&resolved).ok()?;
+            let file_id = handle::identify(&file).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let remaining = MAX_SOURCE_UNTRACKED_BYTES.checked_sub(total_bytes)?;
+            if meta.len() > remaining {
+                return None;
+            }
+            let (file_digest, read_bytes) =
+                read_and_hash_handle(&mut file, remaining, Some(&mut hasher), &rel, &mut buf)?;
+            total_bytes = total_bytes.checked_add(read_bytes)?;
+            verified_untracked.push((rel_str, file_id, file_digest));
+        }
+        cached_bytes = Some(cached_diff.stdout);
+        worktree_bytes = Some(worktree_diff.stdout);
+    }
+
+    // Post-capture stability bracket (runs for both clean and dirty snapshots).
+    let status_after = deadline
+        .cmd(
+            source_cwd,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "-uall",
+                "--ignore-submodules=none",
+            ],
+        )
+        .ok()?;
+    if !status_after.status.success() || status_after.stdout != status_before.stdout {
+        return None;
+    }
+    let head_ref_after = capture_head_ref(deadline, source_cwd)?;
+    if head_ref_after != head_ref_before {
+        return None;
+    }
+    let head_after_out = deadline
+        .cmd(source_cwd, &["rev-parse", "--verify", "HEAD"])
+        .ok()?;
+    if !head_after_out.status.success() {
+        return None;
+    }
+    let head_after = strict_utf8_single_line(&head_after_out.stdout)?;
+    if head_after != head_before {
+        return None;
+    }
+    if let (Some(expected_cached), Some(expected_wt)) = (cached_bytes, worktree_bytes) {
+        let cached_after = deadline
+            .cmd(
+                source_cwd,
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--binary",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .ok()?;
+        if !cached_after.status.success() || cached_after.stdout != expected_cached {
+            return None;
+        }
+        let wt_after = deadline
+            .cmd(
+                source_cwd,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--binary",
+                    "--ignore-submodules=none",
+                ],
+            )
+            .ok()?;
+        if !wt_after.status.success() || wt_after.stdout != expected_wt {
+            return None;
+        }
+        let mut rehash_total: u64 = 0;
+        for (rel_str, expected_id, expected_digest) in &verified_untracked {
+            // Re-resolve along the original requested path with strict no-reparse checking.
+            let resolved_after = resolve_strict_untracked(&roots_map, source_cwd, rel_str)?;
+            let mut reopened = handle::read(&resolved_after).ok()?;
+            if handle::identify(&reopened).ok()? != *expected_id {
+                return None;
+            }
+            let remaining = MAX_SOURCE_UNTRACKED_BYTES.checked_sub(rehash_total)?;
+            let (rehash, read_bytes) =
+                read_and_hash_handle(&mut reopened, remaining, None, "", &mut buf)?;
+            rehash_total = rehash_total.checked_add(read_bytes)?;
+            if rehash != *expected_digest {
+                return None;
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    Some(ManagedSourceSnapshot {
+        dirty_files: dirty_set.into_iter().collect(),
+        head_commit: head_before,
+        dirty_fingerprint: format!("sha256-{digest:x}"),
+    })
+}
+
+/// 为托管隔离副本基线附着主仓库双向快照；采集失败时标记 `baseline_complete = Some(false)`。
+pub fn attach_managed_source_baseline(baseline: &mut GitBaseline, source_cwd: &Path) {
+    if let Some(snap) = capture_managed_source_snapshot(source_cwd) {
+        baseline.source_preexisting_dirty_files = Some(snap.dirty_files);
+        baseline.source_head_commit = Some(snap.head_commit);
+        baseline.source_dirty_fingerprint = Some(snap.dirty_fingerprint);
+    } else {
+        baseline.baseline_complete = Some(false);
+    }
+}
+
 /// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
 pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     let captured_at = now_iso();
@@ -413,6 +855,8 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
         base_commit,
         preexisting_dirty_files: dirty_opt.unwrap_or_default(),
         source_preexisting_dirty_files: None,
+        source_head_commit: None,
+        source_dirty_fingerprint: None,
         baseline_complete: (!complete).then_some(false),
         started_unborn: confirmed_empty,
         captured_at,
@@ -717,12 +1161,32 @@ pub fn create_managed_worktree_from_ref(
 }
 
 /// 独立采集任务执行后的 Git 证据、基线差集、敏感路径与越界漂移警告。
+#[cfg(test)]
 pub fn collect_git_evidence(
     effective_cwd: &Path,
     workspace_mode: WorkspaceMode,
     baseline: &GitBaseline,
     scope_paths: &[String],
     out_of_scope: &[String],
+) -> GitEvidence {
+    collect_git_evidence_with_boundary(
+        effective_cwd,
+        workspace_mode,
+        baseline,
+        scope_paths,
+        out_of_scope,
+        false,
+    )
+}
+
+/// 同 `collect_git_evidence`，并支持对子任务强制执行 `effective_cwd` 子目录边界校验。
+pub fn collect_git_evidence_with_boundary(
+    effective_cwd: &Path,
+    workspace_mode: WorkspaceMode,
+    baseline: &GitBaseline,
+    scope_paths: &[String],
+    out_of_scope: &[String],
+    enforce_cwd_boundary: bool,
 ) -> GitEvidence {
     let deadline = GitDeadline::after(45);
     if !baseline.git_available {
@@ -742,6 +1206,9 @@ pub fn collect_git_evidence(
             ..Default::default()
         };
     };
+    let cwd_prefix = deadline
+        .text(effective_cwd, &["rev-parse", "--show-prefix"])
+        .unwrap_or_default();
 
     // Avoid running HEAD queries that are inapplicable to a verified empty repository.
     let unborn = if baseline.base_commit.is_none() {
@@ -764,7 +1231,9 @@ pub fn collect_git_evidence(
     let mut collection_complete = status_out.is_some()
         && baseline.baseline_complete != Some(false)
         && (workspace_mode != WorkspaceMode::ManagedWorktree
-            || baseline.source_preexisting_dirty_files.is_some())
+            || (baseline.source_preexisting_dirty_files.is_some()
+                && baseline.source_head_commit.is_some()
+                && baseline.source_dirty_fingerprint.is_some()))
         && match unborn {
             Some(true) => true,
             Some(false) => {
@@ -897,9 +1366,11 @@ pub fn collect_git_evidence(
     }
 
     // Separate task changes from preexisting dirty files.
+    let mut has_uncommitted_changes = false;
     let mut task_changed_set = committed_files;
     for path in &current_dirty {
         if !preexisting_set.contains(path) {
+            has_uncommitted_changes = true;
             task_changed_set.insert(path.clone());
         }
     }
@@ -913,7 +1384,13 @@ pub fn collect_git_evidence(
         if is_sensitive_repo_path(path) {
             sensitive_paths_touched.push(path.clone());
         }
-        if is_out_of_scope_path(path, scope_paths, out_of_scope) {
+        if is_out_of_scope_path(
+            path,
+            &cwd_prefix,
+            enforce_cwd_boundary,
+            scope_paths,
+            out_of_scope,
+        ) {
             out_of_scope_paths_touched.push(path.clone());
         }
     }
@@ -939,6 +1416,8 @@ pub fn collect_git_evidence(
 
     GitEvidence {
         git_available: true,
+        has_uncommitted_changes,
+        server_finalized_commit: false,
         workspace_mode,
         branch,
         base_commit: baseline.base_commit.clone(),
@@ -955,8 +1434,8 @@ pub fn collect_git_evidence(
     }
 }
 
-/// 托管隔离副本模式纵深防线：比对主仓库当前脏文件与任务创建副本时的初始快照，
-/// 若主仓库在任务执行期间被意外写入（如外部 Agent 绕过隔离副本直接写回原目录），立即追加漂移警告。
+/// 托管隔离副本模式纵深防线：双向核对主仓库当前 HEAD 与内容指纹快照，
+/// 检测新增脏文件、预存脏文件被原地改写/回滚/删除、以及主仓库 HEAD 变动。
 pub fn check_managed_source_repo_drift(
     evidence: &mut GitEvidence,
     source_cwd: &Path,
@@ -965,26 +1444,229 @@ pub fn check_managed_source_repo_drift(
     if evidence.workspace_mode != WorkspaceMode::ManagedWorktree {
         return;
     }
-    let Some(ref preexisting) = baseline.source_preexisting_dirty_files else {
+    let (Some(preexisting), Some(expected_head), Some(expected_fp)) = (
+        baseline.source_preexisting_dirty_files.as_ref(),
+        baseline.source_head_commit.as_ref(),
+        baseline.source_dirty_fingerprint.as_ref(),
+    ) else {
         mark_evidence_incomplete(evidence);
         return;
     };
-    let Some(current_dirty) = capture_dirty_files(source_cwd) else {
+    if !is_valid_git_commit_hex(expected_head) {
+        mark_evidence_incomplete(evidence);
+        return;
+    }
+    let Some(current) = capture_managed_source_snapshot(source_cwd) else {
         mark_evidence_incomplete(evidence);
         return;
     };
-    let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
-    let unexpected: Vec<String> = current_dirty
-        .into_iter()
-        .filter(|p| !pre_set.contains(p.as_str()))
-        .collect();
-    if !unexpected.is_empty() {
+    if current.head_commit != *expected_head {
+        let old_short: String = expected_head.chars().take(12).collect();
+        let new_short: String = current.head_commit.chars().take(12).collect();
         evidence.drift_warnings.push(format!(
-            "Primary repository modified outside isolated worktree ({}): {}",
-            unexpected.len(),
-            unexpected.join(", ")
+            "Primary repository HEAD changed outside isolated worktree ({old_short} -> {new_short})"
         ));
     }
+    let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
+    let cur_set: BTreeSet<&str> = current.dirty_files.iter().map(String::as_str).collect();
+    let added: Vec<&str> = current
+        .dirty_files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !pre_set.contains(p))
+        .collect();
+    let removed: Vec<&str> = preexisting
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !cur_set.contains(p))
+        .collect();
+    if !added.is_empty() {
+        evidence.drift_warnings.push(format!(
+            "Primary repository modified outside isolated worktree ({}): {}",
+            added.len(),
+            added.join(", ")
+        ));
+    }
+    if !removed.is_empty() {
+        evidence.drift_warnings.push(format!(
+            "Primary repository preexisting dirty files reverted or removed outside isolated worktree ({}): {}",
+            removed.len(),
+            removed.join(", ")
+        ));
+    }
+    if current.dirty_fingerprint != *expected_fp && added.is_empty() && removed.is_empty() {
+        evidence.drift_warnings.push(
+            "Primary repository preexisting dirty files or index state modified outside isolated worktree"
+                .to_owned(),
+        );
+    }
+}
+
+/// Only stage in a registered linked checkout. For automatic delivery, bind the operation
+/// to the branch tip and path set that passed the task's scope and drift checks.
+pub(super) fn commit_managed_worktree_changes(
+    deadline: GitDeadline,
+    wt: &ManagedWorktreeState,
+    task_title: Option<&str>,
+    inspected: Option<&GitEvidence>,
+) -> Result<bool, String> {
+    let dir = &wt.worktree_dir;
+    // Inherited repository/index overrides could redirect staging away from the linked checkout.
+    if [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("cannot verify worktree with inherited Git overrides".into());
+    }
+    let checked_dirty = || -> Result<BTreeSet<String>, String> {
+        let out = deadline
+            .cmd(
+                dir,
+                &["status", "--porcelain=v1", "-z", "-uall", "--no-renames"],
+            )
+            .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
+        let (paths, invalid) = parse_porcelain_paths_checked(&out.stdout);
+        if !out.status.success() || invalid || (!out.stdout.is_empty() && paths.is_empty()) {
+            return Err("failed to inspect worktree status".into());
+        }
+        for path in &paths {
+            if !is_safe_repo_rel_path(path) || is_sensitive_repo_path(path) {
+                return Err(format!(
+                    "refusing to auto-commit sensitive paths in worktree: {path}"
+                ));
+            }
+            if inspected.is_some_and(|ev| ev.task_changed_files.binary_search(path).is_err()) {
+                return Err("worktree paths changed after inspection".into());
+            }
+        }
+        Ok(paths)
+    };
+    let dirty_paths = checked_dirty()?;
+    if dirty_paths.is_empty() {
+        return Ok(false);
+    }
+    let verify_identity = || -> Result<(), String> {
+        let fail = "unsafe managed worktree directory or branch";
+        let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|_| fail);
+        let git_path = |cwd: &Path, flag: &str| {
+            let raw = deadline
+                .text(cwd, &["rev-parse", "--path-format=absolute", flag])
+                .ok_or(fail)?;
+            canonical(Path::new(&raw))
+        };
+        if wt.cleaned
+            || !wt.branch.starts_with("muselink/")
+            || wt.target_branch.as_ref() == Some(&wt.branch)
+            || !dir.is_absolute()
+            || !wt.effective_cwd.starts_with(dir)
+            || reject_reparse_ancestors(dir).is_err()
+            || !dir.join(".git").is_file()
+            || canonical(dir)? == canonical(&wt.repo_root)?
+            || git_path(dir, "--show-toplevel")? != canonical(dir)?
+            || git_path(&wt.effective_cwd, "--show-toplevel")? != canonical(dir)?
+            || repo_has_in_progress_git_op(deadline, dir) != Some(false)
+        {
+            return Err(fail.into());
+        }
+        let primary = deadline
+            .cmd(&wt.repo_root, &["symbolic-ref", "-q", "HEAD"])
+            .map_err(|_| fail)?;
+        match primary.status.code() {
+            Some(0)
+                if String::from_utf8_lossy(&primary.stdout).trim()
+                    != format!("refs/heads/{}", wt.branch) => {}
+            Some(1) => {} // detached primary checkout
+            _ => return Err(fail.into()),
+        }
+        let common = git_path(&wt.repo_root, "--git-common-dir")?;
+        let admin = git_path(dir, "--git-dir")?;
+        if admin.parent() != Some(common.join("worktrees").as_path())
+            || git_path(dir, "--git-common-dir")? != common
+            || git_path(&wt.repo_root, "--git-dir")? == admin
+        {
+            return Err(fail.into());
+        }
+        let backref = std::fs::read_to_string(admin.join("gitdir")).map_err(|_| fail)?;
+        if canonical(&admin.join(backref.trim_end()))? != canonical(&dir.join(".git"))? {
+            return Err(fail.into());
+        }
+        verify_worktree_head_matches_branch(wt, deadline).map_err(|_| fail)?;
+        if let Some(ev) = inspected {
+            let head = deadline
+                .text(dir, &["rev-parse", "--short=12", "HEAD"])
+                .ok_or(fail)?;
+            if ev.branch.as_ref() != Some(&wt.branch) || ev.head_commit.as_ref() != Some(&head) {
+                return Err(fail.into());
+            }
+        }
+        Ok(())
+    };
+    verify_identity()?;
+    let add_out = deadline
+        .cmd(&wt.worktree_dir, &["add", "-A"])
+        .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
+        return Err(format!("failed to stage worktree changes: {stderr}"));
+    }
+
+    // Include both sides of renames and reject paths introduced between inspection and staging.
+    if checked_dirty()? != dirty_paths {
+        return Err("worktree changed during staging".into());
+    }
+    verify_identity()?;
+    let clean_title = task_title
+        .map(|t| {
+            t.replace(['\r', '\n'], " ")
+                .trim()
+                .chars()
+                .take(72)
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty());
+    let commit_msg = match clean_title {
+        Some(title) => format!("chore(muselink): {title}"),
+        None => "chore(muselink): commit accepted task changes".to_owned(),
+    };
+    let commit_out = deadline
+        .cmd(
+            &wt.worktree_dir,
+            &[
+                "-c",
+                "user.name=MuseLink",
+                "-c",
+                "user.email=muselink@local",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-verify",
+                "-m",
+                &commit_msg,
+            ],
+        )
+        .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr)
+            .trim()
+            .to_owned();
+        let stdout = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_owned();
+        return Err(
+            format!("failed to auto-commit worktree changes: {stderr} {stdout}")
+                .trim()
+                .to_owned(),
+        );
+    }
+    Ok(true)
 }
 
 /// 将受管 Worktree 的提交合并回原仓库目标分支。
@@ -1048,82 +1730,7 @@ pub fn merge_managed_worktree_with_title(
         );
     }
 
-    // If worktree still has uncommitted changes from an accepted task, auto-commit them safely inside the worktree.
-    let wt_dirty = deadline
-        .cmd(
-            &wt.worktree_dir,
-            &["status", "--porcelain=v1", "-z", "-uall"],
-        )
-        .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
-    if !wt_dirty.status.success() {
-        return Err("failed to inspect worktree status".to_owned());
-    }
-    if !wt_dirty.stdout.is_empty() {
-        let dirty_paths = parse_porcelain_paths(&wt_dirty.stdout);
-        let sensitive: Vec<String> = dirty_paths
-            .iter()
-            .filter(|p| is_sensitive_repo_path(p))
-            .cloned()
-            .collect();
-        if !sensitive.is_empty() {
-            return Err(format!(
-                "refusing to auto-commit sensitive paths in worktree: {}",
-                sensitive.join(", ")
-            ));
-        }
-
-        let add_out = deadline
-            .cmd(&wt.worktree_dir, &["add", "-A"])
-            .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
-        if !add_out.status.success() {
-            let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
-            return Err(format!("failed to stage worktree changes: {stderr}"));
-        }
-
-        let clean_title = task_title
-            .map(|t| {
-                t.replace(['\r', '\n'], " ")
-                    .trim()
-                    .chars()
-                    .take(72)
-                    .collect::<String>()
-            })
-            .filter(|t| !t.is_empty());
-        let commit_msg = match clean_title {
-            Some(title) => format!("chore(muselink): {title}"),
-            None => "chore(muselink): commit accepted task changes".to_owned(),
-        };
-        let commit_out = deadline
-            .cmd(
-                &wt.worktree_dir,
-                &[
-                    "-c",
-                    "user.name=MuseLink",
-                    "-c",
-                    "user.email=muselink@local",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "--no-verify",
-                    "-m",
-                    &commit_msg,
-                ],
-            )
-            .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
-        if !commit_out.status.success() {
-            let stderr = String::from_utf8_lossy(&commit_out.stderr)
-                .trim()
-                .to_owned();
-            let stdout = String::from_utf8_lossy(&commit_out.stdout)
-                .trim()
-                .to_owned();
-            return Err(
-                format!("failed to auto-commit worktree changes: {stderr} {stdout}")
-                    .trim()
-                    .to_owned(),
-            );
-        }
-    }
+    commit_managed_worktree_changes(deadline, wt, task_title, None)?;
 
     let branch_ref = format!("refs/heads/{}", wt.branch);
     let task_tip_oid = deadline
@@ -1598,7 +2205,38 @@ pub fn worktree_has_unmerged_changes_checked(
     count != Some(0)
 }
 
-fn is_sensitive_repo_path(path: &str) -> bool {
+pub(super) fn current_head_commit(cwd: &Path) -> Option<String> {
+    git_stdout_trimmed(cwd, &["rev-parse", "--short=12", "HEAD"])
+}
+
+pub(super) fn same_git_repo(a: &Path, b: &Path) -> bool {
+    let common = |path: &Path| {
+        git_stdout_trimmed(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .and_then(|p| std::fs::canonicalize(p).ok())
+    };
+    match (common(a), common(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub(super) fn head_hash_matches(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.len() < 7
+        || b.len() < 7
+        || !a.bytes().all(|c| c.is_ascii_hexdigit())
+        || !b.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return a == b;
+    }
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+pub(super) fn is_sensitive_repo_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if SENSITIVE_PATH_PREFIXES
         .iter()
@@ -1610,14 +2248,65 @@ fn is_sensitive_repo_path(path: &str) -> bool {
     SENSITIVE_FILENAMES.contains(&file_name)
 }
 
-fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[String]) -> bool {
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let p_norm = normalize_repo_rel_path(prefix);
+    let p = p_norm.trim_start_matches("./").trim_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let path_l = path.to_ascii_lowercase();
+        let p_l = p.to_ascii_lowercase();
+        path_l == p_l || path_l.starts_with(&format!("{p_l}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path == p || path.starts_with(&format!("{p}/"))
+    }
+}
+
+fn strip_cwd_prefix<'a>(path: &'a str, cwd_prefix: &str) -> Option<&'a str> {
+    let p = cwd_prefix.trim_matches('/');
+    if p.is_empty() {
+        return Some(path);
+    }
+    if !path_matches_prefix(path, p) {
+        return None;
+    }
+    if path.len() == p.len() {
+        return Some("");
+    }
+    Some(&path[p.len() + 1..])
+}
+
+fn is_out_of_scope_path(
+    path: &str,
+    cwd_prefix: &str,
+    enforce_cwd_boundary: bool,
+    scope_paths: &[String],
+    out_of_scope: &[String],
+) -> bool {
     let norm = normalize_repo_rel_path(path);
+    let cwd_trimmed = cwd_prefix.trim_matches('/');
+    let rel_to_cwd = strip_cwd_prefix(&norm, cwd_trimmed);
+
+    if enforce_cwd_boundary && !cwd_trimmed.is_empty() && rel_to_cwd.is_none() {
+        return true;
+    }
+
     if !scope_paths.is_empty() {
-        let inside_scope = scope_paths.iter().any(|allowed| {
-            let a = normalize_repo_rel_path(allowed);
-            let a = a.trim_matches('/');
-            norm == a || norm.starts_with(&format!("{a}/"))
-        });
+        let inside_scope = if enforce_cwd_boundary && !cwd_trimmed.is_empty() {
+            let rel = rel_to_cwd.unwrap_or_default();
+            scope_paths
+                .iter()
+                .any(|allowed| path_matches_prefix(rel, allowed))
+        } else {
+            scope_paths.iter().any(|allowed| {
+                path_matches_prefix(&norm, allowed)
+                    || rel_to_cwd.is_some_and(|rel| path_matches_prefix(rel, allowed))
+            })
+        };
         if !inside_scope {
             return true;
         }
@@ -1626,8 +2315,11 @@ fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[Stri
     for item in out_of_scope {
         let trimmed = normalize_repo_rel_path(item.trim());
         if trimmed.contains('/') && !trimmed.contains(' ') {
-            let prefix = trimmed.trim_matches('/');
-            if !prefix.is_empty() && (norm == prefix || norm.starts_with(&format!("{prefix}/"))) {
+            let prefix = trimmed.trim_start_matches("./").trim_matches('/');
+            if !prefix.is_empty()
+                && (path_matches_prefix(&norm, prefix)
+                    || rel_to_cwd.is_some_and(|rel| path_matches_prefix(rel, prefix)))
+            {
                 return true;
             }
         }
@@ -2320,11 +3012,20 @@ mod tests {
 
     #[test]
     fn git_drift_failure_and_discard_residue_are_visible() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HANG_CALLS: AtomicUsize = AtomicUsize::new(0);
+        HANG_CALLS.store(0, Ordering::SeqCst);
+
         let dir = Fixture::new();
         let wt = dir.worktree();
-        FAKE_GIT.set(Some(|cwd, _| hang(cwd, "sleep")));
+        FAKE_GIT.set(Some(|cwd, _| {
+            HANG_CALLS.fetch_add(1, Ordering::SeqCst);
+            hang(cwd, "sleep")
+        }));
         let base = GitBaseline {
             source_preexisting_dirty_files: Some(vec![]),
+            source_head_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            source_dirty_fingerprint: Some("sha256-fixture".into()),
             ..Default::default()
         };
         let mut evidence = GitEvidence {
@@ -2333,6 +3034,10 @@ mod tests {
             ..Default::default()
         };
         check_managed_source_repo_drift(&mut evidence, &dir.0, &base);
+        assert!(
+            HANG_CALLS.load(Ordering::SeqCst) >= 1,
+            "hang fixture must actually be invoked"
+        );
         assert!(!evidence.collection_complete);
         FAKE_GIT.set(Some(|_, _| reply(0, "")));
         assert!(
@@ -2504,6 +3209,8 @@ mod tests {
             base_commit: Some("abc1234".into()),
             preexisting_dirty_files: Vec::new(),
             source_preexisting_dirty_files: None,
+            source_head_commit: None,
+            source_dirty_fingerprint: None,
             baseline_complete: None,
             started_unborn: false,
             captured_at: String::new(),
@@ -2522,13 +3229,18 @@ mod tests {
 
         // P2-1 (C2): Non-UTF-8 filename bytes in `-z` status must mark collection_complete=false
         // so distinct invalid byte sequences can never silently collide via U+FFFD.
+        static SOURCE_STATUS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        SOURCE_STATUS_CALLS.store(0, Ordering::SeqCst);
+        const VALID_HEAD_40: &str = "0123456789abcdef0123456789abcdef01234567";
         FAKE_GIT.set(Some(|cwd, args| match args {
             ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--verify", "HEAD"] => reply(0, VALID_HEAD_40),
             ["rev-parse", "--abbrev-ref", "HEAD"] => reply(0, "main"),
             ["rev-parse", "--short=12", "HEAD"] => reply(0, "abc1234"),
             ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
             ["show-ref", "--head", "-q"] => reply(0, ""),
-            ["status", "--porcelain=v1", "-z", "-uall"] => {
+            ["status", "--porcelain=v1", "-z", "-uall", ..] => {
+                SOURCE_STATUS_CALLS.fetch_add(1, Ordering::SeqCst);
                 #[cfg(unix)]
                 use std::os::unix::process::ExitStatusExt;
                 #[cfg(windows)]
@@ -2546,10 +3258,17 @@ mod tests {
         assert_eq!(capture_baseline(&dir.0).baseline_complete, Some(false));
         let mut invalid_source = complete_base.clone();
         invalid_source.source_preexisting_dirty_files = Some(vec!["bad_�.txt".into()]);
+        invalid_source.source_head_commit = Some(VALID_HEAD_40.into());
+        invalid_source.source_dirty_fingerprint = Some("sha256-fixture".into());
+        let calls_before_source = SOURCE_STATUS_CALLS.load(Ordering::SeqCst);
         ev_wt.collection_complete = true;
         ev_wt.evidence_complete = Some(true);
         ev_wt.drift_warnings.clear();
         check_managed_source_repo_drift(&mut ev_wt, &dir.0, &invalid_source);
+        assert!(
+            SOURCE_STATUS_CALLS.load(Ordering::SeqCst) > calls_before_source,
+            "source drift check must actually read git status on non-UTF-8 test"
+        );
         assert!(!ev_wt.collection_complete);
         assert_eq!(ev_wt.evidence_complete, Some(false));
         assert!(
@@ -2558,6 +3277,40 @@ mod tests {
                 .iter()
                 .any(|w| w == INCOMPLETE_EVIDENCE_WARNING)
         );
+        // Valid clean control with the exact same FAKE_GIT shape succeeds.
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--verify", "HEAD"] => reply(0, VALID_HEAD_40),
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
+            ["status", "--porcelain=v1", "-z", "-uall", ..] => reply(0, ""),
+            _ => reply(0, ""),
+        }));
+        assert!(
+            capture_managed_source_snapshot(&dir.0).is_some(),
+            "clean valid control must succeed"
+        );
+        // Restore non-UTF-8 fixture for ev_non_utf8 assertion below.
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--verify", "HEAD"] => reply(0, VALID_HEAD_40),
+            ["rev-parse", "--abbrev-ref", "HEAD"] => reply(0, "main"),
+            ["rev-parse", "--short=12", "HEAD"] => reply(0, "abc1234"),
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
+            ["show-ref", "--head", "-q"] => reply(0, ""),
+            ["status", "--porcelain=v1", "-z", "-uall", ..] => {
+                #[cfg(unix)]
+                use std::os::unix::process::ExitStatusExt;
+                #[cfg(windows)]
+                use std::os::windows::process::ExitStatusExt;
+                TestGit::Output(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b" M bad_\xFF.txt\0".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+            ["log", ..] | ["diff", ..] => reply(0, ""),
+            _ => reply(0, ""),
+        }));
 
         let ev_non_utf8 =
             collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &complete_base, &[], &[]);
@@ -2754,6 +3507,186 @@ mod tests {
         );
 
         let _ = discard_managed_worktree(&wt);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p4b_source_snapshot_rejects_corrupted_head_gitlink_unstable_and_out_of_scope_untracked() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const HEAD_A: &str = "1111111111111111111111111111111111111111";
+        const HEAD_B: &str = "2222222222222222222222222222222222222222";
+
+        let dir = Fixture::new();
+        // 1. Corrupted multi-byte UTF-8 source_head_commit never panics & fails closed (B-02).
+        let bad_head_base = GitBaseline {
+            git_available: true,
+            source_preexisting_dirty_files: Some(vec![]),
+            source_head_commit: Some("中文哈希值超过十二字节".into()),
+            source_dirty_fingerprint: Some("sha256-fixture".into()),
+            ..Default::default()
+        };
+        let mut ev = GitEvidence {
+            git_available: true,
+            workspace_mode: WorkspaceMode::ManagedWorktree,
+            collection_complete: true,
+            evidence_complete: Some(true),
+            ..Default::default()
+        };
+        check_managed_source_repo_drift(&mut ev, &dir.0, &bad_head_base);
+        assert!(!ev.collection_complete);
+        assert_eq!(ev.evidence_complete, Some(false));
+
+        // 2. Dirty submodule gitlink (mode 160000) in `diff --raw` fails closed (P0-01 #1).
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--verify", "HEAD"] => reply(0, HEAD_A),
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
+            ["status", "--porcelain=v1", "-z", "-uall", ..] => reply(0, " M sub\0"),
+            ["diff", "--raw", ..] => reply(0, ":160000 160000 aaaa bbbb M\0sub\0"),
+            _ => reply(0, ""),
+        }));
+        assert!(capture_managed_source_snapshot(&dir.0).is_none());
+
+        // 3. HEAD moving between pre-check and post-check fails closed (P0-01 #2).
+        static HEAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        HEAD_CALLS.store(0, Ordering::SeqCst);
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--verify", "HEAD"] => {
+                if HEAD_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    reply(0, HEAD_A)
+                } else {
+                    reply(0, HEAD_B)
+                }
+            }
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
+            ["status", "--porcelain=v1", "-z", "-uall", ..] => reply(0, ""),
+            _ => reply(0, ""),
+        }));
+        assert!(capture_managed_source_snapshot(&dir.0).is_none());
+
+        // Clear FAKE_GIT for real-Git checks 4 & 5.
+        FAKE_GIT.set(None);
+        let base = std::env::temp_dir().join(format!(
+            "muselink-p4b-src-{}",
+            crate::core::token::generate()
+        ));
+        let repo = base.join("repo");
+        let subdir = repo.join("subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(subdir.join("tracked.txt"), "hello\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        // 4. Untracked file outside authorized source_cwd (repo/outside.txt) fails closed without opening (B-01).
+        fs::write(repo.join("outside.txt"), "secret\n").unwrap();
+        assert!(capture_managed_source_snapshot(&subdir).is_none());
+        fs::remove_file(repo.join("outside.txt")).unwrap();
+
+        // 5. Same-commit branch switch changes dirty_fingerprint -> drift warning (P0-01 #2).
+        let snap1 = capture_managed_source_snapshot(&subdir).unwrap();
+        git(&repo, &["checkout", "-b", "other"]);
+        let snap2 = capture_managed_source_snapshot(&subdir).unwrap();
+        assert_eq!(snap1.head_commit, snap2.head_commit);
+        assert_ne!(snap1.dirty_fingerprint, snap2.dirty_fingerprint);
+        let switch_base = GitBaseline {
+            git_available: true,
+            source_preexisting_dirty_files: Some(snap1.dirty_files),
+            source_head_commit: Some(snap1.head_commit),
+            source_dirty_fingerprint: Some(snap1.dirty_fingerprint),
+            ..Default::default()
+        };
+        let mut ev_sw = GitEvidence {
+            git_available: true,
+            workspace_mode: WorkspaceMode::ManagedWorktree,
+            collection_complete: true,
+            evidence_complete: Some(true),
+            ..Default::default()
+        };
+        check_managed_source_repo_drift(&mut ev_sw, &subdir, &switch_base);
+        assert!(!ev_sw.drift_warnings.is_empty());
+
+        // 6. Regular untracked file inside subdir succeeds (control), while any in-scope symlink
+        // (including repointed to a same-content file or swapped from a regular file) fails closed (C-01).
+        fs::write(subdir.join("regular.txt"), "same\n").unwrap();
+        assert!(
+            capture_managed_source_snapshot(&subdir).is_some(),
+            "regular untracked file inside source_cwd must succeed"
+        );
+        fs::write(subdir.join("target_a.txt"), "same\n").unwrap();
+        fs::write(subdir.join("target_b.txt"), "same\n").unwrap();
+        #[cfg(windows)]
+        let require_symlinks =
+            std::env::var("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").as_deref() == Ok("1");
+        let make_file_symlink = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+                true
+            }
+            #[cfg(windows)]
+            {
+                match std::os::windows::fs::symlink_file(target, link) {
+                    Ok(()) => true,
+                    Err(e) if !require_symlinks && matches!(e.raw_os_error(), Some(5 | 1314)) => {
+                        false
+                    }
+                    Err(e) => panic!("failed to create test symlink: {e}"),
+                }
+            }
+        };
+        let link_path = subdir.join("link.txt");
+        if make_file_symlink(&subdir.join("target_a.txt"), &link_path) {
+            assert!(
+                capture_managed_source_snapshot(&subdir).is_none(),
+                "untracked symlink inside source_cwd must fail closed"
+            );
+            fs::remove_file(&link_path).unwrap();
+            assert!(make_file_symlink(&subdir.join("target_b.txt"), &link_path));
+            assert!(
+                capture_managed_source_snapshot(&subdir).is_none(),
+                "repointed untracked symlink to same-content file must fail closed"
+            );
+            fs::remove_file(&link_path).unwrap();
+
+            // Regular file -> symlink swap between baseline and delivery must mark evidence incomplete.
+            let swap_path = subdir.join("swap.txt");
+            fs::write(&swap_path, "same\n").unwrap();
+            let reg_snap = capture_managed_source_snapshot(&subdir).unwrap();
+            fs::remove_file(&swap_path).unwrap();
+            assert!(make_file_symlink(&subdir.join("target_a.txt"), &swap_path));
+            let reg_base = GitBaseline {
+                git_available: true,
+                source_preexisting_dirty_files: Some(reg_snap.dirty_files),
+                source_head_commit: Some(reg_snap.head_commit),
+                source_dirty_fingerprint: Some(reg_snap.dirty_fingerprint),
+                ..Default::default()
+            };
+            let mut ev_swap = GitEvidence {
+                git_available: true,
+                workspace_mode: WorkspaceMode::ManagedWorktree,
+                collection_complete: true,
+                evidence_complete: Some(true),
+                ..Default::default()
+            };
+            check_managed_source_repo_drift(&mut ev_swap, &subdir, &reg_base);
+            assert!(!ev_swap.collection_complete);
+            assert_eq!(ev_swap.evidence_complete, Some(false));
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

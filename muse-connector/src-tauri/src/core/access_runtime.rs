@@ -17,9 +17,10 @@ use super::access::{
     protected_path, reject_reparse_ancestors,
 };
 use super::agent_tokens::{
-    self, AGENT_TOKENS_FILE, AgentPrincipal, AgentTokenDraft, AgentTokenRecord, AgentTokenUpdate,
-    AgentTokenView, ClientIdentityResult, IdentityRateLimiter, IdentityUpdateError,
-    IssuedAgentToken, LEGACY_AGENT_TOKEN_FILE, LoadedAgentToken, MAX_AGENT_TOKENS,
+    self, AGENT_TOKENS_FILE, AgentPrincipal, AgentTaskRole, AgentTokenDraft, AgentTokenRecord,
+    AgentTokenUpdate, AgentTokenView, ClientIdentityResult, IdentityRateLimiter,
+    IdentityUpdateError, IssuedAgentToken, LEGACY_AGENT_TOKEN_FILE, LoadedAgentToken,
+    MAX_AGENT_TOKENS,
 };
 use super::audit::now_iso;
 use super::config::BridgeConfig;
@@ -127,21 +128,24 @@ pub struct AuthorizedFolderNode {
 
 #[derive(Default)]
 struct DynamicWriteProtected {
+    enqueue_hooks: Vec<PathBuf>,
     search: Vec<PathBuf>,
     cli: Vec<PathBuf>,
 }
 
 impl DynamicWriteProtected {
     fn is_empty(&self) -> bool {
-        self.search.is_empty() && self.cli.is_empty()
+        self.search.is_empty() && self.cli.is_empty() && self.enqueue_hooks.is_empty()
     }
 
     fn len(&self) -> usize {
-        self.search.len() + self.cli.len()
+        self.search.len() + self.cli.len() + self.enqueue_hooks.len()
     }
 
     fn contains(&self, path: &Path) -> bool {
-        protected_path(path, &self.search) || protected_path(path, &self.cli)
+        protected_path(path, &self.search)
+            || protected_path(path, &self.cli)
+            || protected_path(path, &self.enqueue_hooks)
     }
 }
 
@@ -287,6 +291,9 @@ impl AccessRuntime {
                 AGENT_TOKENS_FILE,
                 super::remote_approval::REMOTE_APPROVAL_FILE,
                 "desktop-state.json",
+                "scheduled-grants.json",
+                "scheduled-grants.key",
+                "scheduled-grants.key.dpapi",
                 "file-access.json",
                 "file-name-index.json",
                 "search-indexes",
@@ -730,10 +737,16 @@ impl AccessRuntime {
             });
         let effective_agent_tasks = record.enabled
             && principal.allows_agent_tasks()
-            && write_roots.iter().any(|(alias, path)| {
-                !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
-                    && read_roots.get(alias) == Some(path)
-            });
+            && if record.agent_task_role == AgentTaskRole::AssistantOnly {
+                read_roots.iter().any(|(alias, path)| {
+                    !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                })
+            } else {
+                write_roots.iter().any(|(alias, path)| {
+                    !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                        && read_roots.get(alias) == Some(path)
+                })
+            };
         let mut union = BTreeSet::new();
         for alias in search_roots
             .keys()
@@ -782,6 +795,8 @@ impl AccessRuntime {
             enabled: record.enabled,
             scopes: record.scopes,
             agent_task_inbox_mode: record.agent_task_inbox_mode,
+            agent_task_role: record.agent_task_role,
+            require_task_approval: record.require_task_approval,
             roots: record
                 .roots
                 .as_ref()
@@ -910,6 +925,44 @@ impl AccessRuntime {
         self.active.read().unwrap().cancel.clone()
     }
 
+    fn validate_token_role_invariants(
+        scopes: super::agent_tokens::AgentTokenScopes,
+        role: AgentTaskRole,
+        require_task_approval: bool,
+    ) -> Result<(), String> {
+        if role == AgentTaskRole::AssistantOnly && (scopes.write || scopes.exec) {
+            return Err(crate::profile::msg(
+                "只读协作令牌不可同时开启文件写入或命令执行权限",
+                "Read-only collaboration tokens cannot enable file write or command execution",
+                "読み取り専用協業トークンではファイル書き込みやコマンド実行を有効にできません",
+                "읽기 전용 협업 토큰에서는 파일 쓰기 또는 명령 실행 권한을 켤 수 없습니다",
+            ));
+        }
+        if role == AgentTaskRole::DispatchOnly && !require_task_approval {
+            return Err(crate::profile::msg(
+                "需人工确认的协作令牌必须保持审批与验收确认锁开启",
+                "Dispatch-only collaboration tokens must keep the human approval lock enabled",
+                "承認確認が必要な協業トークンでは承認・検収ロックをオンのままにする必要があります",
+                "수동 확인 협업 토큰은 승인 및 검수 잠금을 켜 두어야 합니다",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn token_requires_human_confirmation(&self, token_id: &str) -> bool {
+        let active = self.active.read().unwrap();
+        match active.tokens.iter().find(|t| t.record.id == token_id) {
+            Some(entry) => {
+                !entry.record.enabled
+                    || entry.record.require_task_approval
+                    || !entry.record.agent_task_role.allows_decisions()
+            }
+            // Fail closed whenever a real token store is present/corrupt/blocked;
+            // only fall back to the persisted task snapshot when no token store exists yet (synthetic unit tests).
+            None => active.store_state != "missing" || !active.tokens.is_empty(),
+        }
+    }
+
     pub(crate) fn create_agent_token(
         &self,
         draft: AgentTokenDraft,
@@ -926,6 +979,11 @@ impl AccessRuntime {
                 "토큰 권한을 하나 이상 선택하세요",
             ));
         }
+        Self::validate_token_role_invariants(
+            draft.scopes,
+            draft.agent_task_role,
+            draft.require_task_approval,
+        )?;
         let _requests = self.legacy_requests.write().unwrap();
         let mut active = self.active.write().unwrap();
         if !active.policy.as_ref().is_some_and(has_agent_grant) {
@@ -958,6 +1016,8 @@ impl AccessRuntime {
             enabled: true,
             scopes: draft.scopes,
             agent_task_inbox_mode: draft.agent_task_inbox_mode,
+            agent_task_role: draft.agent_task_role,
+            require_task_approval: draft.require_task_approval,
             roots,
             created_at: now_iso(),
             last_used_at: None,
@@ -1008,6 +1068,11 @@ impl AccessRuntime {
                 "토큰 권한을 하나 이상 선택하세요",
             ));
         }
+        Self::validate_token_role_invariants(
+            update.scopes,
+            update.agent_task_role,
+            update.require_task_approval,
+        )?;
         let _requests = self.legacy_requests.write().unwrap();
         let view = {
             let mut active = self.active.write().unwrap();
@@ -1027,6 +1092,8 @@ impl AccessRuntime {
             entry.record.enabled = update.enabled;
             entry.record.scopes = update.scopes;
             entry.record.agent_task_inbox_mode = update.agent_task_inbox_mode;
+            entry.record.agent_task_role = update.agent_task_role;
+            entry.record.require_task_approval = update.require_task_approval;
             entry.record.roots = roots;
             let updated_record = entry.record.clone();
             agent_tokens::save_store(&self.agent_tokens_path, &next)
@@ -1571,6 +1638,7 @@ impl AccessRuntime {
         combined.extend(self.write_protected.iter().cloned());
         combined.extend(extra.search.iter().cloned());
         combined.extend(extra.cli.iter().cloned());
+        combined.extend(extra.enqueue_hooks.iter().cloned());
         combined
     }
 
@@ -1994,6 +2062,35 @@ impl AccessRuntime {
         }
         let extra = self.dynamic_write_protected.read().unwrap();
         extra.contains(path)
+    }
+
+    pub(crate) fn apply_hook_write_protection(&self, paths: Vec<PathBuf>) {
+        self.dynamic_write_protected.write().unwrap().enqueue_hooks = paths;
+    }
+
+    pub(crate) fn is_inside_writable_root(&self, path: &Path) -> bool {
+        let active = self.active.read().unwrap();
+        let Some(policy) = active.policy.as_ref() else {
+            return false;
+        };
+        let mut writable_roots: Vec<PathBuf> = Vec::new();
+        for (_, root) in policy
+            .roots_for(Operation::Write, &fixed_local_roots())
+            .unwrap_or_default()
+        {
+            if let Ok(canon) = std::fs::canonicalize(&root) {
+                writable_roots.push(canon);
+            }
+            writable_roots.push(root);
+        }
+        if writable_roots.is_empty() {
+            return false;
+        }
+        if protected_path(path, &writable_roots) {
+            return true;
+        }
+        std::fs::canonicalize(path)
+            .is_ok_and(|canonical| protected_path(&canonical, &writable_roots))
     }
 
     pub(crate) fn apply_cli_write_protection(&self, paths: Vec<PathBuf>) {
@@ -3995,6 +4092,7 @@ mod tests {
                     scopes: AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |secret| redaction = secret.into(),
@@ -4628,6 +4726,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["workspace/frontend".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -4781,6 +4880,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["orders".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -4804,6 +4904,7 @@ mod tests {
             command: None,
             timeout_sec: None,
             wait_ms: Some(0),
+            wait_for_approval: false,
             unsandboxed: false,
             reason: None,
         };
@@ -4830,6 +4931,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -4907,6 +5009,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -4937,6 +5040,7 @@ mod tests {
                 command: None,
                 timeout_sec: None,
                 wait_ms: Some(0),
+                wait_for_approval: false,
                 unsandboxed: false,
                 reason: None,
             },
@@ -4962,6 +5066,7 @@ mod tests {
                 command: None,
                 timeout_sec: None,
                 wait_ms: Some(0),
+                wait_for_approval: false,
                 unsandboxed: false,
                 reason: None,
             },
@@ -5092,6 +5197,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["work/allowed".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5110,6 +5216,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5193,6 +5300,7 @@ mod tests {
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5275,6 +5383,7 @@ mod tests {
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub_a".into()])),
                     agent_task_inbox_mode: super::agent_tokens::AgentTaskInboxMode::StrictApproval,
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5958,6 +6067,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["nas".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},

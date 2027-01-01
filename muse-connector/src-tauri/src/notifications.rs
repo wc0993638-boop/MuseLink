@@ -208,6 +208,7 @@ pub(crate) struct NotificationPayload {
     pub title: String,
     pub body: String,
     pub avatar: NotificationAvatar,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub long_duration: bool,
     pub action: NotificationAction,
 }
@@ -371,6 +372,48 @@ fn focus_main_window(app: &AppHandle) {
     {
         crate::tray::show_main(app);
     }
+}
+
+pub(crate) const SCHEDULE_NOTIFICATION_ID: i32 = 2005;
+pub(crate) fn send_schedule_alert(
+    app: &AppHandle,
+    alert: &crate::core::scheduled_grants::UpcomingAlert,
+) {
+    let title = crate::profile::msg(
+        "预约放行即将开始",
+        "Scheduled grant starting soon",
+        "予約許可がまもなく開始されます",
+        "예약 허용이 곧 시작됩니다",
+    );
+    let body = if alert.starts_in_sec >= 60 {
+        let mins = alert.starts_in_sec.div_ceil(60);
+        crate::profile::msgf(
+            "{} 将在约 {} 分钟后自动放行",
+            "Automatic approval for {} starts in about {} min",
+            "{} の自動許可は約 {} 分後に開始します",
+            "{} 자동 허용이 약 {}분 후 시작됩니다",
+            &[&alert.token_label, &mins],
+        )
+    } else {
+        crate::profile::msgf(
+            "{} 将在 {} 秒后自动放行",
+            "Automatic approval for {} starts in {} seconds",
+            "{} の自動許可は {} 秒後に開始します",
+            "{} 자동 허용이 {}초 후 시작됩니다",
+            &[&alert.token_label, &alert.starts_in_sec],
+        )
+    };
+    send(
+        app,
+        NotificationPayload {
+            id: SCHEDULE_NOTIFICATION_ID,
+            title,
+            body,
+            avatar: NotificationAvatar::MuseLink,
+            long_duration: false,
+            action: NotificationAction::FocusMain,
+        },
+    );
 }
 
 pub(crate) fn send(app: &AppHandle, payload: NotificationPayload) {
@@ -929,6 +972,13 @@ mod tests {
         };
 
         let make_task = |id: &str, status: AgentTaskStatus| TaskDetailView {
+            needs_attention: status.needs_attention(),
+            attention_reason: None,
+            space_default_worker: None,
+            effective_acceptance_mode: Default::default(),
+            effective_require_plan_review: false,
+            result_ack_required: false,
+            result_acked_at: None,
             target_worker: None,
             effective_target_worker: None,
             routing_override: None,
@@ -955,6 +1005,7 @@ mod tests {
             },
             messages: vec![],
             last_change_seq: 1,
+            active_review_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
             muse_result: None,
@@ -1011,8 +1062,14 @@ mod tests {
             approved_by: None,
             plan: None,
             clarifications: vec![],
+            assistant_advices: vec![],
             revisions: vec![],
             latest_result: None,
+            advice_eval_count: 0,
+            auto_continue_count: 0,
+            auto_continue_pending: false,
+            last_claim_drift_notices: vec![],
+            last_claim_stale_context_refs: vec![],
             terminal_reason: None,
             events: vec![],
             created_at: "2026-12-22T00:00:00Z".into(),
@@ -1039,6 +1096,7 @@ mod tests {
             recommended_index: None,
             asked_at: "2026-12-22T00:01:00Z".into(),
             answer: None,
+            selected_option_index: None,
             answered_by: None,
             answered_at: None,
         });

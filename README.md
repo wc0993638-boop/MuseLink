@@ -28,7 +28,7 @@
   <a href="https://github.com/Aenvo/MuseLink/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aenvo/MuseLink/total"></a>
 </p>
 
-![MuseLink 横幅：Muse, extended. Your account, untouched. 支持简体中文、English、日本語、한국어，Windows、macOS 与 Linux](assets/muselink-banner.jpg)
+![MuseLink 横幅：Muse, extended. Your account, untouched. 支持简体中文、English、日本語、한국어及 Español 文档，Windows、macOS 与 Linux](assets/muselink-banner.jpg)
 
 ![MuseLink 概览页，显示本机 Agent 协作计数、连接状态、连接入口和文件访问趋势](assets/readme/zh-cn/overview.png)
 
@@ -43,13 +43,13 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 
 ## 核心亮点
 
-- **本机 Agent 协作（Beta）**：Muse 通过本地受控待领箱与仅限本机回环的 MCP 把任务派给你电脑上已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等），支持按任务定向指定执行工具并防其他 Agent 误抢；桌面/IDE 里的 Agent 主动认领（或由本机 CLI 一键托管启动）并在隔离 Git Worktree 中执行；支持交互式 DAG 依赖画布与级联熔断、方案确认与追问互动、中途换 Agent 接手、最高 10 MiB 图片/文件双向交接；完成后以客观 Diff 与 Git 证据回交审查，反向交接在你批准前对 Muse 严格不可见；Worker 身份由本机客户端自报、未经验证，验收以独立采集的 Git 证据为准。
+- **本机 Agent 协作（Beta）**：Muse 通过本地受控待领箱与仅限本机回环的 MCP 把任务派给你电脑上已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor、WorkBuddy、CodeBuddy、DeepSeek Harness 等），支持按任务与按空间策略定向指定执行工具、空间「仅等待外部认领」任务池与防误抢；桌面/IDE 里的 Agent 主动认领（或由可选本机入队通知 Hook 唤醒，也可由本机 CLI 一键托管启动并在正常退出时经「核验中」握手防误闪）并在隔离 Git Worktree 中执行；内置只读预审令牌与新令牌默认人工确认锁、非否决结构化预审意见（`advise`）、子任务权限封顶、托管 CLI 最多 10 轮有界自动续跑、自动交接草稿与工作区/引用变更检测，以及空间级协作治理（默认工具、收件/工作区/强制先审方案、干净时自动验收 fail-closed 硬门禁）、批量验收、跨重启可恢复的 `pending-results` / `result-ack` 签收、交互式 DAG 依赖画布与级联熔断、方案确认与追问互动、中途换 Agent 接手和最高 10 MiB 图片/文件双向交接；未知本机 MCP 客户端默认本地隔离并可按需一键公开；完成后以客观 Diff 与 Git 证据回交审查，反向交接在你批准前对 Muse 严格不可见；Worker 身份由本机客户端自报、未经验证，验收以独立采集的 Git 证据为准。
 
 - **跨网远程直连，按暴露面选入口**：无需公网固定 IP 或端口映射，提供三种加密 HTTPS 入口——Tailscale Funnel（默认，公网可达，靠令牌鉴权）、Tailscale Serve（仅 Tailnet 内网，入口不出公网）与自有域名 Cloudflare 命名隧道（公网可达，靠令牌鉴权）。不想把入口暴露到公网，就选 Serve，入口只在自己的 Tailnet 里。两种 Tailscale 入口互不误开：Serve 模式不会接管已开启的公网 Funnel，Funnel 模式也不会把已有的 Serve 配置自动升成公网。
 - **多设备按名调度**：同时部署在家用台式机、办公笔记本、Mac 与 Linux 主机上；每台设备独立命名、独立连接器，在 Muse 中按设备名精准点名不串台，支持在线改名与回执同步。
 - **多 Muse 独立令牌与树形分权**：单台电脑可为多个 Muse 分别签发独立专用令牌（磁盘仅保存 SHA-256 哈希），按令牌独立限定操作开关与树形子目录范围，支持单令牌启停/轮换/撤销与 Muse 名称自动同步，日志与审批弹窗清晰标注来源与 Muse 备注。
-- **细粒度授权与高速传输**：支持指定文件夹或本机固定磁盘授权，默认保护凭证与敏感系统路径，经内核句柄校验防逃逸，支持快速索引搜索、大文件分片与原生二进制直传。
-- **沙箱命令、跨设备远程审批与带外零信任隔离（Windows / Linux / macOS）**：默认关闭；按需开启后可在写受限沙箱（Windows 独立工作区 SID，Linux 优先 `bubblewrap` 隔离并自动回退内核 Landlock LSM，macOS 内置 Seatbelt / `sandbox-exec`）内运行项目命令，并可开启完全带外隔离的跨设备独立审批台（`/approval`，默认 404），在手机或另一台电脑浏览器实时审批、设置独立高风险确认密码（PIN）、按需开启仅存内存的分档限时免审批，或 L1 一键紧急停用令牌——Muse 令牌与审批凭证严格单向隔离，即使 AI 遭遇 Prompt Injection 也无法自批或扩大授权目录。
+- **细粒度授权与高速传输**：支持指定文件夹或本机固定磁盘授权，默认保护凭证与敏感系统路径，经内核句柄校验防逃逸，支持快速索引搜索、大文件分片读取、`raw=1` 二进制直传以及对称的分块 `raw` 流式上传（单文件默认上限 `1 GiB`，支持 `offset` 断点续传、可选整文件 SHA-256 校验与句柄原子落盘）。
+- **沙箱命令、定时预约放行与跨设备远程审批（Windows / Linux / macOS）**：默认关闭；按需开启后可在写受限沙箱（Windows 独立工作区 SID，Linux 优先 `bubblewrap` 隔离并自动回退内核 Landlock LSM，macOS 内置 Seatbelt / `sandbox-exec`）内运行项目命令，并支持闹钟式定时预约放行（经系统凭据库保护的 HMAC 签名计划表，运行中窗口仅存内存、重启错窗不补放、激活前 5 分钟安静预警）；同时提供带外隔离的跨设备独立审批台（`/approval`，默认 404），可在手机或另一台电脑浏览器直接批准协作方案与验收交付、审批命令、设置独立 PIN、免 PIN 跳过/暂停预约或 L1 一键紧急停用令牌——Muse 令牌与审批凭证严格单向隔离，连接页另附 Tailscale 组网一键只读自查。
 - **原生四语体验（简体中文 · English · 日本語 · 한국어）**：桌面客户端、跨设备远程审批台、托盘与系统通知以及文档均原生支持四种语言；首次启动自动匹配系统语言（其他语言环境默认英文），也可随时在设置中切换，另有社区维护的西班牙语 README 文档。
 
 ## 界面预览
@@ -59,37 +59,37 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/collab-canvas.png"><img src="assets/readme/zh-cn/collab-canvas.png" alt="协作页交互式 DAG 依赖画布与右侧可调宽详情抽屉，展示任务依赖、Git Diff 审阅与反向交接"></a><br>
-      <sub>协作画布 · DAG 依赖、客观 Diff 与反向交接</sub>
+      <a href="assets/readme/zh-cn/collab-canvas.png"><img src="assets/readme/zh-cn/collab-canvas.png" alt="协作页交互式 DAG 依赖画布与右侧详情抽屉，展示任务依赖、轮次感知预审意见卡与客观 Git Diff 审阅"></a><br>
+      <sub>协作画布 · DAG 依赖、预审意见与客观 Diff</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/connect-agent.png"><img src="assets/readme/zh-cn/connect-agent.png" alt="连接 Agent 页，展示本机回环 MCP 开关、已接入 Agent 列表与一键配置"></a><br>
-      <sub>连接 Agent · 本机回环 MCP 与一键接入</sub>
+      <a href="assets/readme/zh-cn/connect-agent.png"><img src="assets/readme/zh-cn/connect-agent.png" alt="连接 Agent 页，展示本机回环 MCP 开关、已接入 Agent、按需公开与受控本机入队通知"></a><br>
+      <sub>连接 Agent · 本机 MCP、按需公开与入队通知</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/setup-guide.png"><img src="assets/readme/zh-cn/setup-guide.png" alt="连接页按暴露面选择连接入口与多 Muse 独立令牌管理"></a><br>
-      <sub>连接方式 · Tailnet 内网 Serve / 公网与多 Muse 令牌</sub>
+      <a href="assets/readme/zh-cn/setup-guide.png"><img src="assets/readme/zh-cn/setup-guide.png" alt="连接页按暴露面选择连接入口、Tailscale 组网一键只读自查与多 Muse 独立令牌管理"></a><br>
+      <sub>连接方式 · 暴露面选择、只读自查与多令牌</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/token-editor.png"><img src="assets/readme/zh-cn/token-editor.png" alt="编辑 Muse 令牌弹窗，展示受控操作开关、协作开关与树形文件夹勾选列表"></a><br>
-      <sub>权限细分 · 协作开关、操作与树形目录</sub>
+      <a href="assets/readme/zh-cn/token-editor.png"><img src="assets/readme/zh-cn/token-editor.png" alt="编辑 Muse 令牌弹窗，展示 2×3 权限开关网格、审批与验收任务联动确认锁及树形文件夹范围"></a><br>
+      <sub>权限细分 · 2×3 网格、确认锁与目录树</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/file-access.png"><img src="assets/readme/zh-cn/file-access.png" alt="权限页的目录授权、三平台命令沙箱与跨设备远程审批设置"></a><br>
-      <sub>权限与跨设备 · 沙箱、路由策略与独立 PIN</sub>
+      <a href="assets/readme/zh-cn/file-access.png"><img src="assets/readme/zh-cn/file-access.png" alt="权限页的项目目录授权、三平台写受限命令沙箱与定时预约放行规则列表"></a><br>
+      <sub>权限与预约 · 沙箱授权与定时预约规则</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/zh-cn/timed-grant-dialog.png"><img src="assets/readme/zh-cn/timed-grant-dialog.png" alt="分档限时免审批确认弹窗，展示多 Muse 令牌并发勾选、沙箱内免审批与完全放行档位、自定义天数与结构化风险提示"></a><br>
-      <sub>限时免审批 · 多 Muse 勾选与分档风控</sub>
+      <a href="assets/readme/zh-cn/timed-grant-dialog.png"><img src="assets/readme/zh-cn/timed-grant-dialog.png" alt="新建定时预约放行弹窗，展示快捷模板、多 Muse 沙箱勾选、沙箱/完全放行分档与起止时间窗口"></a><br>
+      <sub>定时预约放行 · 快捷模板与分档时间窗口</sub>
     </td>
   </tr>
 </table>
 
 ### 跨设备远程审批台（独立网页）
 
-无需在手机或另一台电脑上安装任何客户端，直接通过浏览器打开受控电脑的 `/approval` 地址并用 3 分钟一次性配对码绑定，即可远程审批协作任务、反向交接与受控命令、管理限时免审批或执行 L1 紧急停用（即使关闭远程命令执行也可独立开启）：
+无需在手机或另一台电脑上安装任何客户端，直接通过浏览器打开受控电脑的 `/approval` 地址并用 3 分钟一次性配对码绑定，即可远程审批协作任务、**直接批准方案与最终验收**、审批受控命令、**免 PIN 跳过/暂停定时预约**，或执行 L1 紧急停用（即使关闭远程命令执行也可独立开启）：
 
 <table>
   <tr>
@@ -98,25 +98,25 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
       <sub>配对登录页 · 3 分钟一次性配对码与带外隔离声明</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/zh-cn/web-approval-console.png"><img src="assets/readme/zh-cn/web-approval-console.png" alt="跨设备远程审批控制台，展示待审批任务与高风险命令、PIN 校验、限时免审批开关、L1 令牌紧急停用与分页记录"></a><br>
-      <sub>审批控制台 · 实时审批、PIN 锁、L1 紧急停用与分页记录</sub>
+      <a href="assets/readme/zh-cn/web-approval-console.png"><img src="assets/readme/zh-cn/web-approval-console.png" alt="跨设备远程审批控制台，展示待审方案与验收卡片、受控命令 PIN 校验、定时预约只读跳过与暂停、以及 L1 令牌紧急停用"></a><br>
+      <sub>审批控制台 · 方案验收、命令 PIN 与预约急停</sub>
     </td>
   </tr>
 </table>
 
-以上全部截图均来自 MuseLink `v0.7.0` 界面，所用设备名、目录、地址、令牌、任务与访问统计均为虚拟演示数据，不含任何真实环境信息。
+以上全部截图均来自 MuseLink `v0.8.0` 界面，所用设备名、目录、地址、令牌、任务与访问统计均为虚拟演示数据，不含任何真实环境信息。
 
 ## 功能概览
 
 | 能力 | 可以做什么 |
 | --- | --- |
-| 本机 Agent 协作（Beta） | 通过仅限 `127.0.0.1` 的本地 MCP 与受控待领箱，让 Muse 向本机 Claude Code、Codex、Antigravity、Cursor 等派发异步任务（支持按工具定向指派与防误抢）；内置多任务空间、交互式 DAG 依赖画布与级联熔断、受管 Git Worktree 隔离开发与客观 Diff 审阅、方案确认/追问回复、中途换 Agent 接手、≤10 MiB 图片/文件双向交接，以及本机 CLI 一键托管与合并冲突引导。 |
-| 远程安全直连 | 无需公网固定 IP 或端口转发，默认使用 Tailscale Funnel，同时支持 Tailscale Serve（仅 Tailnet 内网、不暴露公网）与 Cloudflare 命名隧道（自有域名），灵活适配 Muse 云电脑公网与同 Tailnet 内网加密访问。 |
+| 本机 Agent 协作（Beta） | 通过仅限 `127.0.0.1` 的本地 MCP 与受控待领箱，让 Muse 向本机 Claude Code、Codex、Antigravity、Cursor、WorkBuddy、CodeBuddy、DeepSeek Harness 等派发异步任务（支持按工具/按空间定向指派、空间仅认领池、受控本机入队通知 Hook 与防误抢）；内置只读预审意见（`advise`）、子任务权限封顶、多任务空间与空间级协作策略（含干净时自动验收与批量验收）、跨重启可恢复的结果签收、自动交接草稿与工作区/引用漂移检测、交互式 DAG 依赖画布与级联熔断、受管 Git Worktree 隔离开发与客观 Diff 审阅、方案确认/追问回复、中途换 Agent 接手、≤10 MiB 图片/文件双向交接，以及托管 CLI 有界自动续跑（含正常退出核验握手）与合并冲突引导。 |
+| 远程安全直连 | 无需公网固定 IP 或端口转发，默认使用 Tailscale Funnel，同时支持 Tailscale Serve（仅 Tailnet 内网、不暴露公网）与 Cloudflare 命名隧道（自有域名），并提供 Tailscale 组网一键只读自查弹窗，灵活适配 Muse 云电脑公网与同 Tailnet 内网加密访问。 |
 | 多设备协同 | 同时接入多台 Windows / Linux / macOS 电脑；每台设备拥有独立名称、连接器与专用令牌，在 Muse 中按设备名精准点名不串台，支持在线改名与回执自动同步。 |
 | 文件授权 | 选择指定文件夹及其子目录，或从本机固定磁盘中选择授权范围，默认保护凭证与敏感系统路径。 |
-| 远程文件工具 | 让 Muse 快速按文件名检索、列出目录、读取与写入文件及建目录，支持大文件分片读取与 `raw=1` 原生二进制直传。 |
-| 受控命令执行 | 默认关闭；按需开启后，让 Muse 远程在授权项目子目录内运行开发工具与受控 Shell（Windows 支持 PowerShell/cmd，Linux 支持 sh/bash，macOS 支持 zsh/bash/sh），运行于 Windows / Linux / macOS 写受限沙箱与三档审批体系下，并可选开启跨设备远程审批台与分档限时免审批。 |
-| 专用凭证 | 在「连接」为多个 Muse 分别创建独立专用令牌（仅落盘 SHA-256 哈希，明文一次性展示）、独立设定操作与目录子集、动态复制接入说明，支持单令牌启停/轮换/撤销与 Muse 名称自动同步，日志自动脱敏并标注调用来源。 |
+| 远程文件工具 | 让 Muse 快速按文件名检索、列出目录、读取与写入文件及建目录，支持大文件分片读取、`raw=1` 原生二进制直传读取，以及对称的分块 `raw` 流式上传（支持 `offset` 断点续传与可选的整文件 SHA-256 校验及原子落盘）。 |
+| 受控命令执行 | 默认关闭；按需开启后，让 Muse 远程在授权项目子目录内运行开发工具与受控 Shell（Windows 支持 PowerShell/cmd，Linux 支持 sh/bash，macOS 支持 zsh/bash/sh），运行于 Windows / Linux / macOS 写受限沙箱与三档审批体系下，支持闹钟式定时预约放行、分档限时免审批，以及可拍板协作方案/验收且支持预约免 PIN 跳过与暂停的跨设备远程审批台。 |
+| 专用凭证 | 在「连接」为多个 Muse 分别创建独立专用令牌（仅落盘 SHA-256 哈希，明文一次性展示）、独立设定操作与目录子集（支持只读协作模式与新令牌默认开启的人工审批确认锁）、动态复制接入说明，支持单令牌启停/轮换/撤销与 Muse 名称自动同步，日志自动脱敏并标注调用来源。 |
 | 桌面管理 | 默认按「全部类型」合并展示访问与运行日志，支持按时间、结果、类型（全部类型 / 文件操作 / 命令执行 / 审批记录 / 访问日志 / 运行日志）与关键词检索并默认折叠连续健康探测，在「设置 → 数据」查看占用、清除/导出（JSONL/CSV）日志与管理本机索引；支持后台静默检查更新、Windows / macOS / Linux 三端原生桌面新版本通知（设置可开关）、托盘菜单新版本直达入口与同步更新日志弹窗，支持开机静默自启、关闭时最小化到托盘、退出自动回收全部托管子进程，支持简体中文 / English / 日本語 / 한국어。 |
 
 ## 下载与安装
@@ -178,16 +178,17 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
   - **跨设备远程审批控制台与带外零信任隔离（`/approval`，默认关闭）**：可在 Windows / Linux / macOS「文件权限」按需开启（关闭时全部 `/approval/*` 返回 404）。其安全设计遵循「带外凭证隔离 + 最小权限」原则：
     - **双向凭证隔离**：`/approval/*` 强制拒绝任何携带 `Authorization` 头的请求，Muse 持有的 `mfa_` 专用令牌**绝对无法访问审批台、自批命令或开启免审批**；反之，审批端浏览器仅使用独立 `HttpOnly; SameSite=Strict`（HTTPS 下附加 `Secure`）会话 Cookie（`mas_`），无法调用任何 `/agent/v1/*` 文件或命令接口。
     - **防爆破、防 CSRF / XSS / 点击劫持**：通过本机生成的 3 分钟高熵一次性内存配对码绑定浏览器（用后即焚、带失败限流锁定）；全部写请求强制校验 `X-MuseLink-CSRF` 自定义头与 `Sec-Fetch-Site` / `Origin` 同源核对，并附加严格 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff` 与 `Cache-Control: no-store`；磁盘文件 `remote-approval.json` 仅存加盐哈希及 100,000 次迭代独立确认密码（PIN）哈希，纳入敏感路径保护（AI 不可读）并对审计日志中的 `mas_` 自动脱敏。
-    - **L1 只收不扩边界与推荐组合**：**官方推荐组合为「Tailscale Serve（仅 Tailnet 内网）+ 独立高风险确认密码（PIN）」**；若使用公网隧道（Funnel / Cloudflare），`/approval` 配对页公网可达，务必开启独立高风险确认密码（连接页与远程审批设置页也会主动提示）。远程审批台支持「远程优先 / 仅远程 / 双端提醒」路由（远程优先在主窗口隐藏时不抢本机焦点、无远程在线时回退本机弹窗；仅远程不回退本机弹窗）、高风险确认密码（批准高风险/非沙箱命令或远程开启完全放行时必验 PIN，拒绝与紧急停用免 PIN 秒生效）以及 L1 紧急停用单个 Muse 令牌，**严禁远程新增或扩大本机 `AccessPolicy` 授权目录**。
+    - **L1 只收不扩边界与推荐组合**：**官方推荐组合为「Tailscale Serve（仅 Tailnet 内网）+ 独立高风险确认密码（PIN）」**；若使用公网隧道（Funnel / Cloudflare），`/approval` 配对页公网可达，务必开启独立高风险确认密码（连接页与远程审批设置页也会主动提示）。远程审批台支持「远程优先 / 仅远程 / 双端提醒」路由（远程优先在主窗口隐藏时不抢本机焦点、无远程在线时回退本机弹窗；仅远程不回退本机弹窗）、高风险确认密码（若已配置 PIN，批准高风险/非沙箱命令或远程开启完全放行时均须验证 PIN，其中远程开启超过 24 小时的完全放行必须先在桌面配置并验证 PIN；拒绝与紧急停用始终免 PIN 秒生效）以及 L1 紧急停用单个 Muse 令牌，**严禁远程新增或扩大本机 `AccessPolicy` 授权目录**。
+    - **Tailscale 组网自查提醒（仅提示，不改系统设置）**：使用 Tailscale Serve 或 Funnel 时，Tailscale 默认允许同一账号下的设备互相访问本机共享服务。若本机未开启文件共享或远程桌面可放心使用；若开过，建议按需核对本机共享开关（Windows：`135/139/445` 文件共享、`3389` 远程桌面；macOS / Linux：`445` SMB、`22` SSH、`5900` 屏幕共享），或进阶在 Tailscale 管理台用 Access Controls（ACL）限制同网段设备互访（连接页提供可展开的自查清单与全程只读的「一键只读自查」弹窗，完全放行弹窗亦按通道提示风险；Cloudflare 命名隧道不涉及 Tailscale 组网）。
     - 「远程优先」在最后一个远程客户端断开后等待 6 秒。若仍未重连，本机会为尚未处理、未过期且未提醒过的审批补发一次提醒。「仅远程」不会补发。
-  - **限时免审批**只在打开弹窗时预选 Muse。刷新不会补选，改变对象、档位或时长后需要重新确认。可选 15、30、60 分钟或输入 1–24 的整数小时。多选时切换到完全放行，需重新选择一个 Muse。
-    - 沙箱内免审批支持多选，也可输入 1–7 的整数天数。超过 24 小时需等待 5 秒并再次输入天数，远程端还会校验已设置的 PIN。完全放行每次只能选择一个 Muse，最长 24 小时，超过 4 小时需再次输入小时数。
+  - **限时免审批与定时预约放行**：手动授权仅在打开弹窗时预选 Muse，刷新不会补选；沙箱内免审批支持多选与 1–7 天（超 24 小时需等待 5 秒并重输天数），完全放行全局单令牌互斥且最长 72 小时（超 4 小时确认小时数，超 24 小时等待并重输天数，远程端须先在桌面设置独立 PIN）。另可在桌面端配置一次性或长期重复的闹钟式预约放行规则（使用随机生成并经平台凭据保护存储的独立密钥做 HMAC-SHA256 防篡改签名——Windows DPAPI / macOS Keychain / Linux `secret-tool`，无 Keyring 时 Unix 回退至 `0700`/`0600` 私有密钥文件——并配单机防回滚锚点与确定性权限指纹；Tier 2 沙箱档支持 ≤24h 长期重复，Tier 3 完全放行档限单窗 ≤12h、真实时间滑动 24h 留白 ≥12h 与长期闲置自动暂停；运行中窗口仍严格仅存内存，重启落窗或暂停连接时不补放；`/approval` 支持查看、免 PIN 跳过/暂停/急停，以及在权限未变时恢复从远程单条暂停的规则（完全放行需已设 PIN；急停、桌面暂停与新建/编辑/删除仍限桌面端）。
+  - **受控本机入队通知（Hook）、空间仅认领池与未知 MCP 客户端按需公开**：任务空间支持设为「仅等待外部认领（不自动启动 CLI）」。可选开启仅限桌面端配置的入队通知（默认关闭），在已批准任务进入待认领队列时通过严格字面量回环 Webhook（`http://127.0.0.1:<port>` / `http://[::1]:<port>`，禁重定向与代理）或无 Shell 固定参数本机程序（先清空环境再按白名单传入必要变量，代理地址仅保留无认证信息的端点，提供独立写保护与进程树回收）仅发送脱敏元数据，高风险审批节点绝不触发。未识别的本机 MCP 客户端默认仅本地显示，需手动开启「向 Muse 公开」才会出现在云端能力列表中（30 分钟未活跃自动隐藏）。
     - 桌面和远程网页的「全选」只收回勾选时的授权。新增、续期、换档或过期后重新建立的授权及其任务不受影响。收回时默认勾选「同时中止运行中命令」（可按需取消），清除 4 小时项目会话授权可按需勾选。
     - 授权仅存于内存，双端显示倒计时。到期由单调时钟和系统时间共同判断并记录审计日志。重启、更新、暂停连接、关闭命令执行或停用相应令牌都会清除相关授权。
 - **紧急中止与审计清理**：关闭命令执行开关或暂停连接时会立即中止全部运行中命令与待审批请求并强杀进程树；停用、轮换或撤销单个 Muse 专用令牌时仅精准中止该令牌名下的作业与会话，不影响其他已接入的 Muse；保存并收紧文件权限时，也会立即终止失去授权项目的运行中命令（含子进程）并撤销其审批与会话（已写入内容不会回滚，其他仍获授权的项目继续运行）。审计与运行日志自动脱敏 `mfa_` 专用令牌并记录调用令牌来源，在「日志」页默认提供「全部类型」合并时间线并折叠连续成功健康探测，支持按 **Muse 来源**以及「文件操作」「命令执行」「审批记录」（含审批与限时授权过期记录）、「访问日志」与「运行日志」筛选并导出 CSV/JSONL；应用退出时通过 Windows JobObject 自动回收托管的 `Everything.exe`、`cloudflared` 与命令子进程。
 - **权限切换与旧版 `/api` 兼容**：首次保存文件授权时，Muse 默认可搜索、读取和写入所选范围。切换到指定文件夹时，只保留原授权范围覆盖的操作；从文件夹切换到磁盘时，需要确认对所选磁盘启用全部操作。早期 File Bridge 兼容接口（`/api/*`）默认关闭（全部 `/api/*` 返回 404 且不再自动生成旧版令牌，公网入口仅暴露 `/agent/v1`；纯旧版 File Bridge 存量用户升级后自动保持开启）；如需兼容可在「设置 → 兼容性」按需开关，旧接口仅限于已保存的指定文件夹或既有旧配置（不影响新版 Muse 整机授权），继续遵守旧版只读配置，且旧版 `/api/write` 须显式传入字符串 `content`（空文件请传 `"content": ""`）。
-- **连接与多 Muse 令牌管理**：单台电脑支持为多个 Muse 分别创建独立专用令牌（磁盘仅保存 SHA-256 哈希，明文仅在新建或单令牌轮换时一次性展示并支持隐私剪贴板复制；存量旧版 `agent-token` 升级后自动无感迁移），每个令牌可独立限定操作开关与目录子集、独立启停/轮换/撤销，并通过 `POST /agent/v1/client/identity` 自动同步 Muse 名称（本机仅编辑不可被 AI 篡改的备注，审批弹窗与审计日志同步展示）；已认证的 Muse 内置支持受控隔离的排障诊断日志接口 `GET /agent/v1/logs`（无需额外配置；绝不开放 `~/.muse-bridge` 原始日志文件，审计日志严格按当前 `token_id` 隔离并剔除 `/approval/*`、其他令牌与远程设备标识，运行日志仅返回白名单分类的脱敏隧道/索引/健康事件，单次限 30–50 条且 ≤ 32 KiB）。在 Linux 与 macOS 上，凭证目录（`0700`）与令牌文件（`0600`）仅允许当前用户访问。本机与入口探测使用独立的内存态短效探针凭证请求 `GET /agent/v1/health`（仅放行健康检查，不受授权目录数量影响）；已认证的 Muse 可通过只读接口 `GET /agent/v1/connection` 查询当前连接方式、暴露面（`tailnet` / `public`）、HTTPS 端口、`tailscale_cli_ready` / `cloudflare_configured` 就绪标记及远程审批/PIN 状态（绝不返回域名、隧道 ID 或本机路径），也可通过 `POST /agent/v1/connection/switch-request` 发起受控通道切换请求（严禁 AI 静默切换：一律返回 `202 Accepted` 并在电脑端弹出专用本机确认窗，用户确认后延迟 ~500ms 执行；Cloudflare 尚未在本机配置时返回 `409` 分步引导用户在本机「连接」页完成命名隧道向导，绝不经 AI 传递凭据；切回 Tailscale 时保留已配置的 Cloudflare 命名隧道参数）；临时断网或工具未就绪时会以最长 2 分钟的退避间隔持续尝试恢复，端口或映射冲突会暂停自动重试并在处理后可通过「立即重试」恢复。Cloudflare 命名隧道会通过本地 `/ready` 确认边缘连接就绪，并在「连接」页分别展示进程状态、边缘连接、本机验证时间与脱敏错误分类（原始工具输出不写入日志）。若 Muse 云电脑已加入与本机相同的 Tailscale 网络且不希望暴露公网，可在「连接」页切换为 **Tailscale Serve（仅 Tailnet 内网）**；否则请使用 Tailscale Funnel 或 Cloudflare 命名隧道。Tailscale Funnel 支持 `443`（默认）、`8443`、`10000` 端口，Tailscale Serve 支持自定义 HTTPS 端口（`1–65535`），方便与同机其他 Tailscale 服务共存（若所选端口已手动配置同目标 `tailscale serve`，Funnel 模式会拒绝自动升级为公网并提示切换；Serve 模式同样拒绝接管已开启公网 Funnel 的入口；已存在的同模式同目标手动映射会被借用，暂停或退出时仅停用本地 API 并保留手动或被外部修改的映射）。Cloudflare 命名隧道需要账户下的可用域名，切换提供方或端口导致连接地址变化时需更新 Muse 中的连接地址。
-- **文件大小限制、大文件读取与条件写入**：新版 `/agent/v1/read` 整文件 JSON 读取上限为 **10 MiB**，并在读取与 `/agent/v1/write` 写入响应中返回内容哈希 `edit_version`；编辑已有文件时可传入 `if_version`，同一 MuseLink 实例内并发冲突将返回 HTTP 412 提示先重读再合并（外部本机编辑器不参与此提交锁）。同时支持 `offset`/`limit` 分片读取（对文件总大小**无硬上限**，JSON 单片默认 2 MiB、上限 4 MiB，配合 `if_match` / `ETag` 防止中途变更）以及 `raw=1` 原始二进制直传（无 Base64 膨胀，单次上限 32 MiB，超过 4 MiB 推荐按 4 MiB 分片，兼顾速度与隧道稳定性）。单文件写入上限为 **10 MiB**，旧版 `/api/read` 保持 **2 MiB** 以兼容 v0.3 协议。
+- **连接与多 Muse 令牌管理**：单台电脑支持为多个 Muse 分别创建独立专用令牌（磁盘仅保存 SHA-256 哈希，明文仅在新建或单令牌轮换时一次性展示并支持隐私剪贴板复制；存量旧版 `agent-token` 升级后自动无感迁移），每个令牌可独立限定操作开关与目录子集、独立启停/轮换/撤销，并通过 `POST /agent/v1/client/identity` 自动同步 Muse 名称（本机仅编辑不可被 AI 篡改的备注，审批弹窗与审计日志同步展示）；已认证的 Muse 内置支持受控隔离的排障诊断日志接口 `GET /agent/v1/logs`（无需额外配置；绝不开放 `~/.muse-bridge` 原始日志文件，审计日志严格按当前 `token_id` 隔离并剔除 `/approval/*`、其他令牌与远程设备标识，运行日志仅返回白名单分类的脱敏隧道/索引/健康事件，单次限 30–50 条且 ≤ 32 KiB）。在 Linux 与 macOS 上，凭证目录（`0700`）与令牌文件（`0600`）仅允许当前用户访问。本机与入口探测使用独立的内存态短效探针凭证请求 `GET /agent/v1/health`（仅放行健康检查，不受授权目录数量影响）；已认证的 Muse 可通过只读接口 `GET /agent/v1/connection` 查询当前连接方式、暴露面（`tailnet` / `public`）、HTTPS 端口、`tailscale_cli_ready` / `cloudflare_configured` 就绪标记及远程审批/PIN 状态（绝不返回域名、隧道 ID 或本机路径），也可通过 `POST /agent/v1/connection/switch-request` 发起受控通道切换请求（严禁 AI 静默切换：一律返回 `202 Accepted` 并在电脑端弹出专用本机确认窗，用户确认后延迟 ~500ms 执行；Cloudflare 尚未在本机配置时返回 `409` 分步引导用户在本机「连接」页完成命名隧道向导，绝不经 AI 传递凭据；切回 Tailscale 时保留已配置的 Cloudflare 命名隧道参数）；临时断网或工具未就绪时会以最长 2 分钟的退避间隔持续尝试恢复，端口或映射冲突会暂停自动重试并在处理后可通过「立即重试」恢复。Cloudflare 命名隧道会通过本地 `/ready` 确认边缘连接就绪，并在「连接」页分别展示进程状态、边缘连接、本机验证时间与脱敏错误分类（原始工具输出不写入日志）。若 Muse 云电脑已加入与本机相同的 Tailscale 网络且不希望暴露公网，可在「连接」页切换为 **Tailscale Serve（仅 Tailnet 内网）**；否则请使用 Tailscale Funnel 或 Cloudflare 命名隧道。Tailscale Funnel 支持 `443`（默认）、`8443`、`10000` 端口，Tailscale Serve 支持自定义 HTTPS 端口（`1–65535`），方便与同机其他 Tailscale 服务共存（若所选端口已手动配置同目标 `tailscale serve`，Funnel 模式会拒绝自动升级为公网并提示切换；Serve 模式同样拒绝接管已开启公网 Funnel 的入口；已存在的同模式同目标手动映射会被借用，暂停或退出时仅停用本地 API 并保留手动或被外部修改的映射）。Cloudflare 命名隧道需要账户下的可用域名，切换提供方或端口导致连接地址变化时需更新 Muse 中的连接地址。首次引导与连接页新建的可写协作令牌默认要求人工审批。重新开启写入或协作权限后，若要让 Muse 自行审批和验收，须单独开启该能力。
+- **文件大小限制、大文件流式读写与条件写入**：新版 `/agent/v1/read` 整文件 JSON 读取上限为 **10 MiB**，并在读取与写入响应中返回内容哈希 `edit_version`；编辑已有文件时可传入 `if_version`，同一 MuseLink 实例内并发冲突将返回 HTTP 412 提示先重读再合并（外部本机编辑器不参与此提交锁）。读取侧同时支持 `offset`/`limit` 分片读取（对文件总大小**无硬上限**，JSON 单片默认 2 MiB、上限 4 MiB，配合 `if_match` / `ETag` 防止中途变更）以及 `raw=1` 原始二进制直传（无 Base64 膨胀，单次上限 32 MiB，超过 4 MiB 推荐按 4 MiB 分片，兼顾速度与隧道稳定性）。写入侧单次内联 JSON（`/agent/v1/write`）上限为 **10 MiB**；超过 10 MiB 的大文件或二进制安装包可通过分块 `raw` 流式上传会话（`/agent/v1/write/uploads`，默认单块上限 **16 MiB**、单文件上限 **1 GiB**、全局未提交暂存配额 **2 GiB**）以 `application/octet-stream` 逐块直传，支持按 `offset` 查询与断点续传，提交时经已验证目录句柄原子替换正式文件并返回整文件 SHA-256。仅在创建或提交时提供 `expected_sha256` 才会比对源文件摘要，不匹配时返回 HTTP 422 并中止会话。系统会在空闲超时、令牌/目录写权限收紧、暂停连接或更新退出时自动回收未提交临时文件。旧版 `/api/read` 保持 **2 MiB** 以兼容 v0.3 协议。
 
 ## 常见问题
 
@@ -205,7 +206,19 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 
 ### 只用本机 Agent 协作、不开启远程命令执行，也能用手机远程审批任务吗？
 
-可以。跨设备远程审批台（`/approval`）现已与「远程命令执行」开关解耦：你可以保持远程命令执行完全关闭，仅在「权限」中开启跨设备远程审批，通过手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接（详见 [权限与连接边界](#权限与连接边界)）。
+可以。跨设备远程审批台（`/approval`）现已与「远程命令执行」开关解耦：你可以保持远程命令执行完全关闭，仅在「权限」中开启跨设备远程审批，通过手机或其他电脑浏览器实时审批 Muse 协作任务、方案确认、最终验收与反向交接（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 可以让另一个 Muse 只做方案/代码预审提意见，但不替我批准任务或改文件吗？
+
+可以。在「连接」页为该 Muse 关闭「写入与建目录」并保留「Agent 任务协作」，它会自动进入零写权的只读预审模式，只能查看授权范围内的任务并调用 `advise` 提交结构化参考意见，不会修改任务状态或代你拍板。同时，新建的可写协作令牌默认关闭「审批与验收任务」，方案批准与最终验收默认仍由你在本机桌面端或手机 `/approval` 确认（详见 [权限与连接边界](#权限与连接边界)）。
+
+### 想在凌晨或固定时段挂机跑批处理队列，又不想长期开着免审批怎么办？
+
+可在「权限 → 定时预约放行」按起止时段创建闹钟式预约窗口。沙箱档支持单窗 ≤24 小时周期重复与多令牌并发；完全放行档额外受单窗 ≤12 小时、任意滑动 24 小时留白 ≥12 小时以及连续闲置自动暂停保护。运行中窗口严格仅存内存，重启或暂停期间落窗绝不补放，激活前 5 分钟会显示安静预警条，你也可以随时在手机 `/approval` 免 PIN 跳过下次、暂停或一键急停，权限未变时还可远程恢复从手机单条暂停的预约（完全放行档需已设 PIN、急停与桌面暂停需回桌面恢复，全程记入本机日志；详见 [权限与连接边界](#权限与连接边界)）。
+
+### 使用 Cursor、DeepSeek Harness、WorkBuddy 等外部 IDE/桌面 Agent 时，如何自动接单而不拉起内置 CLI？
+
+可将对应任务空间的执行策略设为「仅等待外部认领（不自动启动 CLI）」，并按需在「连接 Agent」页开启默认关闭、仅限桌面端配置的「本机入队通知（Hook）」。已批准的任务进入待认领队列时，MuseLink 会通过严格本机回环 Webhook（`http://127.0.0.1:<port>` / `http://[::1]:<port>`）或无 Shell 固定参数本机程序发送脱敏任务元数据，唤醒外部工具自行认领；高风险审批节点绝不自动触发（详见 [权限与连接边界](#权限与连接边界)）。
 
 ### 需要公网 IP 或者做端口映射吗？
 

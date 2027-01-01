@@ -1,6 +1,6 @@
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Clipboard, ExternalLink, RefreshCw, Save } from "lucide-react";
+import { AlertTriangle, CircleHelp, Clipboard, ExternalLink, RefreshCw, Save, ShieldCheck } from "lucide-react";
 import { CopyLabel } from "@/components/copy-label";
 import { toast } from "sonner";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
@@ -15,9 +15,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Notice, type Confirmation } from "@/components/feedback";
 import DeviceNameField from "@/components/device-name-field";
 import AgentConnection from "@/components/agent-connection";
+import TailscaleMeshAuditDialog from "@/components/tailscale-mesh-audit-dialog";
 import type { DeviceNameModel } from "@/lib/use-device-name";
 import { extractTailscaleAuthUrl, needsTailscaleAclHelp } from "@/lib/setup-progress";
-import { providerLabels, type BridgeModel, type ProviderKind, type ProviderSettings } from "@/lib/use-bridge";
+import { providerLabels, type BridgeModel, type MeshAuditReport, type ProviderKind, type ProviderSettings } from "@/lib/use-bridge";
 
 const tailscalePresetPorts = [443, 8443, 10000] as const;
 const isPresetPort = (port: number) => (tailscalePresetPorts as readonly number[]).includes(port);
@@ -93,6 +94,9 @@ export default function Connection({
   const [authorized, setAuthorized] = useState(false);
   const [routed, setRouted] = useState(false);
   const [refreshingTools, setRefreshingTools] = useState(false);
+  const [meshAuditOpen, setMeshAuditOpen] = useState(false);
+  const [meshAuditReport, setMeshAuditReport] = useState<MeshAuditReport | null>(null);
+  const [auditingMesh, setAuditingMesh] = useState(false);
   const [renameCopied, setRenameCopied] = useState(false);
   const renameCopyTimer = useRef<number | null>(null);
   useEffect(() => () => {
@@ -129,6 +133,24 @@ export default function Connection({
       if (usesTailscale && !development) await bridge.checkTailscalePreflight(true);
     } finally {
       setRefreshingTools(false);
+    }
+  };
+  const runMeshAudit = async () => {
+    setAuditingMesh(true);
+    try {
+      const result = await run<MeshAuditReport>(
+        t("正在执行组网只读自查"),
+        "run_tailscale_mesh_audit",
+        undefined,
+        undefined,
+        true,
+      );
+      if (result.ok) {
+        setMeshAuditReport(result.data);
+        setMeshAuditOpen(true);
+      }
+    } finally {
+      setAuditingMesh(false);
     }
   };
   const errors = validate(t, draft);
@@ -169,6 +191,12 @@ export default function Connection({
   const draftDisplayPort = typeof draft.https_port === "number" && draft.https_port >= 1 && draft.https_port <= 65535
     ? draft.https_port
     : 443;
+
+  const meshHoverTip = s.platform === "windows"
+    ? t("Windows 收紧方式：① 在「设置 → 网络和 Internet → 高级网络设置 → 高级共享设置」（Win10 见控制面板）关闭不需要的文件共享（135/139/445），在「系统 → 远程桌面」关闭不需要的远程桌面（3389）并核对 Windows 防火墙；② 进阶可在 Tailscale Access Controls（Grants / ACL）收紧互访，使用 Serve 时需保留 HTTPS :{0}。", draftDisplayPort)
+    : s.platform === "macos"
+      ? t("macOS 收紧方式：① 在「系统设置 → 通用 → 共享」确认文件共享（445）、远程登录（22）与屏幕共享（5900）按需保持关闭（默认关闭），并开启「网络 → 防火墙」；② 进阶可在 Tailscale Access Controls（Grants / ACL）收紧互访，使用 Serve 时需保留 HTTPS :{0}（勿开启 Shields Up）。", draftDisplayPort)
+      : t("Linux 收紧方式：① 停用不需要的 SSH（22）、Samba（445）或 VNC/RDP（5900/3389），或用 ufw / firewalld / nftables 限制 tailscale0 入站端口（不影响 Serve）；② 进阶可在 Tailscale Access Controls（Grants / ACL）收紧互访，使用 Serve 时需保留 HTTPS :{0}。", draftDisplayPort);
 
   const publicRemoteWithoutPin =
     !development
@@ -658,6 +686,47 @@ export default function Connection({
                 })}
             </li>
           </ul>
+          <div
+            data-slot="tailscale-mesh-notice"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/80 bg-muted/25 px-3.5 py-2.5"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2 text-caption text-muted-foreground">
+              <ShieldCheck className="size-4 shrink-0 text-foreground/75" />
+              <p className="min-w-0 flex-1 leading-5">
+                <span>
+                  {draft.kind === "tailscale_serve"
+                    ? t("同网设备默认可互访本机共享服务，建议按需核对文件共享或远程桌面端口。")
+                    : t("Funnel 公网可达且同网设备可互访，建议开启远程审批密码并核对本机共享端口。")}
+                </span>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      data-slot="tailscale-mesh-help"
+                      aria-label={t("查看当前系统的收紧指引")}
+                      className="ml-1 inline-flex cursor-pointer align-middle text-muted-foreground transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                    >
+                      <CircleHelp className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent className="max-w-80 leading-5">
+                    {meshHoverTip}
+                  </TooltipContent>
+                </Tooltip>
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 shrink-0 px-3 text-xs"
+              disabled={!!busy || auditingMesh}
+              onClick={() => void runMeshAudit()}
+            >
+              <ShieldCheck data-icon="inline-start" className="size-3.5" />
+              {auditingMesh ? t("正在自查…") : t("只读自查")}
+            </Button>
+          </div>
         </CardContent>
       </Card>
     ) : null}
@@ -685,5 +754,20 @@ export default function Connection({
         confirm={confirm}
       />
     ) : null}
+
+    <TailscaleMeshAuditDialog
+      open={meshAuditOpen}
+      onOpenChange={setMeshAuditOpen}
+      report={meshAuditReport}
+      running={auditingMesh}
+      onRerun={() => void runMeshAudit()}
+      onOpenTool={(tool) =>
+        void run(
+          tool === "tailscale_acls" ? t("正在打开 Tailscale ACL 设置") : t("正在打开系统设置"),
+          "open_tool_setup",
+          { tool },
+        )
+      }
+    />
   </div>;
 }

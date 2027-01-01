@@ -298,6 +298,65 @@ async fn set_muselink_code_control_enabled(
 ) -> Result<(), String> {
     state.set_muselink_code_control_enabled(enabled).await
 }
+async fn set_health_poll_interval(
+    interval_sec: Option<u64>,
+    state: tauri::State<'_, Services>,
+) -> Result<u64, String> {
+    let ctrl = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctrl.set_health_poll_interval(interval_sec))
+        .await
+        .map_err(|_| {
+            profile::msg(
+                "无法更新检查间隔",
+                "Could not update the check interval",
+                "チェック間隔を更新できませんでした",
+                "점검 간격을 변경할 수 없습니다",
+            )
+        })?
+}
+
+#[tauri::command]
+async fn set_custom_mcp_worker_exposed(
+    slug: String,
+    exposed: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<String>, String> {
+    let ctrl = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctrl.set_custom_mcp_worker_exposed(slug, exposed))
+        .await
+        .map_err(|_| {
+            profile::msg(
+                "无法更新客户端公开设置",
+                "Could not update client sharing",
+                "クライアントの公開設定を更新できませんでした",
+                "클라이언트 공개 설정을 변경할 수 없습니다",
+            )
+        })?
+}
+
+#[tauri::command]
+async fn run_tailscale_mesh_audit(
+    state: tauri::State<'_, Services>,
+) -> Result<crate::tunnel::MeshAuditReport, String> {
+    Ok(state.run_tailscale_mesh_audit().await)
+}
+
+#[tauri::command]
+async fn save_enqueue_hooks_config(
+    config: core::enqueue_hooks::EnqueueHooksConfig,
+    state: tauri::State<'_, Services>,
+) -> Result<core::enqueue_hooks::EnqueueHooksSnapshot, String> {
+    state.inner().save_enqueue_hooks_config(config).await
+}
+
+#[tauri::command]
+async fn test_enqueue_hook(
+    rule_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::enqueue_hooks::EnqueueHookRunView, String> {
+    state.inner().test_enqueue_hook(rule_id).await
+}
+
 #[tauri::command]
 async fn set_agent_tasks_enabled(
     enabled: bool,
@@ -584,15 +643,44 @@ async fn stop_agent_task_cli_run(
 async fn create_task_space(
     name: String,
     description: Option<String>,
+    governance: Option<core::agent_tasks::SpaceGovernanceInput>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskSpace, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.create_task_space(&name, description.as_deref())
+        controller.create_task_space(&name, description.as_deref(), governance)
     })
     .await
     .map_err(|_| "failed to create task space".to_owned())?
 }
+#[tauri::command]
+async fn set_task_space_policy(
+    space_id: String,
+    policy: Option<core::agent_tasks::SpacePolicy>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_task_space_policy(&space_id, policy)
+    })
+    .await
+    .map_err(|_| "failed to set task space policy".to_owned())?
+}
+
+#[tauri::command]
+async fn batch_accept_agent_tasks(
+    items: Vec<core::agent_tasks::BatchAcceptItem>,
+    note: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::BatchAcceptOutcome, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.batch_accept_agent_tasks(&items, note.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to accept tasks".to_owned())?
+}
+
 #[tauri::command]
 async fn rename_task_space(
     space_id: String,
@@ -612,11 +700,21 @@ async fn update_task_space(
     space_id: String,
     name: Option<String>,
     description: Option<String>,
+    governance: Option<core::agent_tasks::SpaceGovernanceInput>,
+    policy: Option<core::agent_tasks::SpacePolicy>,
+    update_policy: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskSpace, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.update_task_space(&space_id, name.as_deref(), description.as_deref())
+        controller.update_task_space(
+            &space_id,
+            name.as_deref(),
+            description.as_deref(),
+            governance,
+            policy,
+            update_policy.unwrap_or(false),
+        )
     })
     .await
     .map_err(|_| "failed to update task space".to_owned())?
@@ -847,6 +945,44 @@ fn set_remote_approval_pin(pin: String, state: tauri::State<'_, Services>) -> Re
 #[tauri::command]
 fn clear_remote_approval_pin(state: tauri::State<'_, Services>) -> Result<(), String> {
     state.clear_remote_approval_pin()
+}
+#[tauri::command]
+async fn upsert_scheduled_grant(
+    input: core::scheduled_grants::ScheduledGrantDraft,
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
+    state.upsert_scheduled_grant(input).await
+}
+#[tauri::command]
+async fn set_scheduled_grant_status(
+    rule_id: String,
+    enabled: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
+    state.set_scheduled_grant_status(rule_id, enabled).await
+}
+#[tauri::command]
+async fn skip_next_scheduled_grant(
+    rule_id: String,
+    expected_start_at_ms: Option<i64>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
+    state
+        .skip_next_scheduled_grant(rule_id, expected_start_at_ms)
+        .await
+}
+#[tauri::command]
+async fn delete_scheduled_grant(
+    rule_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    state.delete_scheduled_grant(rule_id).await
+}
+#[tauri::command]
+async fn reset_tampered_scheduled_grants(
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantsSnapshot, String> {
+    state.reset_tampered_scheduled_grants().await
 }
 #[tauri::command]
 async fn grant_timed_auto_approve(
@@ -1147,6 +1283,12 @@ async fn pick_executable(
                 "Choose Antigravity (agy) CLI executable",
                 "Antigravity（agy）CLI 実行ファイルを選択",
                 "Antigravity(agy) CLI 실행 파일 선택",
+            ),
+            Some("enqueue_hook") => language.text(
+                "选择入队通知本地程序",
+                "Choose local program for queue notifications",
+                "キュー通知用のローカルプログラムを選択",
+                "대기열 알림용 로컬 프로그램 선택",
             ),
             _ => language.text(
                 "选择外部搜索可执行文件",
@@ -2127,6 +2269,34 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
             #[cfg(not(target_os = "macos"))]
             unreachable!()
         }
+        "os_sharing_settings" => {
+            if cfg!(windows) {
+                "ms-settings:network-advancedsettings"
+            } else if cfg!(target_os = "macos") {
+                "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+            } else {
+                return Err(profile::msg(
+                    "当前系统暂不支持直接打开共享设置，请使用下方排查命令检查",
+                    "Opening sharing settings directly is not supported on this OS; use the commands below to inspect",
+                    "この OS では共有設定を直接開けません。下のコマンドで確認してください",
+                    "이 OS에서는 공유 설정을 직접 열 수 없습니다. 아래 명령으로 확인하세요",
+                ));
+            }
+        }
+        "os_remote_desktop_settings" => {
+            if cfg!(windows) {
+                "ms-settings:remotedesktop"
+            } else if cfg!(target_os = "macos") {
+                "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+            } else {
+                return Err(profile::msg(
+                    "当前系统暂不支持直接打开远程桌面设置，请使用下方排查命令检查",
+                    "Opening remote desktop settings directly is not supported on this OS; use the commands below to inspect",
+                    "この OS ではリモートデスクトップ設定を直接開けません。下のコマンドで確認してください",
+                    "이 OS에서는 원격 데스크톱 설정을 직접 열 수 없습니다. 아래 명령으로 확인하세요",
+                ));
+            }
+        }
         _ => {
             return Err(profile::msg(
                 "未知帮助入口",
@@ -3091,6 +3261,10 @@ pub fn run() {
         })
         .setup(move |app| {
             notifications::init(&startup.profile);
+            let handle = app.handle().clone();
+            startup.schedules().attach_alert(Box::new(move |alert| {
+                notifications::send_schedule_alert(&handle, alert);
+            }));
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
             let last_notified_task_id: Arc<std::sync::Mutex<Option<String>>> =
@@ -3107,7 +3281,11 @@ pub fn run() {
                     let notif_id = performed.notification().map(|n| n.id());
                     if matches!(
                         notif_id,
-                        Some(APPROVAL_NOTIFICATION_ID | SWITCH_NOTIFICATION_ID)
+                        Some(
+                            APPROVAL_NOTIFICATION_ID
+                                | SWITCH_NOTIFICATION_ID
+                                | notifications::SCHEDULE_NOTIFICATION_ID
+                        )
                     ) {
                         notifications::dispatch_action(
                             &handle,
@@ -3485,6 +3663,11 @@ pub fn run() {
             recheck_sandbox,
             set_exec_enabled,
             set_muselink_code_control_enabled,
+            set_health_poll_interval,
+            set_custom_mcp_worker_exposed,
+            run_tailscale_mesh_audit,
+            save_enqueue_hooks_config,
+            test_enqueue_hook,
             set_agent_tasks_enabled,
             set_agent_task_workspace_mode,
             set_agent_task_inbox_mode,
@@ -3512,6 +3695,8 @@ pub fn run() {
             run_agent_task_with_cli,
             stop_agent_task_cli_run,
             create_task_space,
+            set_task_space_policy,
+            batch_accept_agent_tasks,
             rename_task_space,
             update_task_space,
             get_agent_task_diff,
@@ -3538,6 +3723,11 @@ pub fn run() {
             revoke_all_remote_approval_devices,
             set_remote_approval_pin,
             clear_remote_approval_pin,
+            upsert_scheduled_grant,
+            set_scheduled_grant_status,
+            skip_next_scheduled_grant,
+            delete_scheduled_grant,
+            reset_tampered_scheduled_grants,
             grant_timed_auto_approve,
             grant_timed_auto_approve_batch,
             revoke_timed_auto_approve,

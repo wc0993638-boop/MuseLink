@@ -21,6 +21,7 @@ use super::exec_policy::{
     evaluate_in_workspace, is_direct_control_like, validate_request,
 };
 use super::sandbox::{self, SandboxBackend};
+use super::scheduled_grants::ScheduledGrantRuntime;
 use super::token;
 
 const MAX_PENDING_APPROVALS: usize = 24;
@@ -31,14 +32,14 @@ const JOB_RETENTION: Duration = Duration::from_secs(15 * 60);
 pub(crate) const APPROVAL_TTL_LOCAL_SECS: u64 = 180;
 pub(crate) const APPROVAL_TTL_REMOTE_SECS: u64 = 180;
 pub(crate) const MIN_TIMED_GRANT_SECS: u64 = 60;
-pub(crate) const MAX_TIMED_GRANT_FULL_SECS: u64 = 24 * 60 * 60;
+pub(crate) const MAX_TIMED_GRANT_FULL_SECS: u64 = 3 * 24 * 60 * 60;
 pub(crate) const MAX_TIMED_GRANT_SANDBOX_SECS: u64 = 7 * 24 * 60 * 60;
 pub(crate) const TIMED_GRANT_LONG_SANDBOX_THRESHOLD_SECS: u64 = 24 * 60 * 60;
 const TIMED_GRANT_EXPIRY_POLL_SLICE: Duration = Duration::from_secs(30);
 const SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const EXPIRED_SESSION_RETENTION: Duration = Duration::from_secs(30 * 60);
 const MAX_RECENT_EXPIRED_SESSIONS: usize = 16;
-const MAX_STREAM_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_STREAM_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_STATUS_WAIT_MS: u64 = 25_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,59 @@ pub(crate) enum TimedRevokeTarget<'a> {
     All,
 }
 
+const ALL_LANGUAGES: [crate::profile::Language; 4] = [
+    crate::profile::Language::Chinese,
+    crate::profile::Language::English,
+    crate::profile::Language::Japanese,
+    crate::profile::Language::Korean,
+];
+
+fn full_single_token_error_in(lang: crate::profile::Language) -> &'static str {
+    lang.text(
+        "完全放行仅支持逐个 Muse 令牌单独开启",
+        "Full auto-approve can only be enabled for one Muse token at a time",
+        "完全自動承認は Muse トークンごとに 1 つずつ有効にする必要があります",
+        "전체 자동 승인은 Muse 토큰마다 하나씩만 활성화할 수 있습니다",
+    )
+}
+
+fn full_other_token_active_error_in(lang: crate::profile::Language) -> &'static str {
+    lang.text(
+        "已有其他 Muse 开启了完全放行，请先撤销后再开启",
+        "Another Muse already has an active Full grant. Revoke it first.",
+        "別の Muse で完全自動承認が有効です。先に取り消してください",
+        "다른 Muse에 전체 허용이 이미 활성화되어 있습니다. 먼저 회수하세요",
+    )
+}
+
+pub(crate) fn full_single_token_error() -> String {
+    full_single_token_error_in(crate::profile::current_language()).to_owned()
+}
+
+pub(crate) fn full_other_token_active_error() -> String {
+    full_other_token_active_error_in(crate::profile::current_language()).to_owned()
+}
+
+pub(crate) fn is_full_single_token_error(msg: &str) -> bool {
+    ALL_LANGUAGES
+        .iter()
+        .any(|&lang| full_single_token_error_in(lang) == msg)
+}
+
+pub(crate) fn is_full_other_token_active_error(msg: &str) -> bool {
+    ALL_LANGUAGES
+        .iter()
+        .any(|&lang| full_other_token_active_error_in(lang) == msg)
+}
+
+#[cfg(test)]
+pub(crate) fn full_grant_error_variants_for_test() -> ([&'static str; 4], [&'static str; 4]) {
+    (
+        ALL_LANGUAGES.map(full_single_token_error_in),
+        ALL_LANGUAGES.map(full_other_token_active_error_in),
+    )
+}
+
 impl TimedGrantTier {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -108,6 +162,10 @@ impl TimedGrantTier {
     pub(crate) fn valid_duration(self, seconds: u64) -> bool {
         // 0 = 永久授权（Frances 2026-12-17 要求，两个档位都可永久，直到手动收回）
         seconds == 0 || (MIN_TIMED_GRANT_SECS..=self.max_duration_secs()).contains(&seconds)
+    }
+
+    pub(crate) fn requires_configured_pin(self, duration_sec: u64) -> bool {
+        self == Self::Full && duration_sec > 24 * 60 * 60
     }
 
     pub(crate) fn requires_remote_pin(self, duration_sec: u64) -> bool {
@@ -184,6 +242,10 @@ pub struct ExecJobView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<ExecApprovalHint>,
 }
 
@@ -230,6 +292,8 @@ pub struct RunningJobView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TimedGrantView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_rule_id: Option<String>,
     pub grant_id: String,
     pub token_id: String,
     pub token_label: String,
@@ -360,6 +424,13 @@ impl JobRecord {
             ExecJobStatus::Running => Some(1_500),
             _ => None,
         };
+        let (poll_url, next_action) = match self.status {
+            ExecJobStatus::AwaitingApproval | ExecJobStatus::Running => (
+                Some(format!("/agent/v1/exec/{}?wait_ms=20000", self.id)),
+                Some("poll_until_terminal"),
+            ),
+            _ => (None, None),
+        };
         let sandbox_hint = detect_sandbox_subprocess_hint(
             self.sandboxed,
             self.status,
@@ -380,6 +451,8 @@ impl JobRecord {
             error: self.error.clone(),
             sandbox_hint,
             retry_after_ms,
+            poll_url,
+            next_action,
             approval,
         }
     }
@@ -396,6 +469,9 @@ struct SessionEntry {
 }
 
 struct TimedGrantEntry {
+    schedule_rule_id: Option<String>,
+    executed_job_count: u64,
+    scheduled_start_ms: i64,
     grant_id: String,
     token_id: String,
     token_label: String,
@@ -435,6 +511,9 @@ impl TimedGrantEntry {
 }
 
 struct ExpiredTimedGrantAudit {
+    schedule_rule_id: Option<String>,
+    executed_job_count: u64,
+    scheduled_start_ms: i64,
     grant_id: String,
     token_id: String,
     token_label: String,
@@ -606,6 +685,9 @@ impl State {
             if let Some(entry) = self.timed_grants.remove(&key) {
                 changed = true;
                 expired_timed_grants.push(ExpiredTimedGrantAudit {
+                    schedule_rule_id: entry.schedule_rule_id,
+                    executed_job_count: entry.executed_job_count,
+                    scheduled_start_ms: entry.scheduled_start_ms,
                     grant_id: entry.grant_id,
                     token_id: entry.token_id,
                     token_label: entry.token_label,
@@ -700,6 +782,10 @@ struct CapabilityState {
 }
 
 pub(crate) struct ExecRuntime {
+    schedules: OnceLock<Weak<ScheduledGrantRuntime>>,
+    // Serialize desktop PIN changes with the mandatory check for extended
+    // remote Full grants. Never take this gate from inside the job state lock.
+    pub(crate) remote_pin_gate: Mutex<()>,
     pub(crate) run_id: String,
     access: Arc<AccessRuntime>,
     home: PathBuf,
@@ -811,7 +897,9 @@ impl ExecRuntime {
         // 保留用户已保存的开启偏好：沙箱不可用时 effective_enabled 严格返回 false（fail-closed），
         // 待重新检测或重启沙箱可用后按原设置平滑恢复，不中断用户体验。
         Arc::new(Self {
+            schedules: OnceLock::new(),
             run_id: token::generate(),
+            remote_pin_gate: Mutex::new(()),
             access,
             home: home.to_path_buf(),
             temp_root: home.join("exec-tmp"),
@@ -832,6 +920,154 @@ impl ExecRuntime {
             events_tx,
             expiry_watcher: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn attach_schedules(&self, rt: Weak<ScheduledGrantRuntime>) {
+        let _ = self.schedules.set(rt);
+    }
+
+    pub(crate) fn scheduled_grants(&self) -> Option<Arc<ScheduledGrantRuntime>> {
+        self.schedules.get().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn schedule_scope(&self, id: &str) -> Option<String> {
+        self.access.exec_scope_fingerprint(id)
+    }
+
+    pub(crate) fn schedule_label(&self, id: &str) -> String {
+        self.access
+            .principal_by_id(id)
+            .map(|p| p.display_label())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn schedule_audit(&self, summary: &str, warning: bool) {
+        self.audit_exec(
+            "system",
+            "/internal/scheduled-grants",
+            "",
+            "",
+            summary,
+            if warning { 409 } else { 200 },
+            None,
+            None,
+            Some(if warning { "warning" } else { "scheduler" }),
+        );
+    }
+
+    fn window_finished(&self, entry: &TimedGrantEntry) {
+        if let Some(id) = &entry.schedule_rule_id
+            && let Some(rt) = self.scheduled_grants()
+        {
+            rt.on_window_finished(
+                id.clone(),
+                entry.executed_job_count,
+                entry.scheduled_start_ms,
+            );
+        }
+    }
+
+    pub(crate) fn prune_scheduled(&self, instant: Instant, wall: i64) {
+        let outcome = {
+            let mut state = self.state.lock().unwrap();
+            if !state
+                .timed_grants
+                .values()
+                .any(|g| g.schedule_rule_id.is_some())
+            {
+                return;
+            }
+            state.prune_at(instant, wall.max(0) as u64)
+        };
+        self.finish_prune(outcome);
+    }
+
+    pub(crate) fn revoke_scheduled(self: &Arc<Self>, rule: Option<&str>, abort: bool) {
+        let ids = self
+            .state
+            .lock()
+            .unwrap()
+            .timed_grants
+            .values()
+            .filter(|g| {
+                g.schedule_rule_id
+                    .as_deref()
+                    .is_some_and(|id| rule.is_none_or(|target| target == id))
+            })
+            .map(|g| g.grant_id.clone())
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            self.revoke_timed_grants(
+                TimedRevokeTarget::Selected(&ids),
+                abort,
+                false,
+                ApprovalActor::LocalDesktop,
+            );
+        }
+    }
+
+    pub(crate) fn activate_scheduled_grant(
+        self: &Arc<Self>,
+        rule_id: &str,
+        token_id: &str,
+        tier: TimedGrantTier,
+        duration_sec: u64,
+        expected: &str,
+        start_ms: i64,
+    ) -> Result<(), &'static str> {
+        let rt = self.scheduled_grants().ok_or("offline")?;
+        let guard = self.access.legacy_requests.read().unwrap();
+        if self.schedule_scope(token_id).as_deref() != Some(expected) {
+            return Err("scope_changed");
+        }
+        let token_label = self.schedule_label(token_id);
+        let grant_id = format!("tmg_{}", &token::generate()[..16]);
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let wall = now_epoch_ms();
+        let end = start_ms as u64 + duration_sec * 1000;
+        let outcome = state.prune_at(now, wall);
+        let result = if !self.is_enabled() || !rt.allows(start_ms) {
+            Err("offline")
+        } else if wall < start_ms as u64 || wall >= end || wall - start_ms as u64 > 60000 {
+            Err("late")
+        } else if state.timed_grants.contains_key(token_id)
+            || (tier == TimedGrantTier::Full
+                && state
+                    .timed_grants
+                    .values()
+                    .any(|g| g.tier == TimedGrantTier::Full))
+        {
+            Err("active_grant_conflict")
+        } else {
+            state.timed_grants.insert(
+                token_id.to_owned(),
+                TimedGrantEntry {
+                    grant_id,
+                    token_id: token_id.to_owned(),
+                    token_label,
+                    scope_fingerprint: expected.to_owned(),
+                    tier,
+                    duration_sec,
+                    created_at: now_iso(),
+                    expires_at: now + Duration::from_millis(end - wall),
+                    expires_at_ms: end,
+                    granted_by: format!("scheduled:{rule_id}"),
+                    schedule_rule_id: Some(rule_id.to_owned()),
+                    executed_job_count: 0,
+                    scheduled_start_ms: start_ms,
+                },
+            );
+            Ok(())
+        };
+        drop(state);
+        drop(guard);
+        self.finish_prune(outcome);
+        if result.is_ok() {
+            self.schedule_expiry();
+            self.notify(ApprovalEvent::Updated);
+        }
+        result
     }
 
     fn clear_expiry_watcher(&self) {
@@ -1080,6 +1316,9 @@ impl ExecRuntime {
             prev
         };
         if backend != previous {
+            if let Some(rt) = self.scheduled_grants() {
+                rt.exec_changed();
+            }
             if backend == SandboxBackend::Unsupported {
                 self.abort_all("sandbox unavailable");
             } else {
@@ -1131,6 +1370,9 @@ impl ExecRuntime {
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.capability.write().unwrap().preferred_enabled = enabled;
+        if let Some(rt) = self.scheduled_grants() {
+            rt.exec_changed();
+        }
         if enabled {
             self.bump_external_event();
         } else {
@@ -1211,6 +1453,11 @@ impl ExecRuntime {
 
     fn record_expired_timed_grant_audits(&self, expired: Vec<ExpiredTimedGrantAudit>) {
         for item in expired {
+            if let Some(id) = item.schedule_rule_id
+                && let Some(rt) = self.scheduled_grants()
+            {
+                rt.on_window_finished(id, item.executed_job_count, item.scheduled_start_ms);
+            }
             self.audit_exec(
                 "system",
                 "/internal/timed-grant-expired",
@@ -1422,6 +1669,7 @@ impl ExecRuntime {
             .timed_grants
             .values()
             .map(|g| TimedGrantView {
+                schedule_rule_id: g.schedule_rule_id.clone(),
                 grant_id: g.grant_id.clone(),
                 token_id: g.token_id.clone(),
                 token_label: self
@@ -1484,10 +1732,10 @@ impl ExecRuntime {
                     "샌드박스 시간 제한 자동 승인 기간은 1분에서 7일 사이여야 합니다",
                 ),
                 TimedGrantTier::Full => crate::profile::msg(
-                    "完全放行时长须在 1 分钟至 24 小时之间",
-                    "Full auto-approve duration must be between 1 minute and 24 hours",
-                    "完全自動承認の期間は 1 分〜24 時間の範囲で指定してください",
-                    "전체 자동 승인 기간은 1분에서 24시간 사이여야 합니다",
+                    "完全放行时长须在 1 分钟至 72 小时（3 天）之间",
+                    "Full auto-approve duration must be between 1 minute and 72 hours (3 days)",
+                    "完全自動承認の期間は 1 分〜72 時間（3 日間）の範囲で指定してください",
+                    "전체 자동 승인 기간은 1분에서 72시간(3일) 사이여야 합니다",
                 ),
             });
         }
@@ -1508,12 +1756,7 @@ impl ExecRuntime {
             ));
         }
         if tier == TimedGrantTier::Full && unique_ids.len() > 1 {
-            return Err(crate::profile::msg(
-                "完全放行仅支持逐个 Muse 令牌单独开启",
-                "Full auto-approve can only be enabled for one Muse token at a time",
-                "完全自動承認は Muse トークンごとに 1 つずつ有効にする必要があります",
-                "전체 자동 승인은 Muse 토큰마다 하나씩만 활성화할 수 있습니다",
-            ));
+            return Err(full_single_token_error());
         }
         // Keep token rotations, updates, and permission changes outside the check/commit window.
         let access_guard = self.access.legacy_requests.read().unwrap();
@@ -1561,6 +1804,19 @@ impl ExecRuntime {
                 self.finish_prune(outcome);
                 return Err(ERR_GRANT_CHANGED.into());
             }
+            // Check after pruning and under the insertion lock. Concurrent
+            // single-token requests must not create two active Full grants.
+            if tier == TimedGrantTier::Full
+                && state
+                    .timed_grants
+                    .values()
+                    .any(|g| g.tier == TimedGrantTier::Full && g.token_id != unique_ids[0])
+            {
+                drop(state);
+                drop(access_guard);
+                self.finish_prune(outcome);
+                return Err(full_other_token_active_error());
+            }
             let created_at = now_iso();
             let expires_at = now + delta;
             let expires_at_ms = if duration_sec == 0 {
@@ -1607,26 +1863,27 @@ impl ExecRuntime {
                     .values()
                     .filter(|s| s.token_id == principal.token_id)
                     .count();
-                let old_grant_id = state
-                    .timed_grants
-                    .insert(
-                        principal.token_id.clone(),
-                        TimedGrantEntry {
-                            grant_id: grant_id.clone(),
-                            token_id: principal.token_id.clone(),
-                            token_label: token_label.clone(),
-                            scope_fingerprint: scope_fingerprint.clone(),
-                            tier,
-                            duration_sec,
-                            created_at: created_at.clone(),
-                            expires_at,
-                            expires_at_ms,
-                            granted_by: granted_by.clone(),
-                        },
-                    )
-                    .map(|old| old.grant_id);
+                let old_grant_id = state.timed_grants.insert(
+                    principal.token_id.clone(),
+                    TimedGrantEntry {
+                        schedule_rule_id: None,
+                        executed_job_count: 0,
+                        scheduled_start_ms: 0,
+                        grant_id: grant_id.clone(),
+                        token_id: principal.token_id.clone(),
+                        token_label: token_label.clone(),
+                        scope_fingerprint: scope_fingerprint.clone(),
+                        tier,
+                        duration_sec,
+                        created_at: created_at.clone(),
+                        expires_at,
+                        expires_at_ms,
+                        granted_by: granted_by.clone(),
+                    },
+                );
                 replacements.push(old_grant_id);
                 views.push(TimedGrantView {
+                    schedule_rule_id: None,
                     grant_id,
                     token_id: principal.token_id.clone(),
                     token_label,
@@ -1648,7 +1905,10 @@ impl ExecRuntime {
         self.record_expired_audits(outcome.expired_approvals);
         self.record_expired_timed_grant_audits(outcome.expired_timed_grants);
         for (view, replaced) in views.iter().zip(replacements) {
-            let summary = match replaced {
+            let summary = match replaced.map(|old| {
+                self.window_finished(&old);
+                old.grant_id
+            }) {
                 Some(old_id) => format!(
                     "timed_grant_enabled ({}, {}s, grant={}, replaced_grant={old_id})",
                     tier.as_str(),
@@ -1769,6 +2029,7 @@ impl ExecRuntime {
         self.record_expired_timed_grant_audits(outcome.expired_timed_grants);
         let actor_label = actor.audit_label();
         for entry in &removed {
+            self.window_finished(entry);
             let token_aborted = per_token_aborted.get(&entry.token_id).copied().unwrap_or(0);
             let token_sessions = per_token_sessions
                 .get(&entry.token_id)
@@ -1945,25 +2206,76 @@ impl ExecRuntime {
             authorized_workspace_for(&self.access, &principal, root, cwd)
                 .is_ok_and(|(path, _)| normalize_workspace_key(&path) == key)
         };
+        // Access writers hold legacy_requests exclusively. Snapshot identities
+        // before filesystem validation and only revoke the observed instances.
+        let (sessions, grants, jobs) = {
+            let state = self.state.lock().unwrap();
+            let sessions = state
+                .sessions
+                .iter()
+                .map(|(key, v)| (key.clone(), v.root.clone(), v.cwd.clone(), v.expires_at))
+                .collect::<Vec<_>>();
+            let grants = state
+                .timed_grants
+                .values()
+                .map(|g| {
+                    (
+                        g.token_id.clone(),
+                        g.grant_id.clone(),
+                        g.scope_fingerprint.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let jobs = state
+                .jobs
+                .values()
+                .filter(|j| !j.status.is_terminal())
+                .map(|j| {
+                    (
+                        j.id.clone(),
+                        j.token_id.clone(),
+                        j.root.clone(),
+                        j.cwd_rel.clone(),
+                        j.workspace_key.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (sessions, grants, jobs)
+        };
+        let invalid_sessions = sessions
+            .into_iter()
+            .filter(|((tid, key), root, cwd, _)| !valid(tid, root, cwd, key))
+            .collect::<Vec<_>>();
+        let invalid_grants = grants
+            .into_iter()
+            .filter(|(tid, _, fp)| self.access.exec_scope_fingerprint(tid).as_ref() != Some(fp))
+            .collect::<Vec<_>>();
+        let invalid_jobs = jobs
+            .into_iter()
+            .filter(|(_, tid, root, cwd, key)| !valid(tid, root, cwd, key))
+            .map(|j| j.0)
+            .collect::<HashSet<_>>();
         let mut state = self.state.lock().unwrap();
         let had_approvals = !state.approvals.is_empty();
         let count = state.sessions.len();
-        state
-            .sessions
-            .retain(|(token_id, key), session| valid(token_id, &session.root, &session.cwd, key));
+        for (key, _, _, expiry) in invalid_sessions {
+            if state
+                .sessions
+                .get(&key)
+                .is_some_and(|s| s.expires_at == expiry)
+            {
+                state.sessions.remove(&key);
+            }
+        }
         let sessions_changed = count != state.sessions.len();
-        let invalid_grant_ids: Vec<String> = state
-            .timed_grants
-            .iter()
-            .filter(|(token_id, entry)| {
-                self.access.exec_scope_fingerprint(token_id).as_deref()
-                    != Some(entry.scope_fingerprint.as_str())
-            })
-            .map(|(token_id, _)| token_id.clone())
-            .collect();
         let mut revoked_grants = Vec::new();
-        for tid in invalid_grant_ids {
-            if let Some(entry) = state.timed_grants.remove(&tid) {
+        for (tid, id, _) in invalid_grants {
+            if state
+                .timed_grants
+                .get(&tid)
+                .is_some_and(|g| g.grant_id == id)
+                && let Some(entry) = state.timed_grants.remove(&tid)
+            {
                 revoked_grants.push(entry);
             }
         }
@@ -1975,7 +2287,7 @@ impl ExecRuntime {
             .values_mut()
             .filter(|job| !job.status.is_terminal())
         {
-            if valid(&job.token_id, &job.root, &job.cwd_rel, &job.workspace_key) {
+            if !invalid_jobs.contains(&job.id) {
                 continue;
             }
             job.cancel_flag.store(true, Ordering::Release);
@@ -2017,6 +2329,7 @@ impl ExecRuntime {
         }
         let local_actor = ApprovalActor::LocalDesktop.audit_label();
         for entry in revoked_grants {
+            self.window_finished(&entry);
             self.audit_exec(
                 "system",
                 "/internal/timed-grant",
@@ -2059,7 +2372,8 @@ impl ExecRuntime {
             .retain(|(_, s)| s.token_id != token_id);
         let sessions_changed = state.sessions.len() != sessions_before
             || state.recent_expired_sessions.len() != expired_sessions_before;
-        let grants_changed = state.timed_grants.remove(token_id).is_some();
+        let removed = state.timed_grants.remove(token_id);
+        let grants_changed = removed.is_some();
         state.approvals.retain(|_, a| a.token_id != token_id);
         let now = Instant::now();
         let mut aborted_any = false;
@@ -2083,6 +2397,9 @@ impl ExecRuntime {
         let drained = had_approvals && state.approvals.is_empty();
         let has_remaining_grants = !state.timed_grants.is_empty();
         drop(state);
+        if let Some(entry) = removed {
+            self.window_finished(&entry);
+        }
         if !has_remaining_grants {
             self.clear_expiry_watcher();
         }
@@ -2099,7 +2416,7 @@ impl ExecRuntime {
         state.approvals.clear();
         state.sessions.clear();
         state.recent_expired_sessions.clear();
-        state.timed_grants.clear();
+        let removed = std::mem::take(&mut state.timed_grants);
         let now = Instant::now();
         for job in state.jobs.values_mut() {
             if !job.status.is_terminal() {
@@ -2116,6 +2433,9 @@ impl ExecRuntime {
             }
         }
         drop(state);
+        for entry in removed.values() {
+            self.window_finished(entry);
+        }
         self.clear_expiry_watcher();
         if had_approvals {
             self.notify(ApprovalEvent::Drained);
@@ -2261,6 +2581,50 @@ impl ExecRuntime {
 
         let (approval_source, auto_actor) = match auto_decision {
             AutoDecision::NeedsApproval => {
+                if let Some(existing_view) = state.approvals.values().find_map(|pending| {
+                    if pending.token_id == principal.token_id
+                        && pending.workspace_key == workspace_key
+                        && pending.expires_at > now
+                        && pending.validated.root == validated.root
+                        && pending.validated.cwd_rel == validated.cwd_rel
+                        && pending.validated.mode == validated.mode
+                        && pending.validated.program == validated.program
+                        && pending.validated.args == validated.args
+                        && pending.validated.command == validated.command
+                        && pending.validated.unsandboxed == validated.unsandboxed
+                        && pending.validated.timeout_sec == validated.timeout_sec
+                    {
+                        state
+                            .jobs
+                            .get(&pending.view.job_id)
+                            .filter(|job| {
+                                job.status == ExecJobStatus::AwaitingApproval
+                                    && job.approval_deadline().is_some_and(|exp| exp > now)
+                            })
+                            .map(JobRecord::view)
+                    } else {
+                        None
+                    }
+                }) {
+                    let audit_root = validated.root.clone();
+                    let audit_cwd = validated.cwd_rel.clone();
+                    drop(state);
+                    self.audit_exec(
+                        client,
+                        "/agent/v1/exec",
+                        &audit_root,
+                        &audit_cwd,
+                        &format!(
+                            "awaiting_approval_dedup ({}): {}",
+                            existing_view.job_id, verdict.display_command
+                        ),
+                        202,
+                        Some(&principal.token_id),
+                        Some(&token_label),
+                        None,
+                    );
+                    return Ok((202, existing_view));
+                }
                 let approval_id = format!("apr_{}", &token::generate()[..20]);
                 let ttl = self.approval_ttl();
                 let expires_at = now + ttl;
@@ -2414,6 +2778,11 @@ impl ExecRuntime {
             expired_at: None,
             updated_at: ts,
         });
+        if auto_actor.is_some()
+            && let Some(grant) = state.timed_grants.get_mut(&principal.token_id)
+        {
+            grant.executed_job_count = grant.executed_job_count.saturating_add(1);
+        }
         let has_timed_grant = !state.timed_grants.is_empty();
         drop(state);
         self.spawn_worker(
@@ -2464,6 +2833,8 @@ impl ExecRuntime {
                         .then(|| "job finished and was evicted from retention buffer".into()),
                     sandbox_hint: None,
                     retry_after_ms: None,
+                    poll_url: None,
+                    next_action: None,
                     approval: None,
                 }
             });
@@ -3375,10 +3746,22 @@ mod tests {
             for invalid in [0, 59, 8 * 86400, u64::MAX] {
                 assert!(!tier.valid_duration(invalid));
             }
-            for valid in [60, 900, 1800, 3600, 5400, 4 * 3600, 24 * 3600] {
+            for valid in [
+                60,
+                900,
+                1800,
+                3600,
+                5400,
+                4 * 3600,
+                24 * 3600,
+                24 * 3600 + 1,
+                36 * 3600,
+                48 * 3600,
+                72 * 3600,
+            ] {
                 assert!(tier.valid_duration(valid));
             }
-            for secs in [24 * 3600 + 1, 36 * 3600, 2 * 86400, 7 * 86400] {
+            for secs in [72 * 3600 + 1, 4 * 86400, 7 * 86400] {
                 assert_eq!(tier.valid_duration(secs), tier == TimedGrantTier::Sandbox);
             }
         }
@@ -3402,6 +3785,154 @@ mod tests {
         exec.set_muselink_code_control_enabled(false);
         assert!(!exec.muselink_code_control_enabled());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn v075_full_requires_pin_and_rejects_multiple_tokens_at_72h() {
+        for duration in [0, 60, 86400, 2 * 86400, 3 * 86400, u64::MAX] {
+            assert!(TimedGrantTier::Full.requires_remote_pin(duration));
+        }
+        let home = std::env::temp_dir().join(format!("muse-full-{}", token::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (access, err) = AccessRuntime::open(&RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        assert!(err.is_none());
+        let exec = ExecRuntime::new(&home, true, access);
+        let intent = GrantExpectation {
+            run_id: exec.run_id.clone(),
+            targets: Default::default(),
+        };
+        let err = exec
+            .grant_timed_auto_approve_batch(
+                &["one".into(), "two".into()],
+                TimedGrantTier::Full,
+                72 * 3600,
+                ApprovalActor::LocalDesktop,
+                &intent,
+            )
+            .unwrap_err();
+        assert_eq!(err, full_single_token_error());
+        assert!(exec.active_timed_grants().is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn v075_concurrent_full_grants_exclude_other_tokens_but_allow_renewal() {
+        use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let home = std::env::temp_dir().join(format!("muse-exclusive-{}", token::generate()));
+        let root = home.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let (access, err) = AccessRuntime::open(&RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        assert!(err.is_none());
+        access
+            .save_and_reconcile(
+                AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), root)].into(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                },
+                true,
+                || {},
+            )
+            .unwrap();
+        let ids = ["A", "B"].map(|label| {
+            access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: label.into(),
+                        scopes: AgentTokenScopes {
+                            read: true,
+                            write: true,
+                            search: true,
+                            exec: true,
+                            agent_tasks: false,
+                        },
+                        ..Default::default()
+                    },
+                    true,
+                    |_| {},
+                )
+                .unwrap()
+                .token
+                .id
+        });
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        let grant = |id: &String, tier: TimedGrantTier, grant_id: Option<String>| {
+            let token = access
+                .agent_token_views(true)
+                .into_iter()
+                .find(|v| v.id == *id)
+                .unwrap();
+            let expected = GrantExpectation {
+                run_id: exec.run_id.clone(),
+                targets: [(
+                    id.clone(),
+                    ExpectedGrant {
+                        grant_version: token.grant_version,
+                        grant_id,
+                    },
+                )]
+                .into(),
+            };
+            exec.grant_timed_auto_approve_batch(
+                std::slice::from_ref(id),
+                tier,
+                72 * 3600,
+                ApprovalActor::LocalDesktop,
+                &expected,
+            )
+        };
+        let start = std::sync::Barrier::new(2);
+        let outcomes = std::thread::scope(|s| {
+            let handles = ids.each_ref().map(|id| {
+                s.spawn(|| {
+                    start.wait();
+                    grant(id, TimedGrantTier::Full, None)
+                })
+            });
+            handles.map(|h| h.join().unwrap())
+        });
+        let winner = usize::from(outcomes[0].is_err());
+        let other = 1 - winner;
+        let first = &outcomes[winner].as_ref().unwrap()[0];
+        assert_eq!(
+            outcomes[other].as_ref().unwrap_err(),
+            &full_other_token_active_error()
+        );
+        assert_eq!(exec.active_timed_grants().len(), 1);
+        let renewal = grant(
+            &ids[winner],
+            TimedGrantTier::Full,
+            Some(first.grant_id.clone()),
+        )
+        .unwrap();
+        assert_ne!(first.grant_id, renewal[0].grant_id);
+        let sandbox = grant(&ids[other], TimedGrantTier::Sandbox, None).unwrap();
+        assert_eq!(exec.active_timed_grants().len(), 2);
+        let promote = || {
+            grant(
+                &ids[other],
+                TimedGrantTier::Full,
+                Some(sandbox[0].grant_id.clone()),
+            )
+        };
+        assert_eq!(promote().unwrap_err(), full_other_token_active_error());
+        exec.expire_timed_for_test(&ids[winner]);
+        assert_eq!(promote().unwrap()[0].tier, TimedGrantTier::Full);
+        assert_eq!(exec.active_timed_grants().len(), 1);
+        drop(exec);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -3493,6 +4024,7 @@ mod tests {
                         args: Vec::new(),
                         timeout_sec: None,
                         wait_ms: None,
+                        wait_for_approval: false,
                         unsandboxed: false,
                         reason: None,
                     })
@@ -3684,6 +4216,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -3765,6 +4298,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -3791,6 +4325,7 @@ mod tests {
                     args: Vec::new(),
                     timeout_sec: None,
                     wait_ms: Some(0),
+                    wait_for_approval: false,
                     unsandboxed: false,
                     reason: None,
                 },
@@ -3888,6 +4423,7 @@ mod tests {
                 exec: true,
                 agent_tasks: false,
             },
+            ..Default::default()
         };
         let shell_mode = if cfg!(windows) {
             ExecMode::Cmd
@@ -3907,6 +4443,7 @@ mod tests {
                     args: Vec::new(),
                     timeout_sec: None,
                     wait_ms: Some(0),
+                    wait_for_approval: false,
                     unsandboxed: false,
                     reason: None,
                 },
@@ -4068,5 +4605,148 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn awaiting_approval_dedup_reuses_identical_pending_per_token_only() {
+        let home = std::env::temp_dir().join(format!(
+            "muse-exec-dedup-{}",
+            crate::core::token::generate()
+        ));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let mut policy = crate::core::access::AccessPolicy {
+            mode: crate::core::access::ScopeMode::Folders,
+            search: crate::core::access::GrantScope::Folders,
+            read: crate::core::access::GrantScope::Folders,
+            write: crate::core::access::GrantScope::Folders,
+            ..Default::default()
+        };
+        policy.roots.insert("work".into(), work);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        let create_principal = |note: &str| {
+            let created = access
+                .create_agent_token(
+                    crate::core::agent_tokens::AgentTokenDraft {
+                        note: note.into(),
+                        scopes: crate::core::agent_tokens::AgentTokenScopes {
+                            read: true,
+                            write: true,
+                            search: true,
+                            exec: true,
+                            agent_tasks: false,
+                        },
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
+                    },
+                    true,
+                    |_| {},
+                )
+                .unwrap();
+            access.principal_by_id(&created.token.id).unwrap()
+        };
+        let shell_mode = if cfg!(windows) {
+            ExecMode::Cmd
+        } else {
+            ExecMode::Sh
+        };
+        let tok_a = create_principal("tok_a");
+        let tok_b = create_principal("tok_b");
+        let req = |cmd: &str, timeout: Option<u64>| ExecRequest {
+            root: "work".into(),
+            cwd: None,
+            mode: shell_mode,
+            command: Some(cmd.into()),
+            timeout_sec: timeout,
+            ..Default::default()
+        };
+
+        let (code1, view1) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_eq!(code1, 202);
+        assert_eq!(view1.status, ExecJobStatus::AwaitingApproval);
+        assert_eq!(
+            view1.poll_url.as_deref(),
+            Some(format!("/agent/v1/exec/{}?wait_ms=20000", view1.job_id).as_str())
+        );
+        assert_eq!(view1.next_action, Some("poll_until_terminal"));
+        let apr1 = view1.approval.as_ref().unwrap().id.clone();
+
+        // Identical resubmission by the same token reuses the pending job & approval without creating a second prompt.
+        let (code2, view2) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_eq!(code2, 202);
+        assert_eq!(view2.job_id, view1.job_id);
+        assert_eq!(view2.approval.as_ref().unwrap().id, apr1);
+        assert_eq!(exec.pending_approvals().len(), 1);
+
+        // Different timeout or command does not deduplicate.
+        let (_, view_diff) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", Some(120)),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_ne!(view_diff.job_id, view1.job_id);
+        assert_eq!(exec.pending_approvals().len(), 2);
+
+        // Another token submitting the exact same command gets its own isolated approval.
+        let (_, view_b) = exec
+            .submit(
+                &tok_b,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_ne!(view_b.job_id, view1.job_id);
+        assert_eq!(exec.pending_approvals().len(), 3);
+
+        // Once denied (terminal), poll_url/next_action are omitted and resubmitting creates a fresh job.
+        assert!(
+            exec.resolve_approval_by(&apr1, ApprovalDecision::Deny, ApprovalActor::LocalDesktop)
+                .unwrap()
+        );
+        let denied = exec.get_job_for(&tok_a.token_id, &view1.job_id).unwrap();
+        assert_eq!(denied.status, ExecJobStatus::Denied);
+        assert!(denied.poll_url.is_none());
+        assert!(denied.next_action.is_none());
+
+        let (_, view_after_deny) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_ne!(view_after_deny.job_id, view1.job_id);
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }
