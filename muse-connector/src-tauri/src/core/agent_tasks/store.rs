@@ -12,8 +12,8 @@ use super::super::access::reject_reparse_ancestors;
 use super::super::audit::now_iso;
 use super::super::{handle, path_guard, token};
 use super::model::{
-    DEFAULT_SPACE_ID, GitBaseline, HandoffFileEntry, TaskDiskUsage, TaskEvent, TaskPlan,
-    TaskRecord, TaskResult, TaskSpace,
+    DEFAULT_SPACE_ID, GitBaseline, HandoffFileEntry, TaskDirection, TaskDiskUsage, TaskEvent,
+    TaskPlan, TaskRecord, TaskResult, TaskSpace,
 };
 
 const SPACES_FILE: &str = "spaces.json";
@@ -323,11 +323,17 @@ impl TaskStore {
             spaces.insert(
                 0,
                 TaskSpace {
+                    policy: None,
                     space_id: DEFAULT_SPACE_ID.to_owned(),
                     name: "Default".to_owned(),
                     description: None,
                     default_root: None,
                     default_cwd_rel: None,
+                    default_out_of_scope: Vec::new(),
+                    default_max_handoffs: None,
+                    default_max_revisions: None,
+                    default_timeout_sec: None,
+                    guardrails: Vec::new(),
                     archived: false,
                     created_at: now.clone(),
                     updated_at: now,
@@ -361,7 +367,46 @@ impl TaskStore {
             }
         }
 
-        let idempotency = self.load_idempotency();
+        for record in tasks.values_mut() {
+            if record.last_decision_seq == 0 && record.needs_attention() {
+                record.last_decision_seq = record.last_change_seq.max(1);
+            }
+        }
+
+        let mut idempotency = self.load_idempotency();
+        let mut repaired = false;
+        let mut ordered_records: Vec<&TaskRecord> = tasks.values().collect();
+        ordered_records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        for record in ordered_records {
+            if idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                break;
+            }
+            let raw_key = record.spec.idempotency_key.trim();
+            if raw_key.is_empty() {
+                continue;
+            }
+            let index_key = if record.direction == TaskDirection::AgentToMuse {
+                if !raw_key.starts_with("handoff:") {
+                    continue;
+                }
+                raw_key.to_owned()
+            } else {
+                format!("{}:{raw_key}", record.token_id)
+            };
+            if !idempotency.contains_key(&index_key) {
+                idempotency.insert(
+                    index_key,
+                    IdempotencyEntry {
+                        task_id: record.task_id.clone(),
+                        created_at: record.created_at.clone(),
+                    },
+                );
+                repaired = true;
+            }
+        }
+        if repaired {
+            let _ = self.save_idempotency(&idempotency);
+        }
         (spaces, tasks, baselines, idempotency)
     }
 

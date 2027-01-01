@@ -1,6 +1,6 @@
 //! Agent 任务总线核心数据模型：多任务空间、任务节点、抗带偏契约与外部 Worker 预留结构。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::core::cli_runner::{TargetWorker, parse_target_worker};
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub const QUEUED_UNCLAIMED_ALERT_SECS: i64 = 180;
 pub const DEFAULT_SPACE_ID: &str = "default";
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_GOAL_CHARS: usize = 1000;
@@ -17,6 +18,7 @@ pub const MAX_CRITERION_CHARS: usize = 300;
 pub const MAX_OUT_OF_SCOPE_ITEMS: usize = 8;
 pub const MAX_SCOPE_PATHS: usize = 32;
 pub const MAX_CONTEXT_REFS: usize = 24;
+pub const MAX_CONTEXT_REF_HASH_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PATH_ITEM_CHARS: usize = 260;
 pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
@@ -29,16 +31,114 @@ pub const MAX_TIMEOUT_SEC: u64 = 7200;
 pub const DEFAULT_MAX_REVISIONS: u32 = 3;
 pub const MAX_ALLOWED_REVISIONS: u32 = 5;
 pub const DEFAULT_MAX_HANDOFFS: u32 = 4;
+pub const MAX_ALLOWED_HANDOFFS: u32 = 10;
+pub const MAX_SPACE_GUARDRAILS: usize = 8;
+pub const MAX_SPACE_GUARDRAIL_CHARS: usize = 120;
+pub const MAX_SUBTASK_DEPTH: usize = 3;
+pub const MAX_ACTIVE_SUBTASKS_PER_PARENT: usize = 4;
+pub const MAX_ASSISTANT_ADVICES: usize = 8;
+pub const MAX_ADVICE_SUMMARY_CHARS: usize = 2000;
+pub const MAX_ADVICE_OPTIONS: usize = 4;
+pub const MAX_AUTO_CONTINUES: u32 = 10;
+pub const MAX_ADVICE_EVALS: u32 = 6;
 pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const MAX_SIDE_EFFECTS: usize = 12;
 pub const MAX_UNVERIFIED_ITEMS: usize = 8;
 pub const MAX_CONTEXT_POINTERS: usize = 8;
+pub const CLAIM_UPSTREAM_SUMMARY_MAX_BYTES: usize = 1536;
+pub const CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES: usize = 8192;
+pub const CLAIM_MESSAGES_CAP: usize = 8;
+pub const CLAIM_ANSWERED_CLARIFICATIONS_CAP: usize = 3;
+pub const CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES: usize = 2048;
+pub const MCP_SECTION_EVENTS_CAP: usize = 200;
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 8;
 pub const DEFAULT_MAX_INBOX_HANDOFFS: usize = 32;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceMode {
+    User,
+    #[default]
+    Muse,
+    AutoWhenClean,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpacePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_mode: Option<crate::core::agent_tokens::AgentTaskInboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker: Option<TargetWorker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_mode: Option<AcceptanceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_plan_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_auto_cli: Option<bool>,
+}
+
+impl SpacePolicy {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EffectivePolicy {
+    pub inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode,
+    pub workspace_mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker: Option<TargetWorker>,
+    pub acceptance_mode: AcceptanceMode,
+    pub force_plan_review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_auto_cli: bool,
+}
+
+impl EffectivePolicy {
+    pub fn resolve(
+        global_inbox: crate::core::agent_tokens::AgentTaskInboxMode,
+        global_workspace: WorkspaceMode,
+        space: Option<&SpacePolicy>,
+    ) -> Self {
+        let policy = space.cloned().unwrap_or_default();
+        Self {
+            inbox_mode: policy.inbox_mode.unwrap_or(global_inbox),
+            workspace_mode: policy.workspace_mode.unwrap_or(global_workspace),
+            default_worker: policy.default_worker,
+            acceptance_mode: policy.acceptance_mode.unwrap_or_default(),
+            force_plan_review: policy.force_plan_review.unwrap_or_default(),
+            disable_auto_cli: policy.disable_auto_cli.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchAcceptItem {
+    pub task_id: String,
+    pub expected_space_id: String,
+    pub expected_change_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchAcceptSkipped {
+    pub task_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchAcceptOutcome {
+    pub accepted_ids: Vec<String>,
+    pub skipped: Vec<BatchAcceptSkipped>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSpace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SpacePolicy>,
     pub space_id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,10 +147,77 @@ pub struct TaskSpace {
     pub default_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_cwd_rel: Option<String>,
+    /// 机器可执行默认边界与 Loop 边界预留：空间内任务共享的默认禁止项与上限配置。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_out_of_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_handoffs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_revisions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_timeout_sec: Option<u64>,
+    /// 精简对齐条款（硬上限 ≤ 8 条、单条 ≤ 120 字），注入 claim_task 并暴露给 Muse 助理对账。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardrails: Vec<String>,
     #[serde(default)]
     pub archived: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpaceGovernanceInput {
+    #[serde(default)]
+    pub default_out_of_scope: Vec<String>,
+    #[serde(default)]
+    pub default_max_handoffs: Option<u32>,
+    #[serde(default)]
+    pub default_max_revisions: Option<u32>,
+    #[serde(default)]
+    pub default_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub guardrails: Vec<String>,
+}
+
+impl SpaceGovernanceInput {
+    pub fn validate(self) -> Result<Self, String> {
+        let default_out_of_scope = clean_space_out_of_scope(self.default_out_of_scope)?;
+        let default_max_handoffs = match self.default_max_handoffs {
+            Some(v) if (1..=MAX_ALLOWED_HANDOFFS).contains(&v) => Some(v),
+            Some(_) => {
+                return Err(format!(
+                    "default_max_handoffs must be between 1 and {MAX_ALLOWED_HANDOFFS}"
+                ));
+            }
+            None => None,
+        };
+        let default_max_revisions = match self.default_max_revisions {
+            Some(v) if (1..=MAX_ALLOWED_REVISIONS).contains(&v) => Some(v),
+            Some(_) => {
+                return Err(format!(
+                    "default_max_revisions must be between 1 and {MAX_ALLOWED_REVISIONS}"
+                ));
+            }
+            None => None,
+        };
+        let default_timeout_sec = match self.default_timeout_sec {
+            Some(v) if (MIN_TIMEOUT_SEC..=MAX_TIMEOUT_SEC).contains(&v) => Some(v),
+            Some(_) => {
+                return Err(format!(
+                    "default_timeout_sec must be between {MIN_TIMEOUT_SEC} and {MAX_TIMEOUT_SEC}"
+                ));
+            }
+            None => None,
+        };
+        let guardrails = clean_space_guardrails(self.guardrails)?;
+        Ok(Self {
+            default_out_of_scope,
+            default_max_handoffs,
+            default_max_revisions,
+            default_timeout_sec,
+            guardrails,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,10 +447,22 @@ impl AgentTaskSubmitRequest {
             let clean = sanitize_single_line(&s, 64);
             (!clean.is_empty()).then_some(clean)
         });
-        let parent_task_id = self.parent_task_id.and_then(|s| {
-            let clean = s.trim().to_owned();
-            (!clean.is_empty() && clean.len() <= 64).then_some(clean)
-        });
+        let parent_task_id = match self.parent_task_id {
+            Some(raw) => {
+                if raw.chars().any(char::is_control) {
+                    return Err("parent_task_id contains invalid control characters".to_owned());
+                }
+                let clean = raw.trim().to_owned();
+                if clean.is_empty() {
+                    None
+                } else if clean.len() > 64 {
+                    return Err("parent_task_id exceeds maximum length (64)".to_owned());
+                } else {
+                    Some(clean)
+                }
+            }
+            None => None,
+        };
         let depends_on = clean_dependencies(self.depends_on)?;
         let timeout_sec = self
             .timeout_sec
@@ -359,10 +538,14 @@ pub struct WorkerIdentity {
 
 impl WorkerIdentity {
     pub fn validate(&mut self) -> Result<(), String> {
-        self.worker_kind = sanitize_single_line(&self.worker_kind, 48);
-        if self.worker_kind.is_empty() {
-            return Err("worker_kind is required".to_owned());
+        if self.worker_kind.chars().any(char::is_control) {
+            return Err("invalid worker_kind".to_owned());
         }
+        let trimmed_kind = self.worker_kind.trim();
+        if trimmed_kind.is_empty() || trimmed_kind.len() > 64 {
+            return Err("worker_kind is required (max 64 bytes)".to_owned());
+        }
+        self.worker_kind = trimmed_kind.to_owned();
         self.worker_id = sanitize_single_line(&self.worker_id, 96);
         if self.worker_id.is_empty() {
             return Err("worker_id is required".to_owned());
@@ -417,9 +600,62 @@ pub struct ClarificationQuestion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_option_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdviceStance {
+    #[default]
+    Support,
+    Caution,
+    Concern,
+}
+
+impl AdviceStance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Support => "support",
+            Self::Caution => "caution",
+            Self::Concern => "concern",
+        }
+    }
+}
+
+/// 助理结构化意见：只建言不否决、不改变任务状态，供主人在决策焦点区参考拍板。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssistantAdvice {
+    pub id: String,
+    pub actor: String,
+    #[serde(default)]
+    pub stance: AdviceStance,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_guardrails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<AgentTaskStatus>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    #[default]
+    SelfReported,
+    SystemVerified,
+    PeerReviewed,
+}
+
+impl EvidenceSource {
+    pub fn is_self_reported(&self) -> bool {
+        matches!(self, Self::SelfReported)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -428,6 +664,8 @@ pub struct VerificationRun {
     pub exit_code: i32,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "EvidenceSource::is_self_reported")]
+    pub source: EvidenceSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +682,8 @@ pub struct ChecklistItem {
     pub status: ChecklistStatus,
     #[serde(default)]
     pub evidence: String,
+    #[serde(default, skip_serializing_if = "EvidenceSource::is_self_reported")]
+    pub source: EvidenceSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -466,6 +706,12 @@ pub struct GitBaseline {
     /// 主仓库初始脏文件快照（仅托管隔离副本模式采集），用于交付时检测主目录意外写入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_preexisting_dirty_files: Option<Vec<String>>,
+    /// 主仓库初始完整 HEAD commit SHA（仅托管隔离副本模式采集），用于检测源 HEAD 变更。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head_commit: Option<String>,
+    /// 主仓库初始工作树与暂存区双向内容指纹（仅托管隔离副本模式采集），用于检测预存脏文件被原地改写或回滚。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dirty_fingerprint: Option<String>,
     /// 若基线采集过程中短 HEAD 或脏文件检查失败，标记为 `Some(false)`，防止后续误判为“完整、无变更”。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_complete: Option<bool>,
@@ -477,6 +723,10 @@ pub struct GitBaseline {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitEvidence {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_uncommitted_changes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_finalized_commit: bool,
     pub git_available: bool,
     pub workspace_mode: WorkspaceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,6 +1023,8 @@ pub struct UpstreamTaskContext {
     pub title: String,
     pub status: AgentTaskStatus,
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_truncated: bool,
     pub handoff_dir: String,
     pub handoff_files: Vec<HandoffFileEntry>,
     pub worktree_branch: Option<String>,
@@ -812,13 +1064,16 @@ pub struct PreviousAttempt {
 impl TaskRecord {
     pub(super) fn auto_dispatch_eligible(&self) -> bool {
         self.previous_attempt.is_none()
+            || self.auto_continue_pending
             || self
                 .last_requeued_routing_gen
                 .is_some_and(|last| self.routing_generation > last)
     }
 
     pub fn effective_target_worker(&self) -> Option<TargetWorker> {
-        self.routing_override.or(self.spec.target_worker)
+        self.routing_override
+            .or(self.spec.target_worker)
+            .or(self.space_default_worker)
     }
 
     pub fn visible_to_muse(&self) -> bool {
@@ -850,8 +1105,48 @@ impl TaskRecord {
         self.token_id == token && self.visible_to_muse()
     }
 
+    pub fn queued_unclaimed_stale_at(&self, now_sec: i64) -> bool {
+        self.status == AgentTaskStatus::Queued
+            && self.worker.is_none()
+            && chrono::DateTime::parse_from_rfc3339(&self.updated_at)
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(&self.created_at))
+                .is_ok_and(|at| {
+                    now_sec.saturating_sub(at.timestamp()) >= QUEUED_UNCLAIMED_ALERT_SECS
+                })
+    }
+
+    pub fn needs_attention_at(&self, now_sec: i64) -> bool {
+        self.needs_attention() || self.queued_unclaimed_stale_at(now_sec)
+    }
+
+    pub fn attention_reason_at(&self, now_sec: i64) -> Option<&'static str> {
+        use AgentTaskStatus::*;
+        Some(match self.status {
+            AwaitingApproval => "awaiting_approval",
+            AwaitingPlanReview => "awaiting_plan_review",
+            NeedsInput => "needs_input",
+            AwaitingReview => "awaiting_review",
+            EscalatedToUser => "escalated_to_user",
+            BlockedByDependency => "blocked_by_dependency",
+            AwaitingMuseAck => "awaiting_muse_ack",
+            _ if self.host_restarted_stale && self.status.is_active() => "host_restarted_stale",
+            _ if self.needs_result_ack() => "result_ack_required",
+            _ if self.queued_unclaimed_stale_at(now_sec) => "queued_unclaimed_timeout",
+            _ => return None,
+        })
+    }
+
+    pub fn needs_result_ack(&self) -> bool {
+        self.direction == TaskDirection::MuseToAgent
+            && self.status == AgentTaskStatus::Completed
+            && self.result_ack_required
+            && self.result_acked_at.is_none()
+    }
+
     pub fn needs_attention(&self) -> bool {
-        self.status.needs_attention() || (self.host_restarted_stale && self.status.is_active())
+        self.status.needs_attention()
+            || (self.host_restarted_stale && self.status.is_active())
+            || self.needs_result_ack()
     }
 
     /// 本地桌面/托盘待处理判定：不包含 `awaiting_muse_ack`（已放行送出、等待远端 Muse 签收，无需本机再次操作）。
@@ -864,6 +1159,53 @@ impl TaskRecord {
                 self.handoff_count,
                 &self.cli_executions,
             )
+    }
+
+    pub fn effective_review_seq(&self) -> u64 {
+        if self.active_review_seq > 0 {
+            self.active_review_seq
+        } else {
+            self.last_change_seq
+        }
+    }
+
+    pub fn effective_queued_seq(&self) -> u64 {
+        if self.queued_seq > 0 {
+            self.queued_seq
+        } else {
+            self.last_change_seq
+        }
+    }
+
+    pub(crate) fn has_persisted_clean_exit_for_current_generation(&self) -> bool {
+        let Some(run) = self
+            .cli_executions
+            .iter()
+            .rev()
+            .find(|r| r.handoff == self.handoff_count)
+        else {
+            return false;
+        };
+        if let Some(tool) = self.managed_cli_tool.as_deref()
+            && run.tool.id() != tool
+        {
+            return false;
+        }
+        run.claimed && run.finished_at.is_some() && run.outcome == "exited"
+    }
+
+    pub(super) fn unclaimed_alert_due_at_ms(&self) -> Option<i64> {
+        if self.status != AgentTaskStatus::Queued || self.worker.is_some() {
+            return None;
+        }
+        if self.unclaimed_alerted_at.as_deref() == Some(self.updated_at.as_str()) {
+            return None;
+        }
+        let at = chrono::DateTime::parse_from_rfc3339(&self.updated_at)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&self.created_at))
+            .ok()?;
+        at.timestamp_millis()
+            .checked_add(QUEUED_UNCLAIMED_ALERT_SECS * 1000)
     }
 
     pub(super) fn expires_at_ms(&self) -> Option<i64> {
@@ -904,6 +1246,50 @@ pub(crate) fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_decision_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "submitted"
+            | "approved"
+            | "denied"
+            | "expired"
+            | "plan_submitted"
+            | "plan_approved"
+            | "plan_rejected"
+            | "advice_forwarded"
+            | "clarification_asked"
+            | "clarification_answered"
+            | "result_submitted"
+            | "accepted"
+            | "revision_requested"
+            | "escalated_to_user"
+            | "handoff_limit_reached"
+            | "claim_released"
+            | "claim_requeued"
+            | "blocked_by_dependency"
+            | "dependency_unblocked"
+            | "dependencies_satisfied"
+            | "host_restarted_while_active"
+            | "timed_out"
+            | "cancelled"
+            | "revoked_by_token"
+            | "revoked_all"
+            | "handoff_created"
+            | "muse_acked"
+            | "muse_result_submitted"
+            | "claim_interrupted"
+            | "space_restored"
+            | "restored"
+            | "moved"
+            | "message_posted"
+            | "assistant_advised"
+            | "queued_unclaimed_timeout"
+    )
+}
 pub(crate) fn deserialize_max_handoffs<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -914,6 +1300,18 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_default_worker: Option<TargetWorker>,
+    // Legacy completed records must not populate the unread queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_ack_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_acked_at: Option<String>,
+    // Completion provenance must survive later CLI updates, moves and policy changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_override: Option<TargetWorker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -950,6 +1348,8 @@ pub struct TaskRecord {
         deserialize_with = "deserialize_max_handoffs"
     )]
     pub max_handoffs: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_ref_hashes: BTreeMap<String, String>,
     #[serde(default)]
     pub host_restarted_stale: bool,
     #[serde(skip)]
@@ -966,6 +1366,8 @@ pub struct TaskRecord {
     pub messages: Vec<TaskMessage>,
     #[serde(default)]
     pub last_change_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_decision_seq: u64,
     #[serde(default)]
     pub muse_ack_note: Option<String>,
     #[serde(default)]
@@ -991,6 +1393,9 @@ pub struct TaskRecord {
     pub managed_worktree: Option<ManagedWorktreeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerIdentity>,
+    /// 由认领前原始 `worker_kind` / `worker_name` 推断并固化的目标工具枚举，供活跃能力集合直接读取而不再反推展示串。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_worker_target: Option<TargetWorker>,
     pub revision: u32,
     pub event_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1001,6 +1406,30 @@ pub struct TaskRecord {
     pub plan: Option<TaskPlan>,
     #[serde(default)]
     pub clarifications: Vec<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_advices: Vec<AssistantAdvice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_out_of_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub advice_eval_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_cli_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_cli_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub managed_cli_run_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_cli_awaiting_claim: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_continue_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status_event_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_drift_notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_stale_context_refs: Vec<String>,
     #[serde(default)]
     pub revisions: Vec<RevisionFeedback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,15 +1440,26 @@ pub struct TaskRecord {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_human_confirmation: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_review_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub queued_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclaimed_alerted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskReplyAction {
     Requeue,
+    #[default]
     Comment,
+    Advise,
+    EvaluateAdvice,
     Answer,
     ApprovePlan,
     RejectPlan,
@@ -1027,7 +1467,7 @@ pub enum AgentTaskReplyAction {
     RequestRevision,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskReplyRequest {
     pub action: AgentTaskReplyAction,
@@ -1035,6 +1475,16 @@ pub struct AgentTaskReplyRequest {
     pub message: Option<String>,
     #[serde(default)]
     pub failed_criteria: Vec<String>,
+    #[serde(default)]
+    pub selected_option_index: Option<usize>,
+    #[serde(default)]
+    pub stance: Option<AdviceStance>,
+    #[serde(default)]
+    pub referenced_guardrails: Vec<String>,
+    #[serde(default)]
+    pub suggested_options: Vec<String>,
+    #[serde(default)]
+    pub expected_review_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1042,6 +1492,28 @@ pub struct TaskApprovalHint {
     pub task_id: String,
     pub spec_hash: String,
     pub expires_in_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskRemoteReviewView {
+    pub task_id: String,
+    pub review_seq: u64,
+    pub kind: &'static str,
+    pub title: String,
+    pub root: String,
+    pub cwd: String,
+    pub token_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_label: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub changed_files_count: usize,
+    pub has_uncommitted_changes: bool,
+    pub server_finalized_commit: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1101,6 +1573,12 @@ pub struct MuseResultNoticeView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
+    #[serde(default)]
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    pub result_ack_required: bool,
+    pub result_acked_at: Option<String>,
     pub target_worker: Option<TargetWorker>,
     pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
@@ -1152,6 +1630,8 @@ pub struct AgentTaskStatusView {
     pub submitted_plan: Option<TaskPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_question: Option<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_advices: Vec<AssistantAdvice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_revision_feedback: Option<RevisionFeedback>,
     #[serde(default)]
@@ -1173,6 +1653,15 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
+    #[serde(default)]
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    pub space_default_worker: Option<TargetWorker>,
+    pub effective_acceptance_mode: AcceptanceMode,
+    pub effective_require_plan_review: bool,
+    pub result_ack_required: bool,
+    pub result_acked_at: Option<String>,
     pub target_worker: Option<TargetWorker>,
     pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
@@ -1202,6 +1691,8 @@ pub struct TaskDetailView {
     pub to: TaskEndpoint,
     pub messages: Vec<TaskMessage>,
     pub last_change_seq: u64,
+    #[serde(default)]
+    pub active_review_seq: u64,
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1232,8 +1723,20 @@ pub struct TaskDetailView {
     pub approved_by: Option<String>,
     pub plan: Option<TaskPlan>,
     pub clarifications: Vec<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_advices: Vec<AssistantAdvice>,
     pub revisions: Vec<RevisionFeedback>,
     pub latest_result: Option<TaskResult>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub advice_eval_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_continue_pending: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_drift_notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_stale_context_refs: Vec<String>,
     pub terminal_reason: Option<String>,
     pub events: Vec<TaskEvent>,
     pub created_at: String,
@@ -1242,6 +1745,7 @@ pub struct TaskDetailView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskSpaceSummary {
+    pub effective_policy: EffectivePolicy,
     #[serde(flatten)]
     pub space: TaskSpace,
     pub total_tasks: usize,
@@ -1259,13 +1763,37 @@ pub struct ConnectedMcpClient {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_kind: Option<String>,
+    #[serde(skip)]
+    pub capability_eligible: bool,
+    #[serde(skip)]
+    pub custom_slug: Option<String>,
+    #[serde(skip)]
+    pub custom_last_seen_at: Option<String>,
+    #[serde(skip)]
+    pub resolved_name_worker: Option<TargetWorker>,
+    #[serde(skip)]
+    pub resolved_kind_worker: Option<TargetWorker>,
+    #[serde(skip)]
+    pub trusted_worker_seen_at: std::collections::BTreeMap<TargetWorker, String>,
     pub first_seen_at: String,
     pub last_seen_at: String,
     pub request_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredMcpClientView {
+    pub slug: String,
+    pub client_name: String,
+    pub version: Option<String>,
+    pub last_seen_at: String,
+    pub request_count: u64,
+    pub exposed_to_muse: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AgentTasksSnapshot {
+    #[serde(default)]
+    pub discovered_mcp_clients: Vec<DiscoveredMcpClientView>,
     pub enabled: bool,
     pub mcp_running: bool,
     pub mcp_port: Option<u16>,
@@ -1328,6 +1856,83 @@ pub(crate) fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> (String, bool)
     (raw[..end].to_owned(), true)
 }
 
+fn clean_space_out_of_scope(items: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_CRITERION_CHARS {
+            return Err(format!(
+                "default_out_of_scope item exceeds {MAX_CRITERION_CHARS} characters"
+            ));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+            if out.len() > MAX_OUT_OF_SCOPE_ITEMS {
+                return Err(format!(
+                    "default_out_of_scope exceeds maximum of {MAX_OUT_OF_SCOPE_ITEMS} items"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn clean_space_guardrails(items: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_SPACE_GUARDRAIL_CHARS {
+            return Err(format!(
+                "guardrail item exceeds {MAX_SPACE_GUARDRAIL_CHARS} characters"
+            ));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+            if out.len() > MAX_SPACE_GUARDRAILS {
+                return Err(format!(
+                    "guardrails exceeds maximum of {MAX_SPACE_GUARDRAILS} items"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn merge_effective_out_of_scope(
+    spec_items: &[String],
+    space_items: &[String],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(spec_items.len() + space_items.len());
+    let mut seen = BTreeSet::new();
+    for item in spec_items.iter().chain(space_items.iter()) {
+        let key = item.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
 fn clean_list(
     items: Vec<String>,
     min_items: usize,
@@ -1377,16 +1982,24 @@ pub(super) fn clean_relative_paths(
     }
     let mut out = Vec::new();
     for raw in items {
-        let normalized = raw.trim().replace('\\', "/");
-        let trimmed = normalized.trim_matches('/');
-        if trimmed.is_empty() {
+        if raw.chars().any(char::is_control) {
+            return Err(format!("{field} contains invalid relative path"));
+        }
+        let raw_trimmed = raw.trim();
+        if raw_trimmed.is_empty() {
             continue;
         }
-        if trimmed.len() > MAX_PATH_ITEM_CHARS
-            || trimmed.contains('\0')
-            || trimmed.starts_with('/')
+        let normalized = raw_trimmed.replace('\\', "/");
+        if normalized.starts_with('/') {
+            return Err(format!("{field} contains invalid relative path"));
+        }
+        let trimmed = normalized.trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_PATH_ITEM_CHARS
             || trimmed.contains(':')
-            || trimmed.split('/').any(|seg| seg == ".." || seg == ".")
+            || trimmed
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
         {
             return Err(format!("{field} contains invalid relative path"));
         }

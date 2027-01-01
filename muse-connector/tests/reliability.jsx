@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 import Tasks from "@/pages/tasks";
+import Connection from "@/pages/connection";
+import SetupGuide from "@/components/setup-guide";
 import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import Connect from "@/components/local-mcp-card";
 import Roots from "@/pages/roots";
@@ -117,6 +119,17 @@ window.__TAURI_INTERNALS__ = {
       return summary;
     }
     if (command === "close_log_history") return;
+    if (command === "get_local_mcp_config") {
+      return state.local_mcp_config ?? {
+        enabled: true,
+        running: true,
+        port: 18796,
+        endpoint: "http://127.0.0.1:18796/mcp",
+        token: "mcp_fake_token",
+        token_hint: "mcp_...fake",
+        default_workspace_mode: "managed_worktree",
+      };
+    }
     if (command === "pick_executable") {
       window.calls.push({ command, args });
       return window.pickedExecutable ?? "C:\\Tools\\arke-wrapper.exe";
@@ -144,6 +157,57 @@ window.__TAURI_INTERNALS__ = {
       if (window.failSave) throw new Error("Disk full");
       return null;
     }
+    if (command === "set_health_poll_interval") {
+      window.calls.push({ command, args });
+      const nextDesktop = { ...(state.desktop ?? {}), health_poll_interval_sec: args.intervalSec };
+      window.renderQA({ desktop: nextDesktop });
+      return args.intervalSec;
+    }
+    if (command === "set_custom_mcp_worker_exposed") {
+      window.calls.push({ command, args });
+      const nextTasks = {
+        ...(state.agent_tasks ?? {}),
+        discovered_mcp_clients: (state.agent_tasks?.discovered_mcp_clients ?? []).map((item) =>
+          item.slug === args.slug ? { ...item, exposed_to_muse: args.exposed } : item,
+        ),
+      };
+      window.renderQA({ agent_tasks: nextTasks });
+      return args.exposed ? [args.slug] : [];
+    }
+    if (command === "save_enqueue_hooks_config") {
+      window.calls.push({ command, args });
+      const saved = {
+        enabled: Boolean(args.config.enabled),
+        rules: (args.config.rules ?? []).map((rule, idx) => ({
+          ...rule,
+          id: rule.id || `ehk_qa_${idx + 1}`,
+        })),
+      };
+      const nextSnap = {
+        config: saved,
+        recent_runs: state.enqueue_hooks?.recent_runs ?? [],
+      };
+      window.renderQA({ enqueue_hooks: nextSnap });
+      return nextSnap;
+    }
+    if (command === "test_enqueue_hook") {
+      window.calls.push({ command, args });
+      const runView = {
+        rule_id: args.ruleId,
+        rule_label: "Local queue",
+        task_id: "tsk_test",
+        event: "hook_test",
+        status: "ok",
+        duration_ms: 12,
+        triggered_at: "2026-12-28T00:00:00Z",
+      };
+      const nextSnap = {
+        config: state.enqueue_hooks?.config ?? { enabled: true, rules: [] },
+        recent_runs: [runView, ...(state.enqueue_hooks?.recent_runs ?? [])],
+      };
+      window.renderQA({ enqueue_hooks: nextSnap });
+      return runView;
+    }
     throw new Error(command);
   },
 };
@@ -161,12 +225,18 @@ window.renderQA = (patch) => {
   const bridge = {
     snapshot: {
       profile: "development", platform: "macos", everything_bundled: false,
+      dependencies: { tailscale: true, cloudflared: true },
+      status: { state: "connected", effective_https_port: 443 },
       desktop: { exec_enabled: true, search_backend: { mode: "auto", external: { executable: "", args: [], fallback_to_built_in: true } } },
       token_store_state: "loaded", agent_enabled: true, exec_available: true, exec_enabled: true, exec_supported: true,
       index_status: { state: "ready", bytes: 1024 }, home: "/qa/home", log_bytes: 0,
+      enqueue_hooks: { config: { enabled: false, rules: [] }, recent_runs: [] },
       exec_sessions: [], ...state, agent_tokens: state.tokens,
     },
     windowVisible: true,
+    tailscalePreflight: null,
+    async refresh() {},
+    async checkTailscalePreflight() {},
     async run(_, command, args) {
       window.calls.push({ command, args });
       if (state.commandErrors?.[command]) {
@@ -178,6 +248,14 @@ window.renderQA = (patch) => {
       if (command === "save_file_access") {
         if (state.fail) return { ok: false, error: "save failed" };
         window.renderQA({ file_access: args.policy });
+      }
+      if (command === "create_agent_token") {
+        return { ok: true, data: { token: { ...args.draft, id: "qa", token_hint: "qa" }, secret: "fixture" } };
+      }
+      if (command === "update_agent_token") {
+        const tokens = state.tokens.map(token => token.id === args.id ? { ...token, ...args.update } : token);
+        window.renderQA({ tokens });
+        return { ok: true, data: tokens.find(token => token.id === args.id) };
       }
       if (command === "set_cli_models") {
         const models = { ...state.desktop.agent_task_cli_models };
@@ -204,8 +282,101 @@ window.renderQA = (patch) => {
         window.renderQA({ desktop: nextDesktop });
         return { ok: true, data: args.settings };
       }
+      if (command === "set_health_poll_interval") {
+        const nextDesktop = { ...(bridge.snapshot.desktop ?? {}), health_poll_interval_sec: args.intervalSec };
+        window.renderQA({ desktop: nextDesktop });
+        return { ok: true, data: args.intervalSec };
+      }
+      if (command === "set_custom_mcp_worker_exposed") {
+        const nextTasks = {
+          ...(state.agent_tasks ?? {}),
+          discovered_mcp_clients: (state.agent_tasks?.discovered_mcp_clients ?? []).map((item) =>
+            item.slug === args.slug ? { ...item, exposed_to_muse: args.exposed } : item,
+          ),
+        };
+        window.renderQA({ agent_tasks: nextTasks });
+        return { ok: true, data: args.exposed ? [args.slug] : [] };
+      }
+      if (command === "run_tailscale_mesh_audit") {
+        return {
+          ok: true,
+          data: state.mesh_audit_report ?? {
+            platform: "windows",
+            checked_at: "2026-12-28T00:00:00Z",
+            severity: "warning",
+            tailscale_installed: true,
+            tailscale_running: true,
+            exposure_mode: "tailscale_serve",
+            peer_count: 3,
+            health_warnings: [],
+            risky_ports: [
+              { port: 445, service: "SMB", exposed_non_loopback: true, bind_summary: "0.0.0.0:445" },
+            ],
+            hints: [
+              {
+                title: "Restrict SMB",
+                description: "Disable unneeded file sharing or block port 445.",
+                command: "Get-NetFirewallRule -DisplayGroup '*File and Printer Sharing*'",
+              },
+            ],
+          },
+        };
+      }
+      if (command === "save_enqueue_hooks_config") {
+        const saved = {
+          enabled: Boolean(args.config.enabled),
+          rules: (args.config.rules ?? []).map((rule, idx) => ({
+            ...rule,
+            id: rule.id || `ehk_qa_${idx + 1}`,
+          })),
+        };
+        const nextSnap = {
+          config: saved,
+          recent_runs: state.enqueue_hooks?.recent_runs ?? [],
+        };
+        window.renderQA({ enqueue_hooks: nextSnap });
+        return { ok: true, data: nextSnap };
+      }
+      if (command === "test_enqueue_hook") {
+        const runView = {
+          rule_id: args.ruleId,
+          rule_label: "Local queue",
+          task_id: "tsk_test",
+          event: "hook_test",
+          status: "ok",
+          duration_ms: 12,
+          triggered_at: "2026-12-28T00:00:00Z",
+        };
+        const nextSnap = {
+          config: state.enqueue_hooks?.config ?? { enabled: true, rules: [] },
+          recent_runs: [runView, ...(state.enqueue_hooks?.recent_runs ?? [])],
+        };
+        window.renderQA({ enqueue_hooks: nextSnap });
+        return { ok: true, data: runView };
+      }
       if (command === "clear_logs") {
         return { ok: true, data: { removed: state.clearRemoved ?? 2 } };
+      }
+      if (command === "batch_accept_agent_tasks") {
+        if (Array.isArray(state.batchAcceptOutcomes) && state.batchAcceptOutcomes.length > 0) {
+          const step = state.batchAcceptOutcomes.shift();
+          if (step.defer) {
+            return new Promise((resolve, reject) => {
+              window.pendingBatchAccept ??= [];
+              window.pendingBatchAccept.push({ resolve, reject });
+            });
+          }
+          if (step.throwError) throw new Error(step.throwError);
+          if (step.ok === false) return { ok: false, error: step.error ?? "batch failed" };
+          return { ok: true, data: step.data };
+        }
+        return {
+          ok: true,
+          data: state.batchAcceptOutcome ?? {
+            accepted_ids: args.items.map((item) => item.task_id),
+            skipped: [],
+          },
+        };
       }
       if (command === "decide_agent_task_approval") {
         return {
@@ -229,6 +400,35 @@ window.renderQA = (patch) => {
           <div className="mx-auto max-w-3xl">
             <Connect bridge={bridge} snapshot={bridge.snapshot} confirm={() => {}} />
           </div>
+        ) : state.view === "setup-guide" ? (
+          <SetupGuide
+            snapshot={bridge.snapshot} bridge={bridge} deviceName={{ saved: "QA" }}
+            storageKey="qa" page="connection" expanded suspended={false} activation={1}
+            onExpand={() => {}} onCollapse={() => {}} onDismiss={() => {}} onNavigate={() => {}}
+            onHeightChange={() => {}} onProgressChange={() => {}} onTestPublicConnection={() => {}}
+            confirm={value => value.execute()}
+          />
+        ) : state.view === "connection" ? (
+          <Connection
+            bridge={bridge}
+            deviceName={{
+              value: "QA-PC",
+              draft: "QA-PC",
+              saved: "QA-PC",
+              dirty: false,
+              saving: false,
+              setDraft: () => {},
+              save: async () => true,
+              reset: () => {},
+            }}
+            confirm={() => {}}
+            guideVisible={false}
+            guiding={state.guiding ?? true}
+            guideCanContinue={false}
+            onDirtyChange={() => {}}
+            onStartGuide={() => {}}
+            onCollapseGuide={() => {}}
+          />
         ) : state.view === "page" ? (
           <TasksTest bridge={bridge} />
         ) : state.view === "timer" ? (

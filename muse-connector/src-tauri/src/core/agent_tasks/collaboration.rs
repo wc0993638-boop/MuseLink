@@ -255,7 +255,20 @@ impl AgentTaskRuntime {
             "message_posted"
         };
         self.push_event(t, event, label, None, None);
-        t.updated_at = now_iso();
+        let now = now_iso();
+        // Only worker activity refreshes updated_at during timed active/queued states;
+        // controller/Muse comments must not extend execution timeout or reset queued unclaimed alerts.
+        let preserve_timer = role != MessageSenderRole::Agent
+            && matches!(
+                t.status,
+                AgentTaskStatus::Queued
+                    | AgentTaskStatus::Claimed
+                    | AgentTaskStatus::Planning
+                    | AgentTaskStatus::Running
+            );
+        if !preserve_timer {
+            t.updated_at = now.clone();
+        }
         t.messages.push(TaskMessage {
             id: format!("msg_{}", short_id()),
             seq: t.event_seq,
@@ -263,7 +276,7 @@ impl AgentTaskRuntime {
             sender_label: label.to_owned(),
             kind,
             body,
-            created_at: t.updated_at.clone(),
+            created_at: now,
         });
         let excess = t.messages.len().saturating_sub(100);
         t.messages.drain(..excess);
@@ -338,6 +351,42 @@ impl AgentTaskRuntime {
         )
     }
 
+    pub fn release_on_cli_abnormal_exit(
+        &self,
+        id: &str,
+        reason: &str,
+        expected_run_seq: Option<u64>,
+    ) -> Result<Option<AgentTaskStatusView>, TaskError> {
+        let st = self.current_state();
+        let Some(t) = st.tasks.get(id) else {
+            return Ok(None);
+        };
+        if st.is_effectively_archived(t)
+            || t.direction == TaskDirection::AgentToMuse
+            || !t.managed_cli_session
+            || !matches!(t.status, Planning | Running)
+            || expected_run_seq.is_some_and(|seq| t.managed_cli_run_seq != seq)
+        {
+            return Ok(None);
+        }
+        let safe_reason = sanitize_single_line(reason, 300);
+        let final_reason = if safe_reason.is_empty() {
+            "managed CLI exited abnormally".to_owned()
+        } else {
+            safe_reason
+        };
+        let view = self.release_to_queue(
+            id,
+            st,
+            None,
+            "system:cli_exit",
+            &final_reason,
+            ReleaseDetails::default(),
+            None,
+        )?;
+        Ok(Some(view))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn release_to_queue(
         &self,
@@ -365,7 +414,7 @@ impl AgentTaskRuntime {
         }
         let is_desktop = worker_id.is_none() && actor == "desktop:local";
         // Capture the owner's exact version before leaving the mutex for Git.
-        let (version, cwd, mode, baseline, scope, excluded, worktree) = {
+        let (version, cwd, mode, baseline, scope, excluded, worktree, enforce_cwd_boundary) = {
             if st.deleting.contains(id) {
                 return Err(TaskError::Conflict("task is being deleted".to_owned()));
             }
@@ -410,17 +459,19 @@ impl AgentTaskRuntime {
             if !t.status.is_active() {
                 st.ensure_active_capacity_for(1, 0)?;
             }
+            let effective_out = st.effective_out_of_scope_for(t);
             (
                 t.last_change_seq,
                 t.effective_cwd.clone(),
                 t.workspace_mode,
                 st.baselines.get(id).cloned().unwrap_or_default(),
                 t.spec.scope_paths.clone(),
-                t.spec.out_of_scope.clone(),
+                effective_out,
                 t.managed_worktree
                     .as_ref()
                     .filter(|w| !w.cleaned)
                     .map(|w| w.worktree_dir.clone()),
+                t.spec.parent_task_id.is_some(),
             )
         };
         drop(st);
@@ -438,7 +489,14 @@ impl AgentTaskRuntime {
         let unverified = clean_unverified(details.unverified);
         let pointers = clean_context_pointers(details.pointers);
         let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
-        let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
+        let evidence = git_ops::collect_git_evidence_with_boundary(
+            &cwd,
+            mode,
+            &baseline,
+            &scope,
+            &excluded,
+            enforce_cwd_boundary,
+        );
         #[cfg(test)]
         if let Some(hook) = self.before_requeue_commit.get() {
             hook();
@@ -548,16 +606,27 @@ impl AgentTaskRuntime {
             } else {
                 inherited_result_unverified
             };
+            let (final_progress_summary, auto_drafted) = match progress_summary {
+                Some(summary) => (Some(summary), false),
+                None => (
+                    Some(build_auto_draft_summary(
+                        &evidence,
+                        &t.messages,
+                        t.plan.as_ref().map(|p| p.summary.as_str()),
+                    )),
+                    true,
+                ),
+            };
             t.previous_attempt = Some(PreviousAttempt {
                 worker: t.worker.take(),
                 reason: reason.clone(),
-                progress_summary,
+                progress_summary: final_progress_summary,
                 user_note: None,
                 next_step,
                 unverified: final_unverified,
                 pointers,
                 head_commit: evidence.head_commit,
-                auto_drafted: false,
+                auto_drafted,
                 released_by: actor.into(),
                 released_at: now.clone(),
                 changed_files: evidence.task_changed_files,
@@ -566,9 +635,15 @@ impl AgentTaskRuntime {
             });
         }
         t.to = Some(TaskEndpoint::agent(None));
+        t.claimed_worker_target = None;
         t.last_requeued_routing_gen = Some(t.routing_generation);
         t.mcp_reported_model = None;
         t.host_restarted_stale = false;
+        t.auto_continue_pending = false;
+        t.managed_cli_session = false;
+        t.managed_cli_tool = None;
+        t.managed_cli_run_seq = 0;
+        t.managed_cli_awaiting_claim = false;
         if t.max_handoffs == 0 {
             t.max_handoffs = DEFAULT_MAX_HANDOFFS;
         }
@@ -676,6 +751,240 @@ impl AgentTaskRuntime {
             view.events.drain(..len - MAX_MCP_DETAIL_EVENTS);
         }
         Ok(view)
+    }
+
+    /// 按需分节拉取任务全文（保持 `muselink_get_task` 向后兼容：省略 `sections` 时返回原详情视图）。
+    pub fn get_task_sections_for_mcp(
+        &self,
+        id: &str,
+        sections: Option<&[String]>,
+    ) -> Result<Value, TaskError> {
+        let Some(raw_sections) = sections.filter(|s| !s.is_empty()) else {
+            return Ok(serde_json::json!(self.get_task_for_mcp(id)?));
+        };
+        const ALLOWED: &[&str] = &[
+            "spec",
+            "plan",
+            "messages",
+            "clarifications",
+            "assistant_advices",
+            "result",
+            "events",
+            "upstream_contexts",
+            "previous_attempt",
+            "handoff_files",
+            "ledger",
+        ];
+        if raw_sections.len() > ALLOWED.len() {
+            return Err(TaskError::Invalid(format!(
+                "too many sections requested (maximum {})",
+                ALLOWED.len()
+            )));
+        }
+        let mut normalized: Vec<&str> = Vec::new();
+        for raw in raw_sections {
+            let name = raw.trim();
+            let Some(&matched) = ALLOWED.iter().find(|&&allowed| allowed == name) else {
+                return Err(TaskError::Invalid(format!(
+                    "unknown section `{name}`; allowed: {}",
+                    ALLOWED.join(", ")
+                )));
+            };
+            if !normalized.contains(&matched) {
+                normalized.push(matched);
+            }
+        }
+        let need_upstreams = normalized.contains(&"upstream_contexts");
+        let (task, upstreams) = {
+            let st = self.current_state();
+            let task = st
+                .tasks
+                .get(id)
+                .filter(|t| st.mcp_visible(t))
+                .ok_or(TaskError::NotFound)?
+                .clone();
+            let upstreams = if need_upstreams {
+                task.spec
+                    .depends_on
+                    .iter()
+                    .filter_map(|dep_id| st.tasks.get(dep_id))
+                    .filter(|t| {
+                        t.token_id == task.token_id
+                            && t.status.visible_to_mcp()
+                            && (t.status != AgentTaskStatus::Cancelled || t.approved_by.is_some())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (task, upstreams)
+        };
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("task_id".into(), serde_json::json!(task.task_id));
+        if let Some(ref code) = task.short_code {
+            obj.insert("short_code".into(), serde_json::json!(code));
+        }
+        obj.insert("space_id".into(), serde_json::json!(task.space_id));
+        obj.insert("status".into(), serde_json::json!(task.status));
+        obj.insert("revision".into(), serde_json::json!(task.revision));
+        obj.insert("sections".into(), serde_json::json!(normalized));
+
+        for section in normalized {
+            match section {
+                "spec" => {
+                    obj.insert("spec".into(), serde_json::json!(task.spec));
+                    obj.insert("spec_hash".into(), serde_json::json!(task.spec_hash));
+                    obj.insert(
+                        "effective_cwd".into(),
+                        serde_json::json!(clean_display_path(&task.effective_cwd)),
+                    );
+                    obj.insert(
+                        "workspace_mode".into(),
+                        serde_json::json!(task.workspace_mode),
+                    );
+                }
+                "plan" => {
+                    obj.insert("plan".into(), serde_json::json!(task.plan));
+                }
+                "messages" => {
+                    obj.insert(
+                        "messages_total".into(),
+                        serde_json::json!(task.messages.len()),
+                    );
+                    obj.insert("messages".into(), serde_json::json!(task.messages));
+                }
+                "clarifications" => {
+                    obj.insert(
+                        "clarifications_total".into(),
+                        serde_json::json!(task.clarifications.len()),
+                    );
+                    obj.insert(
+                        "clarifications".into(),
+                        serde_json::json!(task.clarifications),
+                    );
+                }
+                "assistant_advices" => {
+                    obj.insert(
+                        "assistant_advices".into(),
+                        serde_json::json!(task.assistant_advices),
+                    );
+                }
+                "result" => {
+                    obj.insert(
+                        "latest_result".into(),
+                        serde_json::json!(task.latest_result),
+                    );
+                    obj.insert("revisions".into(), serde_json::json!(task.revisions));
+                    if task.direction == TaskDirection::AgentToMuse {
+                        obj.insert(
+                            "muse_ack_note".into(),
+                            serde_json::json!(task.muse_ack_note),
+                        );
+                        obj.insert(
+                            "muse_acked_at".into(),
+                            serde_json::json!(task.muse_acked_at),
+                        );
+                        obj.insert("muse_result".into(), serde_json::json!(task.muse_result));
+                    }
+                }
+                "events" => {
+                    let mut events = self.store.read_events(&task.task_id);
+                    let total = events.len();
+                    let truncated = total > MCP_SECTION_EVENTS_CAP;
+                    if truncated {
+                        events.drain(..total - MCP_SECTION_EVENTS_CAP);
+                    }
+                    obj.insert("events_total".into(), serde_json::json!(total));
+                    if truncated {
+                        obj.insert("events_truncated".into(), serde_json::json!(true));
+                    }
+                    obj.insert("events".into(), serde_json::json!(events));
+                }
+                "upstream_contexts" => {
+                    let contexts: Vec<UpstreamTaskContext> = upstreams
+                        .iter()
+                        .map(|t| {
+                            let result = t.latest_result.as_ref();
+                            UpstreamTaskContext {
+                                task_id: t.task_id.clone(),
+                                title: t.spec.title.clone(),
+                                status: t.status,
+                                summary: result.map(|r| r.summary.clone()),
+                                summary_truncated: result.is_some_and(|r| r.summary_truncated),
+                                handoff_dir: clean_display_path(
+                                    &self.store.handoff_dir(&t.task_id),
+                                ),
+                                handoff_files: result
+                                    .map(|r| r.handoff_files.clone())
+                                    .unwrap_or_default(),
+                                worktree_branch: t
+                                    .managed_worktree
+                                    .as_ref()
+                                    .map(|w| w.branch.clone()),
+                                head_commit: result
+                                    .and_then(|r| r.git_evidence.head_commit.clone()),
+                                diff_stat: result
+                                    .map(|r| r.git_evidence.diff_stat.clone())
+                                    .unwrap_or_default(),
+                            }
+                        })
+                        .collect();
+                    obj.insert("upstream_contexts".into(), serde_json::json!(contexts));
+                }
+                "previous_attempt" => {
+                    obj.insert(
+                        "previous_attempt".into(),
+                        serde_json::json!(task.previous_attempt),
+                    );
+                }
+                "handoff_files" => {
+                    obj.insert(
+                        "handoff_dir".into(),
+                        serde_json::json!(clean_display_path(
+                            &self.store.handoff_dir(&task.task_id)
+                        )),
+                    );
+                    obj.insert(
+                        "handoff_files".into(),
+                        serde_json::json!(self.store.scan_handoff_files(&task.task_id)),
+                    );
+                }
+                "ledger" => {
+                    obj.insert(
+                        "failed_attempts".into(),
+                        serde_json::json!(task.failed_attempts),
+                    );
+                    if task.failed_attempts_dropped > 0 {
+                        obj.insert(
+                            "failed_attempts_dropped".into(),
+                            serde_json::json!(task.failed_attempts_dropped),
+                        );
+                    }
+                    obj.insert("side_effects".into(), serde_json::json!(task.side_effects));
+                    if task.side_effects_dropped > 0 {
+                        obj.insert(
+                            "side_effects_dropped".into(),
+                            serde_json::json!(task.side_effects_dropped),
+                        );
+                    }
+                    if task.irreversible_side_effects_dropped > 0 {
+                        obj.insert(
+                            "irreversible_side_effects_dropped".into(),
+                            serde_json::json!(task.irreversible_side_effects_dropped),
+                        );
+                    }
+                    obj.insert(
+                        "handoff_count".into(),
+                        serde_json::json!(task.handoff_count),
+                    );
+                    obj.insert("max_handoffs".into(), serde_json::json!(task.max_handoffs));
+                }
+                _ => {}
+            }
+        }
+        Ok(Value::Object(obj))
     }
 
     pub fn ack_task(
@@ -786,4 +1095,95 @@ impl AgentTaskRuntime {
         );
         self.finish_view(st, id)
     }
+}
+
+/// 当交接未提供 progress_summary（如超时/异常/重启恢复或托管 CLI 异常退出）时，
+/// 依据已采集的 Git 证据、最近 3 条消息与方案摘要生成结构化草稿。
+fn build_auto_draft_summary(
+    evidence: &super::super::model::GitEvidence,
+    messages: &[TaskMessage],
+    plan_summary: Option<&str>,
+) -> String {
+    let mut sections = vec!["[Auto-drafted by MuseLink — unconfirmed by prior agent]".to_owned()];
+
+    if evidence.git_available {
+        if let Some(head) = evidence.head_commit.as_deref() {
+            sections.push(format!("HEAD: {head}"));
+        }
+        if !evidence.task_changed_files.is_empty() {
+            const MAX_LISTED: usize = 16;
+            let shown: Vec<&str> = evidence
+                .task_changed_files
+                .iter()
+                .take(MAX_LISTED)
+                .map(String::as_str)
+                .collect();
+            let extra = evidence.task_changed_files.len().saturating_sub(MAX_LISTED);
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            sections.push(format!(
+                "Changed files ({}): {}{suffix}",
+                evidence.task_changed_files.len(),
+                shown.join(", ")
+            ));
+        }
+        if !evidence.new_commits.is_empty() {
+            let commits: Vec<String> = evidence
+                .new_commits
+                .iter()
+                .take(5)
+                .map(|c| format!("- {} {}", c.hash, sanitize_single_line(&c.subject, 120)))
+                .collect();
+            sections.push(format!(
+                "New commits ({}):\n{}",
+                evidence.new_commits.len(),
+                commits.join("\n")
+            ));
+        }
+        let stat = evidence.diff_stat.trim();
+        if !stat.is_empty() {
+            let (trimmed_stat, cut) = truncate_utf8_bytes(stat, 600);
+            sections.push(if cut {
+                format!("Diff stat:\n{trimmed_stat}\n…")
+            } else {
+                format!("Diff stat:\n{trimmed_stat}")
+            });
+        }
+    }
+
+    if let Some(plan) = plan_summary
+        .map(|s| sanitize_multiline(s, 400))
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(format!("Plan summary:\n{plan}"));
+    }
+
+    let recent_start = messages.len().saturating_sub(3);
+    let recent = &messages[recent_start..];
+    if !recent.is_empty() {
+        let lines: Vec<String> = recent
+            .iter()
+            .map(|m| {
+                format!(
+                    "- [{}] {}",
+                    sanitize_single_line(&m.sender_label, 48),
+                    sanitize_single_line(&m.body, 240)
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "Recent messages ({}):\n{}",
+            recent.len(),
+            lines.join("\n")
+        ));
+    }
+
+    if sections.len() == 1 {
+        sections.push("No Git changes, plan summary, or recent messages were recorded.".to_owned());
+    }
+
+    sanitize_multiline(&sections.join("\n\n"), 4000)
 }

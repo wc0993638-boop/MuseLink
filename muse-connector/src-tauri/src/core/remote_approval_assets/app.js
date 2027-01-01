@@ -40,6 +40,7 @@
       timedIdleBadge: "空闲",
       timedDaysShort: "{0}天",
       bannerMultiSuffix: "等 {0} 个令牌",
+      bannerMixedSandboxSuffix: "另含 {0} 个沙箱免审批",
       bannerKillBtn: "收回授权",
       tmLeadMultiSandbox: "已选的 {0} 个 Muse 令牌将在限定时间内同时自动放行沙箱内的中低风险命令；高风险与非沙箱命令仍需人工审批。",
       tmSelectUngranted: "全选未授权",
@@ -52,7 +53,19 @@
       tmOverwriteHint: "其中 {0} 个 Muse 已有授权，确认后将按本次设置更新。",
       tmCustomDaysBtn: "自定义天数",
       tmDaysUnit: "天（1–7，上限 7 天）",
+      tmDaysUnitFull: "天（1–3，上限 72 小时）",
       tmLongDaysConfirmLabel: "超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」",
+      tmLongFullDaysConfirmLabel: "超过 24 小时的完全放行需二次确认：请输入天数数字「{0}」",
+      tmExposurePublicTitle: "当前连接暴露面：公网 HTTPS",
+      tmExposureCloudflareTitle: "当前连接暴露面：Cloudflare 命名隧道（公网）",
+      tmExposureFunnelTitle: "当前连接暴露面：Tailscale Funnel（公网）",
+      tmExposurePublicDesc: "完全放行将在公网可达通道下开放无沙箱远程命令执行。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。",
+      tmExposureFunnelDesc: "完全放行将在公网可达通道下开放无沙箱远程命令执行，且本机处于 Tailnet 组网中（建议核对本机共享或远程桌面开关）。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。",
+      tmExposureTailnetTitle: "当前连接暴露面：Tailnet 内网",
+      tmExposureTailnetDesc: "当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备互访风险依然存在（建议确认未对外开放多余的文件共享或远程桌面）；授权仅存内存（重启或暂停即清空）。",
+      tmExposureLocalTitle: "当前连接暴露面：本机连接",
+      tmExposureLocalDesc: "授权仅存内存（重启或暂停即清空），开启后命令将跳过写受限沙箱与高风险确认。",
+      tmPinMissingExtendedFull: "远程开启超过 24 小时的完全放行前，请先在目标电脑的 MuseLink「权限 → 远程审批」中设置高风险确认密码。",
       rmTitle: "收回限时免审批",
       rmLead: "勾选要收回免审批权限的 Muse；正在运行的命令可按需一并中止。",
       rmListLabel: "活跃的限时免审批",
@@ -77,6 +90,7 @@
       btnDeny: "拒绝",
       btnAllowOnce: "仅允许本次",
       btnAllowSession: "允许此目录 4 小时",
+      btnAdjust: "调整",
       btnRevoke: "收回授权",
       btnDisableToken: "停用",
       tokenDisabled: "已停用",
@@ -144,6 +158,20 @@
       errPinInvalid: "高风险确认密码不正确。",
       errPinLocked: "密码连续错误过多，已临时锁定 5 分钟。",
       errSaveFailed: "本机保存失败，会话仍有效，请重试。",
+      errTaskNotFound: "该协作任务不存在或已被移除。",
+      errTaskNotAwaitingApproval: "该协作任务已不在待确认状态（可能已在其他设备处理）。",
+      errTaskBeingDeleted: "该协作任务正在移除，请稍后刷新。",
+      errTaskApprovalExpired: "该协作任务确认已超时失效。",
+      errAgentTasksUnavailable: "目标电脑未开启本机 Agent 协作功能。",
+      errTaskOrSpaceArchived: "该任务或所属空间已归档，无法继续确认。",
+      errTaskApprovalConflict: "任务状态已变化，请刷新后重试。",
+      errFullSingleTokenOnly: "完全放行仅支持逐个 Muse 令牌单独开启。",
+      errFullGrantConflict: "已有其他 Muse 开启了完全放行，请先撤销后再开启。",
+      errTaskBusy: "任务正忙，请稍后重试。",
+      errInternalError: "目标电脑处理失败，请在桌面端查看日志后重试。",
+      errInvalidRequest: "请求参数无效，请刷新页面后重试。",
+      errForbidden: "当前设备无权执行此操作。",
+      errGenericFallback: "操作未完成，请稍后重试。",
       errGeneric: "操作失败：",
       toastApproved: "已处理审批决定。",
       rmRevoked: "已收回 {0} 项授权",
@@ -176,6 +204,52 @@
       taskWorkspaceCopy: "独立副本",
       taskWorkspaceInplace: "原目录修改",
       taskWorkspaceExternal: "外部工具管理",
+      taskReviewTitle: "待拍板协作节点",
+      taskReviewSub: "可在此批准执行计划或验收交付结果，与电脑端实时同步。",
+      taskReviewPlanBadge: "计划待批",
+      taskReviewResultBadge: "结果待验",
+      taskReviewFilesCount: "涉及 {0} 个文件",
+      taskReviewCommittedBadge: "已本地提交",
+      taskReviewUncommittedBadge: "含未提交改动",
+      taskReviewNotePlaceholder: "补充意见（打回或退回修改时必填）",
+      taskReviewNoteRequired: "请先填写退回原因或修改说明。",
+      taskReviewBtnApprovePlan: "批准计划",
+      taskReviewBtnRejectPlan: "打回计划",
+      taskReviewBtnAccept: "确认验收",
+      taskReviewBtnRevision: "退回修改",
+      taskReviewToastDone: "已同步决策到电脑端。",
+      errReviewVersionChanged: "方案或结果已更新，请先核对最新提交后再决定。",
+      errScheduleWindowStarted: "该预约窗口已开始生效，无法再跳过本次，请直接暂停或紧急停止。",
+      errScheduleResumeDesktop: "该规则因权限变更、闲置或已完成而停止，请回到电脑端核对后再启用。",
+      errScheduleScopeChanged: "该预约绑定的令牌或目录权限已变化，请回到电脑端核对后再启用。",
+      schedTitle: "定时预约放行",
+      schedSub: "可查看状态并免 PIN 跳过、暂停或急停；仅可恢复从此处手动暂停且权限未变的规则（完全放行需已设 PIN；急停或电脑端暂停需回电脑恢复）。",
+      schedHostTzHint: "（电脑时区 {0}）",
+      schedEmpty: "当前未配置定时预约规则。",
+      schedEmergencyBtn: "紧急停止全部",
+      schedBtnSkip: "跳过下次",
+      schedBtnPause: "暂停",
+      schedBtnResume: "恢复",
+      schedBannerLead: "即将按预约自动放行 · {0}",
+      schedBannerMore: "另有 {0} 项",
+      schedBannerSkip: "跳过本次",
+      schedBannerPause: "暂停规则",
+      schedStatusPaused: "已暂停",
+      schedStatusIdle: "闲置已暂停",
+      schedStatusGrantChanged: "权限变更已暂停",
+      schedStatusDone: "已完成",
+      schedStatusSkipped: "已跳过下次",
+      schedOnce: "单次",
+      schedDaily: "每天",
+      schedWorkdays: "工作日",
+      schedWeekends: "周末",
+      schedWeekdays: ["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
+      schedHoursUnit: "{0} 小时",
+      schedMinsUnit: "{0} 分钟",
+      schedToastSkipped: "已跳过下一次预约窗口。",
+      schedToastPaused: "已暂停该预约规则。",
+      schedToastResumed: "已恢复该预约规则。",
+      schedToastStopped: "已紧急停止全部预约规则并收回预约授权。",
       taskPlanFirst: "先审方案",
       taskCriteriaCount: "验收 {0} 条",
       taskBoundaryCount: "边界 {0} 条",
@@ -262,6 +336,7 @@
       timedIdleBadge: "Idle",
       timedDaysShort: "{0}d",
       bannerMultiSuffix: "+{0} more",
+      bannerMixedSandboxSuffix: "+{0} sandbox",
       bannerKillBtn: "Revoke",
       tmLeadMultiSandbox: "The {0} selected Muse tokens will auto-approve low/medium sandboxed commands for the selected duration; high-risk and unsandboxed commands still require manual approval.",
       tmSelectUngranted: "Select ungranted",
@@ -274,7 +349,19 @@
       tmOverwriteHint: "{0} selected Muse(s) already have active grants and will be updated.",
       tmCustomDaysBtn: "Custom Days",
       tmDaysUnit: "days (1–7 max)",
+      tmDaysUnitFull: "days (1–3, max 72 hours)",
       tmLongDaysConfirmLabel: "Sandbox auto-approve over 24h requires confirmation: type \"{0}\"",
+      tmLongFullDaysConfirmLabel: "Full auto-approve over 24h requires confirmation: type \"{0}\"",
+      tmExposurePublicTitle: "Current exposure: Public HTTPS",
+      tmExposureCloudflareTitle: "Current exposure: Cloudflare Named Tunnel (Public)",
+      tmExposureFunnelTitle: "Current exposure: Tailscale Funnel (Public)",
+      tmExposurePublicDesc: "Full auto-approve enables unsandboxed remote command execution over a public endpoint. Grants remain memory-only (cleared on restart or pause); avoid leaving them unattended.",
+      tmExposureFunnelDesc: "Full auto-approve enables unsandboxed remote command execution over a public endpoint while this host is also on your Tailnet (review local file sharing and remote desktop settings as needed). Grants remain memory-only (cleared on restart or pause); avoid leaving them unattended.",
+      tmExposureTailnetTitle: "Current exposure: Tailnet Private",
+      tmExposureTailnetDesc: "Reachable only within your Tailnet, though prompt-injection and peer-device access risks still apply (check that unneeded file sharing or remote desktop services are off). Grants remain memory-only (cleared on restart or pause).",
+      tmExposureLocalTitle: "Current exposure: Local",
+      tmExposureLocalDesc: "Grants remain memory-only (cleared on restart or pause) and bypass the write-restricted sandbox and high-risk prompts.",
+      tmPinMissingExtendedFull: "Set a high-risk confirmation password in MuseLink (Permissions → Remote Approval) on the target PC before enabling remote Full auto-approve beyond 24 hours.",
       rmTitle: "Revoke Timed Auto-Approve",
       rmLead: "Select the Muse tokens to revoke. Running commands can optionally be aborted together.",
       rmListLabel: "Active Timed Grants",
@@ -299,6 +386,7 @@
       btnDeny: "Deny",
       btnAllowOnce: "Allow Once",
       btnAllowSession: "Allow Folder 4h",
+      btnAdjust: "Adjust",
       btnRevoke: "Revoke",
       btnDisableToken: "Disable",
       tokenDisabled: "Disabled",
@@ -366,6 +454,20 @@
       errPinInvalid: "Incorrect confirmation password.",
       errPinLocked: "Too many invalid password attempts. Locked for 5 minutes.",
       errSaveFailed: "Could not save changes on the host; session is still active. Please retry.",
+      errTaskNotFound: "This collaboration task was not found or has been removed.",
+      errTaskNotAwaitingApproval: "This task is no longer awaiting approval (it may have been handled on another device).",
+      errTaskBeingDeleted: "This task is being removed. Refresh in a moment.",
+      errTaskApprovalExpired: "This task approval request has expired.",
+      errAgentTasksUnavailable: "Local Agent collaboration is turned off on the target PC.",
+      errTaskOrSpaceArchived: "This task or its space is archived and can no longer be confirmed.",
+      errTaskApprovalConflict: "The task state changed. Refresh and try again.",
+      errFullSingleTokenOnly: "Full auto-approve can only be enabled for one Muse token at a time.",
+      errFullGrantConflict: "Another Muse already has an active Full grant. Revoke it first.",
+      errTaskBusy: "The task is busy. Try again shortly.",
+      errInternalError: "Could not complete this action on the target PC. Check desktop logs and retry.",
+      errInvalidRequest: "The request was invalid. Refresh the page and try again.",
+      errForbidden: "This device is not permitted to perform that action.",
+      errGenericFallback: "Action could not be completed. Please try again.",
       errGeneric: "Action failed: ",
       toastApproved: "Approval decision submitted.",
       rmRevoked: "Grants revoked: {0}",
@@ -398,6 +500,52 @@
       taskWorkspaceCopy: "Isolated Copy",
       taskWorkspaceInplace: "Edit In Place",
       taskWorkspaceExternal: "External Workspace",
+      taskReviewTitle: "Collaboration Decisions",
+      taskReviewSub: "Approve execution plans or accept completed task results, synced live with the desktop app.",
+      taskReviewPlanBadge: "Plan Review",
+      taskReviewResultBadge: "Result Review",
+      taskReviewFilesCount: "{0} file(s)",
+      taskReviewCommittedBadge: "Committed",
+      taskReviewUncommittedBadge: "Uncommitted changes",
+      taskReviewNotePlaceholder: "Note (required when rejecting or requesting revision)",
+      taskReviewNoteRequired: "Please enter a reason or revision feedback first.",
+      taskReviewBtnApprovePlan: "Approve Plan",
+      taskReviewBtnRejectPlan: "Reject Plan",
+      taskReviewBtnAccept: "Accept Result",
+      taskReviewBtnRevision: "Request Revision",
+      taskReviewToastDone: "Decision synced to desktop.",
+      errReviewVersionChanged: "This plan or result was updated. Refresh and inspect the latest submission first.",
+      errScheduleWindowStarted: "This scheduled window already started. Pause or emergency-stop instead.",
+      errScheduleResumeDesktop: "This rule stopped due to scope changes, idle pause, or completion. Review and re-enable it on desktop.",
+      errScheduleScopeChanged: "The token or folder scope bound to this rule changed. Review and re-enable it on desktop.",
+      schedTitle: "Scheduled Auto-Approve",
+      schedSub: "View status and skip/pause/stop PIN-free; only rules paused here with unchanged scope can be resumed remotely (Full tier requires a desktop PIN; emergency-stopped or desktop-paused rules require desktop).",
+      schedHostTzHint: " (Host {0})",
+      schedEmpty: "No scheduled rules configured.",
+      schedEmergencyBtn: "Emergency Stop All",
+      schedBtnSkip: "Skip Next",
+      schedBtnPause: "Pause",
+      schedBtnResume: "Resume",
+      schedBannerLead: "Scheduled grant starting soon · {0}",
+      schedBannerMore: "+{0} more",
+      schedBannerSkip: "Skip Once",
+      schedBannerPause: "Pause Rule",
+      schedStatusPaused: "Paused",
+      schedStatusIdle: "Paused (Idle)",
+      schedStatusGrantChanged: "Paused (Scope Changed)",
+      schedStatusDone: "Completed",
+      schedStatusSkipped: "Next Skipped",
+      schedOnce: "Once",
+      schedDaily: "Daily",
+      schedWorkdays: "Weekdays",
+      schedWeekends: "Weekends",
+      schedWeekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+      schedHoursUnit: "{0}h",
+      schedMinsUnit: "{0}m",
+      schedToastSkipped: "Skipped the next scheduled window.",
+      schedToastPaused: "Scheduled rule paused.",
+      schedToastResumed: "Scheduled rule resumed.",
+      schedToastStopped: "Paused all schedules and revoked scheduled grants.",
       taskPlanFirst: "Plan First",
       taskCriteriaCount: "{0} criteria",
       taskBoundaryCount: "{0} boundaries",
@@ -484,6 +632,7 @@
       timedIdleBadge: "待機中",
       timedDaysShort: "{0}日",
       bannerMultiSuffix: "ほか {0} 件",
+      bannerMixedSandboxSuffix: "ほかサンドボックス {0} 件",
       bannerKillBtn: "許可を取り消す",
       tmLeadMultiSandbox: "選択した {0} 件の Muse トークンは指定時間内、サンドボックス内の中低リスクコマンドを自動許可します。高リスク・非サンドボックスは引き続き手動確認が必要です。",
       tmSelectUngranted: "未許可を全選択",
@@ -496,7 +645,19 @@
       tmOverwriteHint: "選択中の {0} 件は既に有効で、この設定で更新されます。",
       tmCustomDaysBtn: "日数指定",
       tmDaysUnit: "日（1–7、上限 7 日）",
+      tmDaysUnitFull: "日（1–3、上限 72 時間）",
       tmLongDaysConfirmLabel: "24 時間を超えるサンドボックス自動承認は追加確認が必要です：日数「{0}」を入力してください",
+      tmLongFullDaysConfirmLabel: "24 時間を超える完全自動承認は追加確認が必要です：日数「{0}」を入力してください",
+      tmExposurePublicTitle: "現在の公開範囲：パブリック HTTPS",
+      tmExposureCloudflareTitle: "現在の公開範囲：Cloudflare 名前付きトンネル（公開）",
+      tmExposureFunnelTitle: "現在の公開範囲：Tailscale Funnel（公開）",
+      tmExposurePublicDesc: "完全自動承認は、公開エンドポイント経由でサンドボックス外のコマンド実行を許可します。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureFunnelDesc: "完全自動承認は、公開エンドポイント経由でサンドボックス外のコマンド実行を許可します。本機は Tailnet 内にもあるため、ファイル共有やリモートデスクトップの設定も確認してください。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureTailnetTitle: "現在の公開範囲：Tailnet 内網",
+      tmExposureTailnetDesc: "同一 Tailnet 内のみ到達可能ですが、プロンプトインジェクションや同一網端末からのアクセスリスクは残ります（不要なファイル共有やリモートデスクトップがオフか確認してください）。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureLocalTitle: "現在の公開範囲：ローカル接続",
+      tmExposureLocalDesc: "許可はメモリのみ（再起動・一時停止で消去）で、書き込み制限サンドボックスと高リスク確認をスキップします。",
+      tmPinMissingExtendedFull: "24 時間を超えるリモート完全自動承認を有効にする前に、対象 PC の MuseLink「権限 → リモート承認」で高リスク確認パスワードを設定してください。",
       rmTitle: "期限付き自動承認を取り消す",
       rmLead: "自動承認を取り消す Muse を選択してください。実行中のコマンドもまとめて中断できます。",
       rmListLabel: "有効な期限付き自動承認",
@@ -521,6 +682,7 @@
       btnDeny: "拒否",
       btnAllowOnce: "今回のみ許可",
       btnAllowSession: "このフォルダを 4 時間許可",
+      btnAdjust: "調整",
       btnRevoke: "許可を取り消す",
       btnDisableToken: "停止",
       tokenDisabled: "停止済み",
@@ -588,6 +750,20 @@
       errPinInvalid: "確認パスワードが正しくありません。",
       errPinLocked: "パスワード誤入力が多すぎるため 5 分間ロックされました。",
       errSaveFailed: "ホスト側で保存できなかったためセッションは有効なままです。再試行してください。",
+      errTaskNotFound: "この連携タスクは見つからないか、既に削除されています。",
+      errTaskNotAwaitingApproval: "この連携タスクは既に確認待ちではありません（別端末で処理済みの可能性があります）。",
+      errTaskBeingDeleted: "この連携タスクは削除処理中です。少し待って更新してください。",
+      errTaskApprovalExpired: "この連携タスクの確認期限が切れました。",
+      errAgentTasksUnavailable: "対象 PC でローカル Agent 連携が無効になっています。",
+      errTaskOrSpaceArchived: "このタスクまたはスペースはアーカイブ済みのため確認できません。",
+      errTaskApprovalConflict: "タスクの状態が変更されました。更新してから再試行してください。",
+      errFullSingleTokenOnly: "完全自動承認は Muse トークンごとに 1 つずつ有効にしてください。",
+      errFullGrantConflict: "別の Muse で完全自動承認が有効です。先に取り消してください。",
+      errTaskBusy: "タスクを処理中です。しばらくしてから再試行してください。",
+      errInternalError: "対象 PC で処理できませんでした。デスクトップのログを確認して再試行してください。",
+      errInvalidRequest: "リクエストが無効です。ページを更新して再試行してください。",
+      errForbidden: "この端末にはこの操作を行う権限がありません。",
+      errGenericFallback: "操作を完了できませんでした。しばらくしてから再試行してください。",
       errGeneric: "操作に失敗しました：",
       toastApproved: "承認結果を送信しました。",
       rmRevoked: "許可を {0} 件取り消しました",
@@ -620,6 +796,52 @@
       taskWorkspaceCopy: "独立コピー",
       taskWorkspaceInplace: "元ディレクトリ編集",
       taskWorkspaceExternal: "外部ツール管理",
+      taskReviewTitle: "コラボ確認待ち",
+      taskReviewSub: "実行計画の承認や成果物の検収をここから行えます（デスクトップと即時同期）。",
+      taskReviewPlanBadge: "計画承認待ち",
+      taskReviewResultBadge: "検収待ち",
+      taskReviewFilesCount: "{0} 件のファイル",
+      taskReviewCommittedBadge: "ローカルコミット済",
+      taskReviewUncommittedBadge: "未コミット変更あり",
+      taskReviewNotePlaceholder: "補足メモ（差し戻し・修正依頼時は必須）",
+      taskReviewNoteRequired: "差し戻し理由または修正内容を入力してください。",
+      taskReviewBtnApprovePlan: "計画を承認",
+      taskReviewBtnRejectPlan: "計画を差し戻す",
+      taskReviewBtnAccept: "検収して完了",
+      taskReviewBtnRevision: "修正を依頼",
+      taskReviewToastDone: "判断をデスクトップへ同期しました。",
+      errReviewVersionChanged: "計画または成果物が更新されました。最新の提出内容を確認してから再度決定してください。",
+      errScheduleWindowStarted: "この予約ウィンドウはすでに開始しています。一時停止または緊急停止してください。",
+      errScheduleResumeDesktop: "権限変更・未使用・完了により停止したルールです。PC で確認してから再開してください。",
+      errScheduleScopeChanged: "このルールに紐づくトークンまたはフォルダー権限が変更されました。PC で確認してから再開してください。",
+      schedTitle: "予約自動許可",
+      schedSub: "状態の確認と PIN 不要のスキップ・一時停止・緊急停止に対応。ここで一時停止し権限未変更のルールのみ再開できます（完全許可は PIN 必須・緊急停止や PC 側停止はデスクトップで再開）。",
+      schedHostTzHint: "（PC タイムゾーン {0}）",
+      schedEmpty: "予約ルールは設定されていません。",
+      schedEmergencyBtn: "すべて緊急停止",
+      schedBtnSkip: "次回スキップ",
+      schedBtnPause: "一時停止",
+      schedBtnResume: "再開",
+      schedBannerLead: "まもなく予約許可が開始 · {0}",
+      schedBannerMore: "ほか {0} 件",
+      schedBannerSkip: "今回をスキップ",
+      schedBannerPause: "ルール停止",
+      schedStatusPaused: "一時停止中",
+      schedStatusIdle: "未使用で自動停止",
+      schedStatusGrantChanged: "権限変更で自動停止",
+      schedStatusDone: "完了済み",
+      schedStatusSkipped: "次回スキップ済",
+      schedOnce: "単発",
+      schedDaily: "毎日",
+      schedWorkdays: "平日",
+      schedWeekends: "週末",
+      schedWeekdays: ["月", "火", "水", "木", "金", "土", "日"],
+      schedHoursUnit: "{0} 時間",
+      schedMinsUnit: "{0} 分",
+      schedToastSkipped: "次回の予約ウィンドウをスキップしました。",
+      schedToastPaused: "予約ルールを一時停止しました。",
+      schedToastResumed: "予約ルールを再開しました。",
+      schedToastStopped: "全予約を一時停止し、予約許可を取り消しました。",
       taskPlanFirst: "方針レビューあり",
       taskCriteriaCount: "検収 {0} 件",
       taskBoundaryCount: "境界 {0} 件",
@@ -706,6 +928,7 @@
       timedIdleBadge: "유휴",
       timedDaysShort: "{0}일",
       bannerMultiSuffix: "외 {0}개",
+      bannerMixedSandboxSuffix: "샌드박스 {0}개 포함",
       bannerKillBtn: "권한 회수",
       tmLeadMultiSandbox: "선택한 {0}개의 Muse 토큰이 지정 시간 동안 샌드박스 내 중·저위험 명령을 동시에 자동 승인합니다. 고위험·비샌드박스는 계속 수동 확인이 필요합니다.",
       tmSelectUngranted: "미허용 전체 선택",
@@ -718,7 +941,19 @@
       tmOverwriteHint: "선택한 항목 중 {0}개는 이미 활성 상태이며 이번 설정으로 갱신됩니다.",
       tmCustomDaysBtn: "직접 입력(일)",
       tmDaysUnit: "일 (1–7, 최대 7일)",
+      tmDaysUnitFull: "일 (1–3, 최대 72시간)",
       tmLongDaysConfirmLabel: "24시간 초과 샌드박스 자동 승인은 추가 확인이 필요합니다: 일수 숫자 \"{0}\" 입력",
+      tmLongFullDaysConfirmLabel: "24시간 초과 전체 허용은 추가 확인이 필요합니다: 일수 숫자 \"{0}\" 입력",
+      tmExposurePublicTitle: "현재 노출 범위: 공용 HTTPS",
+      tmExposureCloudflareTitle: "현재 노출 범위: Cloudflare 명명된 터널(공개)",
+      tmExposureFunnelTitle: "현재 노출 범위: Tailscale Funnel(공개)",
+      tmExposurePublicDesc: "전체 허용은 공용 엔드포인트에서 샌드박스 없는 원격 명령 실행을 허용합니다. 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
+      tmExposureFunnelDesc: "전체 허용은 공용 엔드포인트에서 샌드박스 없는 원격 명령 실행을 허용하며, 이 PC는 Tailnet에도 연결되어 있습니다(필요 시 파일 공유·원격 데스크톱 설정 점검). 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
+      tmExposureTailnetTitle: "현재 노출 범위: Tailnet 사설망",
+      tmExposureTailnetDesc: "같은 Tailnet 내 기기에서만 접근 가능하지만 프롬프트 인젝션과 동일 망 기기 접근 위험은 여전히 존재합니다(불필요한 파일 공유나 원격 데스크톱이 꺼져 있는지 확인하세요). 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
+      tmExposureLocalTitle: "현재 노출 범위: 로컬 연결",
+      tmExposureLocalDesc: "권한은 메모리에만 유지(재시작/일시 중지 시 초기화)되며 쓰기 제한 샌드박스와 고위험 확인을 건너뜁니다.",
+      tmPinMissingExtendedFull: "24시간을 초과하는 원격 전체 허용을 켜기 전에 대상 PC의 MuseLink「권한 → 원격 승인」에서 고위험 확인 비밀번호를 먼저 설정해 주세요.",
       rmTitle: "시간 제한 자동 승인 회수",
       rmLead: "자동 승인을 회수할 Muse를 선택하세요. 실행 중인 명령도 함께 중단할 수 있습니다.",
       rmListLabel: "활성 시간 제한 자동 승인",
@@ -743,6 +978,7 @@
       btnDeny: "거부",
       btnAllowOnce: "이번만 허용",
       btnAllowSession: "이 폴더 4시간 허용",
+      btnAdjust: "조정",
       btnRevoke: "권한 회수",
       btnDisableToken: "비활성화",
       tokenDisabled: "비활성화됨",
@@ -810,6 +1046,20 @@
       errPinInvalid: "확인 비밀번호가 올바르지 않습니다.",
       errPinLocked: "비밀번호 오류 횟수 초과로 5분간 잠겼습니다.",
       errSaveFailed: "호스트에 저장하지 못해 세션이 유지되고 있습니다. 다시 시도하세요.",
+      errTaskNotFound: "해당 협업 작업을 찾을 수 없거나 이미 삭제되었습니다.",
+      errTaskNotAwaitingApproval: "해당 협업 작업은 더 이상 확인 대기 상태가 아닙니다(다른 기기에서 처리되었을 수 있습니다).",
+      errTaskBeingDeleted: "해당 협업 작업을 삭제하는 중입니다. 잠시 후 새로고침하세요.",
+      errTaskApprovalExpired: "해당 협업 작업의 확인 요청이 만료되었습니다.",
+      errAgentTasksUnavailable: "대상 PC에서 로컬 Agent 협업 기능이 꺼져 있습니다.",
+      errTaskOrSpaceArchived: "이 작업 또는 스페이스가 보관되어 확인할 수 없습니다.",
+      errTaskApprovalConflict: "작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요.",
+      errFullSingleTokenOnly: "전체 허용은 Muse 토큰 하나씩만 활성화할 수 있습니다.",
+      errFullGrantConflict: "다른 Muse에 전체 허용이 이미 활성화되어 있습니다. 먼저 회수하세요.",
+      errTaskBusy: "작업이 처리 중입니다. 잠시 후 다시 시도하세요.",
+      errInternalError: "대상 PC에서 처리하지 못했습니다. 데스크톱 로그를 확인한 뒤 다시 시도하세요.",
+      errInvalidRequest: "요청이 올바르지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요.",
+      errForbidden: "이 기기에는 해당 작업을 수행할 권한이 없습니다.",
+      errGenericFallback: "작업을 완료하지 못했습니다. 잠시 후 다시 시도하세요.",
       errGeneric: "작업 실패: ",
       toastApproved: "승인 결정을 전송했습니다.",
       rmRevoked: "권한 {0}개 회수",
@@ -842,6 +1092,52 @@
       taskWorkspaceCopy: "독립 사본",
       taskWorkspaceInplace: "원본 폴더 수정",
       taskWorkspaceExternal: "외부 도구 관리",
+      taskReviewTitle: "협업 결정 대기",
+      taskReviewSub: "실행 계획 승인이나 완료 결과 검수를 여기서 처리할 수 있습니다(데스크톱과 실시간 동기화).",
+      taskReviewPlanBadge: "계획 승인 대기",
+      taskReviewResultBadge: "결과 검수 대기",
+      taskReviewFilesCount: "파일 {0}개",
+      taskReviewCommittedBadge: "로컬 커밋됨",
+      taskReviewUncommittedBadge: "미커밋 변경 있음",
+      taskReviewNotePlaceholder: "메모(반려 또는 수정 요청 시 필수)",
+      taskReviewNoteRequired: "반려 사유나 수정 요청 내용을 먼저 입력하세요.",
+      taskReviewBtnApprovePlan: "계획 승인",
+      taskReviewBtnRejectPlan: "계획 반려",
+      taskReviewBtnAccept: "검수 완료",
+      taskReviewBtnRevision: "수정 요청",
+      taskReviewToastDone: "결정이 데스크톱에 동기화되었습니다.",
+      errReviewVersionChanged: "계획이나 결과가 새로 제출되었습니다. 최신 내용을 확인한 뒤 다시 결정하세요.",
+      errScheduleWindowStarted: "해당 예약 창이 이미 시작되었습니다. 일시 중지하거나 긴급 중지해 주세요.",
+      errScheduleResumeDesktop: "권한 변경·미사용·완료로 중지된 규칙입니다. PC에서 확인한 뒤 다시 활성화해 주세요.",
+      errScheduleScopeChanged: "이 규칙에 연결된 토큰이나 폴더 권한이 변경되었습니다. PC에서 확인한 뒤 다시 활성화해 주세요.",
+      schedTitle: "예약 자동 허용",
+      schedSub: "상태 조회 및 PIN 없는 건너뛰기/일시 중지/긴급 중지를 지원합니다. 여기서 일시 중지했고 권한이 변하지 않은 규칙만 원격 재개할 수 있습니다(전체 허용은 PIN 필수·긴급 중지나 PC 중지는 PC에서 재개).",
+      schedHostTzHint: " (대상 PC 시간대 {0})",
+      schedEmpty: "설정된 예약 규칙이 없습니다.",
+      schedEmergencyBtn: "전체 긴급 중지",
+      schedBtnSkip: "다음 건너뛰기",
+      schedBtnPause: "일시 중지",
+      schedBtnResume: "재개",
+      schedBannerLead: "예약 자동 허용 곧 시작 · {0}",
+      schedBannerMore: "외 {0}건",
+      schedBannerSkip: "이번 건너뛰기",
+      schedBannerPause: "규칙 중지",
+      schedStatusPaused: "일시 중지됨",
+      schedStatusIdle: "미사용 자동 중지",
+      schedStatusGrantChanged: "권한 변경으로 중지",
+      schedStatusDone: "완료됨",
+      schedStatusSkipped: "다음 건너뜀",
+      schedOnce: "1회",
+      schedDaily: "매일",
+      schedWorkdays: "평일",
+      schedWeekends: "주말",
+      schedWeekdays: ["월", "화", "수", "목", "금", "토", "일"],
+      schedHoursUnit: "{0}시간",
+      schedMinsUnit: "{0}분",
+      schedToastSkipped: "다음 예약 창을 건너뛰었습니다.",
+      schedToastPaused: "예약 규칙을 일시 중지했습니다.",
+      schedToastResumed: "예약 규칙을 재개했습니다.",
+      schedToastStopped: "모든 예약을 중지하고 예약 허용을 회수했습니다.",
       taskPlanFirst: "계획 먼저 검토",
       taskCriteriaCount: "검수 {0}개",
       taskBoundaryCount: "경계 {0}개",
@@ -1179,15 +1475,62 @@
       case "device_limit":
         return d.errDeviceLimit;
       case "pin_required":
-        return d.errPinRequired;
+        return !(appState && appState.has_pin) && modalTier === "full" && getSelectedDurationSec() > 24 * 3600
+          ? d.tmPinMissingExtendedFull
+          : d.errPinRequired;
       case "pin_invalid":
         return d.errPinInvalid;
       case "pin_locked":
         return d.errPinLocked;
       case "save_failed":
         return d.errSaveFailed;
+      case "task_not_found":
+      case "task not found":
+        return d.errTaskNotFound;
+      case "task_not_awaiting_approval":
+      case "task is not awaiting approval":
+        return d.errTaskNotAwaitingApproval;
+      case "task_being_deleted":
+      case "task is being deleted":
+      case "task is already being deleted":
+        return d.errTaskBeingDeleted;
+      case "task_approval_expired":
+      case "approval expired":
+      case "task approval expired":
+        return d.errTaskApprovalExpired;
+      case "agent_tasks_unavailable":
+      case "agent tasks are disabled":
+        return d.errAgentTasksUnavailable;
+      case "task_or_space_archived":
+      case "task or space is archived":
+        return d.errTaskOrSpaceArchived;
+      case "task_approval_conflict":
+        return d.errTaskApprovalConflict;
+      case "full_single_token_only":
+        return d.errFullSingleTokenOnly;
+      case "full_grant_conflict":
+        return d.errFullGrantConflict;
+      case "task_busy":
+        return d.errTaskBusy;
+      case "internal_error":
+        return d.errInternalError;
+      case "invalid_request":
+        return d.errInvalidRequest;
+      case "review_version_required":
+      case "review_version_changed":
+      case "review version changed; refresh to inspect the latest submission":
+        return d.errReviewVersionChanged;
+      case "schedule_window_started":
+      case "schedule_no_future":
+        return d.errScheduleWindowStarted;
+      case "schedule_resume_requires_desktop":
+        return d.errScheduleResumeDesktop;
+      case "schedule_scope_changed":
+        return d.errScheduleScopeChanged;
+      case "forbidden":
+        return d.errForbidden;
       default:
-        return `${d.errGeneric}${code || "unknown"}`;
+        return d.errGenericFallback;
     }
   }
 
@@ -1302,6 +1645,7 @@
     $("pair-submit-btn").textContent = d.pairSubmit;
     $("pair-security-note").textContent = d.pairNote;
     $("task-pending-sub").textContent = d.taskPendingSub;
+    $("task-review-sub").textContent = d.taskReviewSub;
     renderHandoffNotice();
     $("pending-sub").textContent = d.pendingSub;
     $("recent-title").textContent = d.recentTitle;
@@ -1309,19 +1653,27 @@
     $("timed-title").textContent = d.timedTitle;
     $("timed-badge").textContent = d.timedBadge;
     $("timed-sub").textContent = d.timedSub;
+    $("scheduled-title").textContent = d.schedTitle;
+    $("scheduled-sub").textContent = d.schedSub;
+    $("scheduled-emergency-btn").textContent = d.schedEmergencyBtn;
     $("sessions-title").textContent = d.sessionsTitle;
     $("sessions-sub").textContent = d.sessionsSub;
     $("revoke-sessions-btn").textContent = d.sessionsRevokeAll;
     $("tokens-title").textContent = d.tokensTitle;
     $("tokens-sub").textContent = d.tokensSub;
     $("timed-add-btn").textContent = d.timedAddOther;
+    if (lastConnStatus) {
+      setConnBadge(lastConnStatus);
+    }
     updateModalCopy();
     if (!$("revoke-modal-backdrop").classList.contains("hidden")) {
       renderRevokeModal();
     }
   }
 
+  let lastConnStatus = null;
   function setConnBadge(status) {
+    lastConnStatus = status;
     const d = t();
     const el = $("conn-badge");
     if (status === "offline") {
@@ -1374,9 +1726,14 @@
     const info = document.createElement("div");
     info.className = "timed-banner-info";
     const title = document.createElement("span");
-    const extraSuffix = grants.length > 1
-      ? ` · ${d.bannerMultiSuffix.replace("{0}", String(lang === "zh-CN" ? grants.length : grants.length - 1))}`
-      : "";
+    const sandboxCount = grants.filter((g) => g.tier !== "full").length;
+    const fullCount = grants.length - sandboxCount;
+    let extraSuffix = "";
+    if (hasFull && sandboxCount > 0 && fullCount === 1) {
+      extraSuffix = ` · ${d.bannerMixedSandboxSuffix.replace("{0}", String(sandboxCount))}`;
+    } else if (grants.length > 1) {
+      extraSuffix = ` · ${d.bannerMultiSuffix.replace("{0}", String(lang === "zh-CN" ? grants.length : grants.length - 1))}`;
+    }
     title.textContent = `⚠ ${hasFull ? d.bannerFull : d.bannerSandbox} · ${leadGrant.token_label}${extraSuffix}`;
     const timer = document.createElement("span");
     timer.className = "banner-timer";
@@ -1394,6 +1751,548 @@
     banner.append(info, killBtn);
   }
 
+  async function refreshStateNow() {
+    const generation = session;
+    try {
+      const resp = await fetch("/approval/api/state", { credentials: "same-origin" });
+      if (generation !== session) return;
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (data && generation === session) applyState(data);
+      }
+    } catch (_) {}
+  }
+
+  function formatScheduleDuration(sec) {
+    const d = t();
+    if (sec % 3600 === 0) return d.schedHoursUnit.replace("{0}", String(sec / 3600));
+    if (sec >= 3600) {
+      const h = Math.floor(sec / 3600);
+      const m = Math.round((sec % 3600) / 60);
+      return `${d.schedHoursUnit.replace("{0}", String(h))} ${d.schedMinsUnit.replace("{0}", String(m))}`;
+    }
+    return d.schedMinsUnit.replace("{0}", String(Math.max(1, Math.round(sec / 60))));
+  }
+
+  function formatSchedulePattern(rule) {
+    const d = t();
+    const p = rule && rule.pattern;
+    if (!p) return "";
+    const dur = formatScheduleDuration(p.duration_sec || 0);
+    const pad = (n) => String(n).padStart(2, "0");
+    if (p.kind === "once") {
+      const dt = new Date(p.start_at_ms);
+      const stamp = `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+      return `${d.schedOnce} · ${stamp} · ${dur}`;
+    }
+    const days = Array.isArray(p.weekdays) ? p.weekdays : [];
+    const h = Math.floor((p.start_minute_of_day || 0) / 60);
+    const m = (p.start_minute_of_day || 0) % 60;
+    let dayText;
+    if (days.length === 7) dayText = d.schedDaily;
+    else if (days.length === 5 && days.every((v, i) => v === i + 1)) dayText = d.schedWorkdays;
+    else if (days.length === 2 && days[0] === 6 && days[1] === 7) dayText = d.schedWeekends;
+    else dayText = days.map((v) => (d.schedWeekdays && d.schedWeekdays[v - 1]) || String(v)).join("/");
+    return `${dayText} ${pad(h)}:${pad(m)} · ${dur}`;
+  }
+
+  function renderScheduleAlertBanner() {
+    const banner = $("schedule-alert-banner");
+    const alerts = (appState && appState.authenticated && appState.upcoming_alerts) || [];
+    if (alerts.length === 0) {
+      banner.classList.add("hidden");
+      banner.textContent = "";
+      return;
+    }
+    const d = t();
+    const lead = alerts[0];
+    banner.classList.remove("hidden");
+    banner.textContent = "";
+
+    const info = document.createElement("div");
+    info.className = "schedule-alert-info";
+
+    const pill = document.createElement("span");
+    pill.className = lead.tier === "full" ? "pill pill-risk-high" : "pill pill-outline-warn";
+    pill.textContent = lead.tier === "full" ? d.tierFullShort : d.tierSandboxShort;
+
+    const text = document.createElement("span");
+    text.textContent = d.schedBannerLead.replace("{0}", lead.label || lead.token_label || "");
+
+    const timer = document.createElement("span");
+    timer.className = "folder-row-meta";
+    timer.dataset.expiresAt = String(lead.start_at_ms);
+    timer.textContent = formatDuration(lead.start_at_ms - serverTime(), false);
+
+    info.append(pill, text, timer);
+    if (alerts.length > 1) {
+      const more = document.createElement("span");
+      more.className = "muted small";
+      more.textContent = d.schedBannerMore.replace("{0}", String(alerts.length - 1));
+      info.append(more);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "schedule-alert-actions";
+
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = "btn btn-outline btn-sm";
+    skipBtn.textContent = d.schedBannerSkip;
+    skipBtn.addEventListener("click", () => void handleScheduleAction(lead.rule_id, "skip-next", skipBtn, lead.start_at_ms));
+
+    const pauseBtn = document.createElement("button");
+    pauseBtn.type = "button";
+    pauseBtn.className = "btn btn-ghost btn-sm";
+    pauseBtn.textContent = d.schedBannerPause;
+    pauseBtn.addEventListener("click", () => void handleScheduleAction(lead.rule_id, "pause", pauseBtn));
+
+    actions.append(skipBtn, pauseBtn);
+    banner.append(info, actions);
+  }
+
+  let emergencyStopping = false;
+
+  function formatUtcOffset(offsetMin) {
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const abs = Math.abs(Math.trunc(offsetMin));
+    const pad = (n) => String(n).padStart(2, "0");
+    return `UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  }
+
+  function renderScheduledGrants() {
+    const d = t();
+    const rules = (appState && appState.scheduled_grants) || [];
+    const tampered = (appState && appState.scheduled_grants_tampered) || null;
+    const activeScheduled = ((appState && appState.timed_grants) || []).some((g) => Boolean(g.schedule_rule_id));
+    const hasEnabled = rules.some((r) => r.status === "enabled");
+    const hostOffset = appState && typeof appState.host_utc_offset_min === "number"
+      ? appState.host_utc_offset_min
+      : null;
+    const browserOffset = -new Date().getTimezoneOffset();
+    const tzHint = hostOffset !== null && hostOffset !== browserOffset && rules.length > 0 && d.schedHostTzHint
+      ? d.schedHostTzHint.replace("{0}", formatUtcOffset(hostOffset))
+      : "";
+    $("scheduled-sub").textContent = `${d.schedSub}${tzHint}`;
+
+    const emergencyBtn = $("scheduled-emergency-btn");
+    emergencyBtn.classList.toggle("hidden", !hasEnabled && !activeScheduled);
+    emergencyBtn.disabled = emergencyStopping;
+
+    const tamperedBox = $("scheduled-tampered-alert");
+    if (tampered) {
+      tamperedBox.textContent = tampered;
+      tamperedBox.classList.remove("hidden");
+    } else {
+      tamperedBox.textContent = "";
+      tamperedBox.classList.add("hidden");
+    }
+
+    const container = $("scheduled-list");
+    const preservedPins = new Map();
+    const activeEl = document.activeElement;
+    const focusedPinId =
+      activeEl && container.contains(activeEl) && activeEl.dataset && activeEl.dataset.schedulePinId
+        ? activeEl.dataset.schedulePinId
+        : null;
+    for (const input of container.querySelectorAll("input[data-schedule-pin-id]")) {
+      if (input.value) preservedPins.set(input.dataset.schedulePinId, input.value);
+    }
+    container.textContent = "";
+    if (rules.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = d.schedEmpty;
+      container.append(empty);
+      return;
+    }
+
+    const tokenLabels = new Map(
+      ((appState && appState.tokens) || []).map((tok) => [tok.id, tok.display_label || tok.muse_name || tok.note || tok.id]),
+    );
+
+    for (const rule of rules) {
+      const row = document.createElement("div");
+      row.className = "folder-row";
+
+      const left = document.createElement("div");
+      left.className = "folder-row-left";
+
+      const top = document.createElement("div");
+      top.className = "folder-row-inline";
+      const primary = document.createElement("span");
+      primary.className = "folder-row-primary";
+      primary.textContent = rule.label || tokenLabels.get(rule.token_id) || rule.token_id;
+      const tierPill = document.createElement("span");
+      tierPill.className = rule.tier === "full" ? "pill pill-risk-high" : "pill pill-outline-warn";
+      tierPill.textContent = rule.tier === "full" ? d.tierFullShort : d.tierSandboxShort;
+      top.append(primary, tierPill);
+
+      const statusLabel =
+        rule.status === "paused_user"
+          ? d.schedStatusPaused
+          : rule.status === "paused_idle"
+            ? d.schedStatusIdle
+            : rule.status === "paused_grant_changed"
+              ? d.schedStatusGrantChanged
+              : rule.status === "completed_once"
+                ? d.schedStatusDone
+                : null;
+      if (statusLabel) {
+        const stPill = document.createElement("span");
+        stPill.className = "pill pill-outline";
+        stPill.textContent = statusLabel;
+        top.append(stPill);
+      } else if (rule.skip_next_start_ms) {
+        const skipPill = document.createElement("span");
+        skipPill.className = "pill pill-outline";
+        skipPill.textContent = d.schedStatusSkipped;
+        top.append(skipPill);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "meta-line";
+      const tokName = tokenLabels.get(rule.token_id);
+      meta.textContent = rule.label && tokName
+        ? `${tokName} · ${formatSchedulePattern(rule)}`
+        : formatSchedulePattern(rule);
+
+      left.append(top, meta);
+      row.append(left);
+
+      if (rule.status === "enabled") {
+        const actions = document.createElement("div");
+        actions.className = "schedule-alert-actions";
+        if (!rule.skip_next_start_ms) {
+          const skipBtn = document.createElement("button");
+          skipBtn.type = "button";
+          skipBtn.className = "btn btn-outline btn-sm";
+          skipBtn.textContent = d.schedBtnSkip;
+          skipBtn.addEventListener("click", () => void handleScheduleAction(rule.id, "skip-next", skipBtn));
+          actions.append(skipBtn);
+        }
+        const pauseBtn = document.createElement("button");
+        pauseBtn.type = "button";
+        pauseBtn.className = "btn btn-ghost btn-sm";
+        pauseBtn.textContent = d.schedBtnPause;
+        pauseBtn.addEventListener("click", () => void handleScheduleAction(rule.id, "pause", pauseBtn));
+        actions.append(pauseBtn);
+        row.append(actions);
+      } else if (rule.status === "paused_user" && rule.paused_remotely) {
+        const actions = document.createElement("div");
+        actions.className = "schedule-alert-actions";
+        const needsConfiguredPin = rule.tier === "full" && !(appState && appState.has_pin);
+        let pinInput = null;
+        if (appState && appState.has_pin) {
+          pinInput = document.createElement("input");
+          pinInput.type = "password";
+          pinInput.className = "input";
+          pinInput.style.width = "136px";
+          pinInput.style.height = "30px";
+          pinInput.style.fontSize = "12px";
+          pinInput.placeholder = d.pinPlaceholder;
+          pinInput.autocomplete = "off";
+          pinInput.dataset.schedulePinId = rule.id;
+          if (preservedPins.has(rule.id)) pinInput.value = preservedPins.get(rule.id);
+          actions.append(pinInput);
+        }
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "btn btn-outline btn-sm";
+        resumeBtn.textContent = d.schedBtnResume;
+        if (needsConfiguredPin) {
+          resumeBtn.disabled = true;
+          resumeBtn.title = d.errPinMissing || "";
+        }
+        const doResume = () =>
+          void handleScheduleAction(rule.id, "resume", resumeBtn, undefined, pinInput ? pinInput.value : undefined);
+        resumeBtn.addEventListener("click", doResume);
+        if (pinInput) {
+          pinInput.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              doResume();
+            }
+          });
+        }
+        actions.append(resumeBtn);
+        row.append(actions);
+      }
+      container.append(row);
+    }
+    if (focusedPinId) {
+      for (const input of container.querySelectorAll("input[data-schedule-pin-id]")) {
+        if (input.dataset.schedulePinId === focusedPinId) {
+          input.focus();
+          break;
+        }
+      }
+    }
+  }
+
+  async function handleScheduleAction(ruleId, action, btn, expectedStartAtMs, pin) {
+    if (btn) btn.disabled = true;
+    try {
+      let body = {};
+      if (action === "skip-next" && typeof expectedStartAtMs === "number") {
+        body = { expected_start_at_ms: expectedStartAtMs };
+      } else if (action === "resume" && pin) {
+        body = { pin: pin };
+      }
+      await apiPost(`/approval/api/scheduled-grants/${encodeURIComponent(ruleId)}/${action}`, body);
+      await refreshStateNow();
+      const d = t();
+      showToast(
+        action === "skip-next"
+          ? d.schedToastSkipped
+          : action === "resume"
+            ? d.schedToastResumed
+            : d.schedToastPaused,
+      );
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(errorMessage(err && err.code));
+    }
+  }
+
+  async function handleEmergencyStopSchedules(btn) {
+    if (emergencyStopping) return;
+    emergencyStopping = true;
+    if (btn) btn.disabled = true;
+    try {
+      await apiPost("/approval/api/scheduled-grants/emergency-stop", { abort_running: false });
+      await refreshStateNow();
+      showToast(t().schedToastStopped);
+    } catch (err) {
+      showToast(errorMessage(err && err.code));
+    } finally {
+      emergencyStopping = false;
+      renderScheduledGrants();
+    }
+  }
+
+  function renderPendingTaskReviews() {
+    const d = t();
+    const list = (appState && appState.pending_task_reviews) || [];
+    const section = $("task-review-section");
+    const container = $("task-review-list");
+
+    if (list.length === 0) {
+      container.textContent = "";
+      section.classList.add("hidden");
+      return;
+    }
+
+    section.classList.remove("hidden");
+    $("task-review-title").textContent = `${d.taskReviewTitle}（${list.length}）`;
+    const needsPin = Boolean(appState && appState.has_pin);
+    const existingCards = new Map();
+    container.querySelectorAll("article.approval-card[data-review-key]").forEach((el) => {
+      if (el.dataset.reviewKey) existingCards.set(el.dataset.reviewKey, el);
+    });
+    const nextKeys = new Set();
+    const orderedCards = [];
+
+    const runId = (appState && appState.run_id != null) ? String(appState.run_id) : "";
+    for (const item of list) {
+      const reviewSeq = typeof item.review_seq === "number" ? item.review_seq : 0;
+      const reviewKey = `${runId}:${item.task_id}:${reviewSeq}:${needsPin ? "pin" : "nopin"}:${lang}`;
+      nextKeys.add(reviewKey);
+      const reused = existingCards.get(reviewKey);
+      if (reused) {
+        orderedCards.push(reused);
+        continue;
+      }
+
+      const card = document.createElement("article");
+      card.className = "approval-card";
+      card.dataset.reviewKey = reviewKey;
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "approval-meta-row";
+
+      const metaLeft = document.createElement("div");
+      metaLeft.className = "approval-meta-left";
+      const whoCol = document.createElement("div");
+      whoCol.className = "meta-col";
+      const whoLbl = document.createElement("span");
+      whoLbl.className = "meta-label";
+      whoLbl.textContent = d.museLabel;
+      const whoVal = document.createElement("span");
+      whoVal.className = "meta-value";
+      const worker = formatTargetWorkerLabel(item.worker_label) || item.worker_label || "";
+      whoVal.textContent = worker ? `${item.token_label || "Muse"} → ${worker}` : (item.token_label || "Muse");
+      whoCol.append(whoLbl, whoVal);
+
+      const cwdCol = document.createElement("div");
+      cwdCol.className = "meta-col";
+      const cwdLbl = document.createElement("span");
+      cwdLbl.className = "meta-label";
+      cwdLbl.textContent = d.cwdLabel;
+      const cwdVal = document.createElement("span");
+      cwdVal.className = "meta-value";
+      cwdVal.textContent = item.cwd ? `${item.root}/${item.cwd}` : item.root;
+      cwdCol.append(cwdLbl, cwdVal);
+      metaLeft.append(whoCol, cwdCol);
+
+      const badge = document.createElement("span");
+      badge.className = item.kind === "plan" ? "pill pill-risk-medium" : "pill pill-outline-warn";
+      badge.textContent = item.kind === "plan" ? d.taskReviewPlanBadge : d.taskReviewResultBadge;
+      metaRow.append(metaLeft, badge);
+      card.append(metaRow);
+
+      const cmdBlock = document.createElement("div");
+      cmdBlock.className = "approval-cmd-block";
+      const titleLbl = document.createElement("span");
+      titleLbl.className = "meta-label";
+      titleLbl.textContent = item.title;
+      const box = document.createElement("div");
+      box.className = "cmd-box";
+      const pre = document.createElement("pre");
+      pre.className = "cmd-text";
+      pre.textContent = item.summary || "";
+      box.append(pre);
+      cmdBlock.append(titleLbl, box);
+
+      const tags = document.createElement("div");
+      tags.className = "approval-tags";
+      if ((item.changed_files_count || 0) > 0) {
+        const filesPill = document.createElement("span");
+        filesPill.className = "pill pill-outline";
+        filesPill.textContent = d.taskReviewFilesCount.replace("{0}", String(item.changed_files_count));
+        tags.append(filesPill);
+      }
+      if (item.server_finalized_commit) {
+        const p = document.createElement("span");
+        p.className = "pill pill-outline";
+        p.textContent = d.taskReviewCommittedBadge;
+        tags.append(p);
+      } else if (item.has_uncommitted_changes) {
+        const p = document.createElement("span");
+        p.className = "pill pill-outline-warn";
+        p.textContent = d.taskReviewUncommittedBadge;
+        tags.append(p);
+      }
+      for (const w of item.warnings || []) {
+        const wp = document.createElement("span");
+        wp.className = "pill pill-risk-high";
+        wp.textContent = w;
+        tags.append(wp);
+      }
+      if (tags.childNodes.length > 0) cmdBlock.append(tags);
+
+      if (Array.isArray(item.items) && item.items.length > 0) {
+        const files = document.createElement("div");
+        files.className = "review-file-list";
+        for (const f of item.items) {
+          const fp = document.createElement("span");
+          fp.className = "item-mono";
+          fp.textContent = f;
+          files.append(fp);
+        }
+        cmdBlock.append(files);
+      }
+      card.append(cmdBlock);
+
+      const noteInput = document.createElement("input");
+      noteInput.type = "text";
+      noteInput.className = "input review-note-input";
+      noteInput.placeholder = d.taskReviewNotePlaceholder;
+      noteInput.dataset.reviewNoteId = `${item.task_id}:${reviewSeq}`;
+      card.append(noteInput);
+
+      let pinInput = null;
+      if (needsPin) {
+        const pinRow = document.createElement("div");
+        pinRow.className = "approval-pin-row";
+        pinInput = document.createElement("input");
+        pinInput.type = "password";
+        pinInput.className = "input";
+        pinInput.placeholder = d.pinPlaceholder;
+        pinInput.autocomplete = "off";
+        pinInput.dataset.reviewPinId = `${item.task_id}:${reviewSeq}`;
+        pinRow.append(pinInput);
+        card.append(pinRow);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "approval-actions";
+
+      const negativeAction = item.kind === "plan" ? "reject_plan" : "request_revision";
+      const positiveAction = item.kind === "plan" ? "approve_plan" : "accept";
+
+      const negBtn = document.createElement("button");
+      negBtn.type = "button";
+      negBtn.className = "btn btn-outline";
+      negBtn.textContent = item.kind === "plan" ? d.taskReviewBtnRejectPlan : d.taskReviewBtnRevision;
+      negBtn.addEventListener("click", () => {
+        if (!noteInput.value || !noteInput.value.trim()) {
+          noteInput.focus();
+          showToast(t().taskReviewNoteRequired);
+          return;
+        }
+        void handleDecideTaskReview(
+          item.task_id,
+          negativeAction,
+          noteInput.value,
+          pinInput ? pinInput.value : null,
+          reviewSeq,
+          card,
+        );
+      });
+
+      const posBtn = document.createElement("button");
+      posBtn.type = "button";
+      posBtn.className = "btn btn-primary";
+      posBtn.textContent = item.kind === "plan" ? d.taskReviewBtnApprovePlan : d.taskReviewBtnAccept;
+      posBtn.addEventListener("click", () =>
+        void handleDecideTaskReview(
+          item.task_id,
+          positiveAction,
+          noteInput.value,
+          pinInput ? pinInput.value : null,
+          reviewSeq,
+          card,
+        ),
+      );
+
+      actions.append(negBtn, posBtn);
+      card.append(actions);
+      orderedCards.push(card);
+    }
+
+    existingCards.forEach((el, key) => {
+      if (!nextKeys.has(key) && el.parentNode === container) {
+        container.removeChild(el);
+      }
+    });
+    for (let i = 0; i < orderedCards.length; i += 1) {
+      const card = orderedCards[i];
+      if (container.children[i] !== card) {
+        container.insertBefore(card, container.children[i] || null);
+      }
+    }
+  }
+
+  async function handleDecideTaskReview(taskId, action, message, pin, expectedReviewSeq, cardEl) {
+    const buttons = cardEl.querySelectorAll("button");
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      const res = await apiPost(`/approval/api/task-reviews/${encodeURIComponent(taskId)}/decide`, {
+        action,
+        message: message && message.trim() ? message.trim() : undefined,
+        pin: pin || undefined,
+        expected_review_seq: expectedReviewSeq,
+      });
+      if (res.state) applyState(res.state);
+      showToast(t().taskReviewToastDone);
+    } catch (err) {
+      buttons.forEach((b) => (b.disabled = false));
+      if (err && err.data && err.data.state) applyState(err.data.state);
+      showToast(errorMessage(err && err.code));
+    }
+  }
+
   function formatTargetWorkerLabel(raw) {
     if (!raw || typeof raw !== "string") return "";
     switch (raw.toLowerCase()) {
@@ -1405,6 +2304,12 @@
         return "Antigravity";
       case "cursor":
         return "Cursor";
+      case "workbuddy":
+        return "WorkBuddy";
+      case "codebuddy":
+        return "CodeBuddy";
+      case "dsh":
+        return "DeepSeek Harness";
       case "omp":
         return "omp";
       case "opencode":
@@ -1845,6 +2750,22 @@
         left.append(runChip);
       }
 
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.alignItems = "center";
+      actions.style.gap = "8px";
+      actions.style.flexShrink = "0";
+
+      if (appState && appState.exec_enabled && execTokens.some((tok) => tok.id === g.token_id)) {
+        const adjustBtn = document.createElement("button");
+        adjustBtn.type = "button";
+        adjustBtn.className = "btn btn-outline btn-sm";
+        adjustBtn.dataset.adjustTokenId = g.token_id;
+        adjustBtn.textContent = d.btnAdjust;
+        adjustBtn.addEventListener("click", () => openTimedModal(g.token_id, g.tier));
+        actions.append(adjustBtn);
+      }
+
       const revokeBtn = document.createElement("button");
       revokeBtn.type = "button";
       revokeBtn.className = "btn btn-ghost btn-sm";
@@ -1857,7 +2778,8 @@
         }
       });
 
-      row.append(left, revokeBtn);
+      actions.append(revokeBtn);
+      row.append(left, actions);
       container.append(row);
     }
 
@@ -2226,6 +3148,15 @@
       $("logout-btn").classList.add("hidden");
       $("notify-btn").classList.add("hidden");
       $("timed-banner").classList.add("hidden");
+      $("schedule-alert-banner").classList.add("hidden");
+      $("schedule-alert-banner").textContent = "";
+      $("task-review-section").classList.add("hidden");
+      $("task-review-list").textContent = "";
+      $("scheduled-list").textContent = "";
+      $("scheduled-emergency-btn").classList.add("hidden");
+      $("scheduled-emergency-btn").disabled = false;
+      emergencyStopping = false;
+      document.querySelectorAll('input[type="password"]').forEach((el) => { el.value = ""; });
       renderHandoffNotice();
       return;
     }
@@ -2270,10 +3201,13 @@
     $("notify-btn").classList.remove("hidden");
 
     renderBanner();
+    renderScheduleAlertBanner();
     renderHandoffNotice();
     renderPendingTasks();
+    renderPendingTaskReviews();
     renderPending();
     renderTimedGrants();
+    renderScheduledGrants();
     if (!$("timed-modal-backdrop").classList.contains("hidden")) updateModalCopy(true);
     renderSessions();
     renderTokens();
@@ -2745,14 +3679,17 @@
   function getSelectedDurationSec() {
     if (modalPreset !== "custom" && modalPreset !== "custom_days") return Number(modalPreset);
     const days = modalPreset === "custom_days";
+    const maxDays = modalTier === "full" ? 3 : 7;
     const raw = $(days ? "tm-days-input" : "tm-hours-input").value;
-    if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > (days ? 7 : 24) ||
-        (days && modalTier !== "sandbox")) return 0;
+    if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > (days ? maxDays : 24)) return 0;
     return Number(raw) * (days ? 86400 : 3600);
   }
 
   function getLongConfirmExpected() {
     const durSec = getSelectedDurationSec();
+    if (modalTier === "full" && durSec > 24 * 3600) {
+      return { required: true, kind: "full_days", expected: String(Math.round(durSec / 86400)) };
+    }
     if (modalTier === "full" && durSec > 4 * 3600) {
       return { required: true, kind: "hours", expected: String(Math.round(durSec / 3600)) };
     }
@@ -2914,21 +3851,36 @@
   let modalPreserveConflictError = false;
   let modalSubmitting = false;
   let modalGeneration = 0;
+  function resolveExposureChannel() {
+    var raw = appState && appState.exposure_channel;
+    if (
+      raw === "cloudflare_named" ||
+      raw === "tailscale_funnel" ||
+      raw === "tailscale_serve" ||
+      raw === "local"
+    ) {
+      return raw;
+    }
+    var exp = appState && appState.exposure;
+    if (exp === "tailnet") return "tailscale_serve";
+    if (exp === "local") return "local";
+    return "public";
+  }
+
   function updateModalCopy(fromPoll) {
     const d = t();
     const isFull = modalTier === "full";
-    if (isFull && modalPreset === "custom_days") {
-      modalPreset = "1800";
-    }
     const selectedIds = getSelectedGrantTokenIds();
     if (isFull && selectedIds.length > 1) selectedIds.length = 0;
     modalSelectedTokens = new Set(selectedIds);
+    const exposureChannel = resolveExposureChannel();
     const intent = JSON.stringify([
       expectedGrants(selectedIds),
       modalTier,
       modalPreset,
       $("tm-hours-input").value,
       $("tm-days-input").value,
+      exposureChannel,
     ]);
     if (modalIntent !== intent) {
       modalIntent = intent;
@@ -2970,9 +3922,10 @@
     $("tm-preset-3600").textContent = d.tmPreset60;
     $("tm-custom-btn").textContent = d.tmCustomBtn;
     $("tm-custom-days-btn").textContent = d.tmCustomDaysBtn;
-    $("tm-custom-days-btn").classList.toggle("hidden", isFull);
+    $("tm-custom-days-btn").classList.remove("hidden");
     $("tm-hours-unit").textContent = d.tmHoursUnit;
-    $("tm-days-unit").textContent = d.tmDaysUnit;
+    $("tm-days-input").max = isFull ? "3" : "7";
+    $("tm-days-unit").textContent = isFull ? d.tmDaysUnitFull : d.tmDaysUnit;
     $("tm-cap1-title").textContent = isFull ? d.tmCap1TitleFull : d.tmCap1TitleSandbox;
     $("tm-cap1-desc").textContent = isFull ? d.tmCap1DescFull : d.tmCap1DescSandbox;
     $("tm-cap2-title").textContent = isFull ? d.tmCap2TitleFull : d.tmCap2TitleSandbox;
@@ -2995,16 +3948,48 @@
     $("tm-tier-full").className = `seg-btn ${isFull ? "active" : ""}`;
 
     $("tm-custom-wrap").classList.toggle("hidden", modalPreset !== "custom");
-    $("tm-custom-days-wrap").classList.toggle("hidden", isFull || modalPreset !== "custom_days");
+    $("tm-custom-days-wrap").classList.toggle("hidden", modalPreset !== "custom_days");
+
+    const exposureCallout = $("tm-exposure-callout");
+    exposureCallout.classList.toggle("hidden", !isFull);
+    if (isFull) {
+      const channel = exposureChannel;
+      const isPublic = channel === "public" || channel === "cloudflare_named" || channel === "tailscale_funnel";
+      exposureCallout.className = `exposure-callout ${isPublic ? "exposure-callout-public" : "exposure-callout-tailnet"}`;
+      $("tm-exposure-title").textContent = channel === "cloudflare_named"
+        ? d.tmExposureCloudflareTitle
+        : channel === "tailscale_funnel"
+          ? d.tmExposureFunnelTitle
+          : isPublic
+            ? d.tmExposurePublicTitle
+            : channel === "tailscale_serve"
+              ? d.tmExposureTailnetTitle
+              : d.tmExposureLocalTitle;
+      $("tm-exposure-desc").textContent = channel === "tailscale_funnel"
+        ? d.tmExposureFunnelDesc
+        : isPublic
+          ? d.tmExposurePublicDesc
+          : channel === "tailscale_serve"
+            ? d.tmExposureTailnetDesc
+            : d.tmExposureLocalDesc;
+    }
 
     const durSec = getSelectedDurationSec();
     const longConfirm = getLongConfirmExpected();
     $("tm-long-confirm-field").classList.toggle("hidden", !longConfirm.required);
     if (longConfirm.required) {
-      const tpl = longConfirm.kind === "days" ? d.tmLongDaysConfirmLabel : d.tmLongConfirmLabel;
+      const tpl = longConfirm.kind === "full_days"
+        ? d.tmLongFullDaysConfirmLabel
+        : longConfirm.kind === "days"
+          ? d.tmLongDaysConfirmLabel
+          : d.tmLongConfirmLabel;
       $("tm-long-confirm-label").textContent = tpl.replace("{0}", longConfirm.expected);
       $("tm-long-confirm-input").placeholder = d.tmLongConfirmPlaceholder.replace("{0}", longConfirm.expected);
     }
+    const mandatoryPinMissing = isFull && durSec > 24 * 3600 && !(appState && appState.has_pin);
+    const pinMissingNotice = $("tm-pin-missing-notice");
+    pinMissingNotice.classList.toggle("hidden", !mandatoryPinMissing);
+    pinMissingNotice.textContent = mandatoryPinMissing ? d.tmPinMissingExtendedFull : "";
     const needsPin = Boolean(appState && appState.has_pin && (isFull || durSec > 24 * 3600));
     $("tm-pin-field").classList.toggle("hidden", !needsPin);
 
@@ -3020,7 +4005,13 @@
   function startModalCountdownIfNeeded() {
     clearInterval(modalCountdownTimer);
     const durSec = getSelectedDurationSec();
-    modalCountdownLeft = modalTier === "full" || durSec > 24 * 3600 ? 5 : durSec > 3600 ? 3 : 0;
+    modalCountdownLeft = modalTier === "full" && durSec > 24 * 3600
+      ? 8
+      : modalTier === "full" || durSec > 24 * 3600
+        ? 5
+        : durSec > 3600
+          ? 3
+          : 0;
     updateModalConfirmState();
     if (modalCountdownLeft > 0) {
       modalCountdownTimer = setInterval(() => {
@@ -3039,8 +4030,9 @@
     const durSec = getSelectedDurationSec();
     const longConfirm = getLongConfirmExpected();
     const longConfirmOk = !longConfirm.required || $("tm-long-confirm-input").value.trim() === longConfirm.expected;
+    const mandatoryPinMissing = isFull && durSec > 24 * 3600 && !(appState && appState.has_pin);
     const needsPin = Boolean(appState && appState.has_pin && (isFull || durSec > 24 * 3600));
-    const pinOk = !needsPin || $("tm-pin-input").value.trim().length > 0;
+    const pinOk = !mandatoryPinMissing && (!needsPin || $("tm-pin-input").value.trim().length > 0);
     const btn = $("tm-confirm-btn");
     btn.className = `btn ${isFull ? "btn-danger-confirm" : "btn-warn-confirm"}`;
     const isCustom = modalPreset === "custom" || modalPreset === "custom_days";
@@ -3062,7 +4054,8 @@
   }
 
   let timedModalTrigger = null;
-  function openTimedModal() {
+  let timedModalTriggerTokenId = null;
+  function openTimedModal(presetTokenId, presetTier) {
     timedModalTrigger = document.activeElement;
     const tokens = getExecTokens();
     modalIntent = null;
@@ -3070,10 +4063,19 @@
       showToast(t().tmNoExecToken);
       return;
     }
-    const activeIds = new Set(((appState && appState.timed_grants) || []).map((g) => g.token_id));
-    const preferred = tokens.find((tok) => !activeIds.has(tok.id)) || tokens[0];
-    modalSelectedTokens = new Set([preferred.id]);
-    modalTier = "sandbox";
+    const targetId = typeof presetTokenId === "string" && tokens.some((tok) => tok.id === presetTokenId)
+      ? presetTokenId
+      : null;
+    timedModalTriggerTokenId = targetId;
+    if (targetId) {
+      modalSelectedTokens = new Set([targetId]);
+      modalTier = presetTier === "full" ? "full" : "sandbox";
+    } else {
+      const activeIds = new Set(((appState && appState.timed_grants) || []).map((g) => g.token_id));
+      const preferred = tokens.find((tok) => !activeIds.has(tok.id)) || tokens[0];
+      modalSelectedTokens = new Set([preferred.id]);
+      modalTier = "sandbox";
+    }
     modalPreset = "1800";
     $("tm-hours-input").value = "2";
     $("tm-days-input").value = "3";
@@ -3097,8 +4099,29 @@
     clearInterval(modalCountdownTimer);
     const wasOpen = !$("timed-modal-backdrop").classList.contains("hidden");
     $("timed-modal-backdrop").classList.add("hidden");
-    if (wasOpen && timedModalTrigger) timedModalTrigger.focus();
+    if (wasOpen) {
+      if (timedModalTrigger && timedModalTrigger.isConnected) {
+        timedModalTrigger.focus();
+      } else if (timedModalTriggerTokenId) {
+        const candidates = $("timed-list").querySelectorAll("[data-adjust-token-id]");
+        let nextBtn = null;
+        for (let i = 0; i < candidates.length; i++) {
+          if (candidates[i].dataset.adjustTokenId === timedModalTriggerTokenId) {
+            nextBtn = candidates[i];
+            break;
+          }
+        }
+        if (nextBtn) {
+          nextBtn.focus();
+        } else if ($("timed-switch")) {
+          $("timed-switch").focus();
+        }
+      } else if ($("timed-switch")) {
+        $("timed-switch").focus();
+      }
+    }
     timedModalTrigger = null;
+    timedModalTriggerTokenId = null;
   }
 
   async function submitTimedModal() {
@@ -3442,7 +4465,7 @@
       openTimedModal();
     }
   });
-  $("timed-add-btn").addEventListener("click", openTimedModal);
+  $("timed-add-btn").addEventListener("click", () => openTimedModal());
 
   $("revoke-sessions-btn").addEventListener("click", () => void handleRevokeSessions(null, null));
   $("tm-close-btn").addEventListener("click", closeTimedModal);
@@ -3469,9 +4492,6 @@
     const btn = e.target.closest("[data-tier]");
     if (!btn || btn.dataset.tier === modalTier) return;
     modalTier = btn.dataset.tier;
-    if (modalTier === "full" && modalPreset === "custom_days") {
-      modalPreset = "1800";
-    }
     updateModalCopy();
   });
 
@@ -3523,6 +4543,9 @@
   });
   $("rm-abort-checkbox").addEventListener("change", renderRevokeModal);
   $("rm-sessions-checkbox").addEventListener("change", renderRevokeModal);
+  $("scheduled-emergency-btn").addEventListener("click", () =>
+    void handleEmergencyStopSchedules($("scheduled-emergency-btn")),
+  );
 
   bootstrap();
 })();

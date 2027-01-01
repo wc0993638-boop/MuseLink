@@ -150,6 +150,8 @@ export interface PreviousAttempt {
   diff_stat: string;
   worktree_preserved: boolean;
 }
+export type AgentTaskRole = "assistant_only" | "dispatch_only" | "full_collab";
+
 export interface AgentTokenScopes {
   search: boolean;
   read: boolean;
@@ -168,6 +170,8 @@ export interface AgentTokenView {
   enabled: boolean;
   scopes: AgentTokenScopes;
   agent_task_inbox_mode?: AgentTaskInboxMode;
+  agent_task_role?: AgentTaskRole;
+  require_task_approval?: boolean;
   roots: string[] | null;
   created_at: string;
   last_used_at: string | null;
@@ -180,17 +184,73 @@ export interface AgentTokenView {
   has_effective_grant: boolean;
   has_pending_secret: boolean;
 }
+export type EvidenceSource = "self_reported" | "system_verified" | "peer_reviewed";
+export interface SpaceGovernanceInput {
+  default_out_of_scope: string[];
+  default_max_handoffs: number | null;
+  default_max_revisions: number | null;
+  default_timeout_sec: number | null;
+  guardrails: string[];
+}
+export type AdviceStance = "support" | "caution" | "concern";
+export interface AssistantAdvice {
+  id: string;
+  actor: string;
+  stance: AdviceStance;
+  summary: string;
+  referenced_guardrails?: string[];
+  suggested_options?: string[];
+  task_status?: AgentTaskStatus | null;
+  created_at: string;
+}
+export type AcceptanceMode = "user" | "muse" | "auto_when_clean";
+export interface SpacePolicy {
+  inbox_mode?: AgentTaskInboxMode | null;
+  workspace_mode?: WorkspaceMode | null;
+  default_worker?: TargetWorker | null;
+  acceptance_mode?: AcceptanceMode | null;
+  force_plan_review?: boolean | null;
+  disable_auto_cli?: boolean | null;
+}
+export interface EffectivePolicy {
+  inbox_mode: AgentTaskInboxMode;
+  workspace_mode: WorkspaceMode;
+  default_worker?: TargetWorker | null;
+  acceptance_mode: AcceptanceMode;
+  force_plan_review: boolean;
+  disable_auto_cli?: boolean;
+}
+export interface BatchAcceptSkipped {
+  task_id: string;
+  reason: string;
+}
+export interface BatchAcceptItem {
+  task_id: string;
+  expected_space_id: string;
+  expected_change_seq: number;
+}
+export interface BatchAcceptOutcome {
+  accepted_ids: string[];
+  skipped: BatchAcceptSkipped[];
+}
 export interface TaskSpace {
   space_id: string;
   name: string;
   description?: string | null;
   default_root?: string | null;
   default_cwd_rel?: string | null;
+  default_out_of_scope?: string[];
+  default_max_handoffs?: number | null;
+  default_max_revisions?: number | null;
+  default_timeout_sec?: number | null;
+  guardrails?: string[];
+  policy?: SpacePolicy | null;
   archived: boolean;
   created_at: string;
   updated_at: string;
 }
 export interface TaskSpaceSummary extends TaskSpace {
+  effective_policy?: EffectivePolicy;
   total_tasks: number;
   active_tasks: number;
   archived_tasks: number;
@@ -270,10 +330,78 @@ export interface ConnectedMcpClient {
   last_seen_at: string;
   request_count: number;
 }
+export interface DiscoveredMcpClientView {
+  slug: string;
+  client_name: string;
+  version?: string | null;
+  last_seen_at: string;
+  request_count: number;
+  exposed_to_muse: boolean;
+}
+export type MeshAuditSeverity = "ok" | "info" | "warning";
+export interface MeshAuditPortFinding {
+  port: number;
+  service: string;
+  exposed_non_loopback: boolean;
+  bind_summary: string;
+}
+export interface MeshAuditCommandHint {
+  title: string;
+  description: string;
+  command: string;
+}
+export type PortScanCoverage = "complete" | "partial" | "failed";
+export interface MeshAuditReport {
+  platform: string;
+  checked_at: string;
+  severity: MeshAuditSeverity;
+  tailscale_installed: boolean;
+  tailscale_running: boolean;
+  exposure_mode: string;
+  peer_count: number;
+  port_scan_coverage?: PortScanCoverage;
+  health_warnings: string[];
+  risky_ports: MeshAuditPortFinding[];
+  hints: MeshAuditCommandHint[];
+}
+export type EnqueueHookAction =
+  | { kind: "loopback_webhook"; url: string }
+  | { kind: "local_command"; program: string; args: string[] };
+export interface EnqueueHookRule {
+  id: string;
+  label: string;
+  enabled: boolean;
+  space_ids: string[];
+  target_workers: string[];
+  cooldown_sec: number;
+  action: EnqueueHookAction;
+}
+export interface EnqueueHooksConfig {
+  enabled: boolean;
+  rules: EnqueueHookRule[];
+}
+export interface EnqueueHookRunView {
+  rule_id: string;
+  queued_seq: number;
+  rule_label: string;
+  task_id: string;
+  event: string;
+  status: string;
+  duration_ms: number;
+  detail?: string | null;
+  triggered_at: string;
+}
+export interface EnqueueHooksSnapshot {
+  config: EnqueueHooksConfig;
+  recent_runs: EnqueueHookRunView[];
+}
 export type LocalCliTool = "claude" | "codex" | "antigravity";
 export type TargetWorker =
   | LocalCliTool
   | "cursor"
+  | "workbuddy"
+  | "codebuddy"
+  | "dsh"
   | "omp"
   | "opencode"
   | "windsurf"
@@ -293,7 +421,7 @@ export interface DetectedCliTool {
 export interface CliRunView {
   task_id: string;
   tool: LocalCliTool;
-  state: "starting" | "running" | "exited" | "failed" | "stopped" | string;
+  state: "starting" | "running" | "verifying" | "exited" | "failed" | "stopped" | string;
   started_at: string;
   finished_at?: string | null;
   exit_code?: number | null;
@@ -318,6 +446,7 @@ export interface AgentTasksSnapshot {
   mcp_last_seen_at?: string | null;
   mcp_last_auth_error_at?: string | null;
   mcp_clients?: ConnectedMcpClient[];
+  discovered_mcp_clients?: DiscoveredMcpClientView[];
   connected_mcp_workers?: TargetWorker[];
   default_workspace_mode: WorkspaceMode;
   inbox_mode?: AgentTaskInboxMode;
@@ -369,6 +498,7 @@ export interface ClarificationQuestion {
   recommended_index?: number | null;
   asked_at: string;
   answer?: string | null;
+  selected_option_index?: number | null;
   answered_by?: string | null;
   answered_at?: string | null;
 }
@@ -381,6 +511,8 @@ export interface RevisionFeedback {
 }
 export interface GitEvidence {
   git_available: boolean;
+  has_uncommitted_changes?: boolean;
+  server_finalized_commit?: boolean;
   workspace_mode: WorkspaceMode;
   branch?: string | null;
   base_commit?: string | null;
@@ -401,8 +533,18 @@ export interface TaskResult {
   worker?: WorkerIdentity | null;
   git_evidence: GitEvidence;
   handoff_files?: HandoffFileEntry[];
-  verification_runs: Array<{ command: string; exit_code: number; summary: string }>;
-  checklist: Array<{ criterion: string; status: "passed" | "failed" | "blocked"; evidence: string }>;
+  verification_runs: Array<{
+    command: string;
+    exit_code: number;
+    summary: string;
+    source?: EvidenceSource;
+  }>;
+  checklist: Array<{
+    criterion: string;
+    status: "passed" | "failed" | "blocked";
+    evidence: string;
+    source?: EvidenceSource;
+  }>;
   failed_attempts?: FailedAttempt[];
   unverified?: string[];
   side_effects?: SideEffectRecord[];
@@ -485,6 +627,11 @@ export interface CliModelChoices {
 }
 
 export interface TaskDetailView {
+  space_default_worker?: TargetWorker | null;
+  effective_acceptance_mode?: AcceptanceMode;
+  effective_require_plan_review?: boolean;
+  result_ack_required?: boolean;
+  result_acked_at?: string | null;
   target_worker?: TargetWorker | null;
   effective_target_worker?: TargetWorker | null;
   routing_override?: TargetWorker | null;
@@ -507,6 +654,7 @@ export interface TaskDetailView {
   to?: TaskEndpoint;
   messages?: TaskMessage[];
   last_change_seq?: number;
+  active_review_seq?: number;
   muse_ack_note?: string | null;
   muse_acked_at?: string | null;
   muse_result?: MuseResult | null;
@@ -536,9 +684,17 @@ export interface TaskDetailView {
   approved_by?: string | null;
   plan?: TaskPlan | null;
   clarifications: ClarificationQuestion[];
+  assistant_advices?: AssistantAdvice[];
   revisions: RevisionFeedback[];
   latest_result?: TaskResult | null;
+  advice_eval_count?: number;
+  auto_continue_count?: number;
+  auto_continue_pending?: boolean;
+  last_claim_drift_notices?: string[];
+  last_claim_stale_context_refs?: string[];
   terminal_reason?: string | null;
+  needs_attention?: boolean;
+  attention_reason?: string | null;
   events: TaskEvent[];
   created_at: string;
   updated_at: string;
@@ -611,6 +767,7 @@ export interface RunningJobView {
   started_at_ms: number;
 }
 export interface TimedGrantView {
+  schedule_rule_id?: string | null;
   grant_id: string;
   token_id: string;
   token_label: string;
@@ -623,6 +780,59 @@ export interface TimedGrantView {
   running_preview?: string | null;
   running_job_items?: RunningJobView[];
   active_sessions: number;
+}
+export type ScheduleRuleStatus =
+  | "enabled"
+  | "paused_user"
+  | "paused_idle"
+  | "paused_grant_changed"
+  | "completed_once";
+export type SchedulePattern =
+  | { kind: "once"; start_at_ms: number; duration_sec: number }
+  | { kind: "recurring"; weekdays: number[]; start_minute_of_day: number; duration_sec: number };
+export interface ScheduledGrantDraft {
+  id: string | null;
+  label: string | null;
+  token_id: string;
+  tier: TimedGrantTier;
+  pattern: SchedulePattern;
+  mute_pre_alert: boolean;
+  expected_revision?: number | null;
+  expected_updated_at_ms?: number | null;
+}
+export interface ScheduledGrantView {
+  id: string;
+  label: string | null;
+  token_id: string;
+  tier: TimedGrantTier;
+  pattern: SchedulePattern;
+  status: ScheduleRuleStatus;
+  rule_revision?: number;
+  skip_next_start_ms: number | null;
+  mute_pre_alert: boolean;
+  idle_windows_count: number;
+  idle_since_ms: number | null;
+  last_activated_at_ms: number | null;
+  last_skipped_reason: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+export interface UpcomingAlert {
+  rule_id: string;
+  label: string | null;
+  token_id: string;
+  token_label: string;
+  tier: TimedGrantTier;
+  start_at_ms: number;
+  duration_sec: number;
+  starts_in_sec: number;
+  muted: boolean;
+}
+export interface ScheduledGrantsSnapshot {
+  rules: ScheduledGrantView[];
+  upcoming_alerts: UpcomingAlert[];
+  tampered_alert: string | null;
+  storage_backend: string;
 }
 export interface RevokeTimedOutcome {
   revoked_grants: number;
@@ -712,12 +922,14 @@ export interface Snapshot {
   pending_connection_switch?: ConnectionSwitchView | null;
   exec_sessions: SessionGrantView[];
   timed_grants: TimedGrantView[];
+  scheduled_grants?: ScheduledGrantsSnapshot;
+  enqueue_hooks?: EnqueueHooksSnapshot;
   recent_execs: RecentExecView[];
   agent_tasks?: AgentTasksSnapshot;
   cli_runner?: CliRunnerSnapshot;
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; floating_icon_enabled?: boolean; task_notifications_enabled?: boolean; floating_name_override?: string | null; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; muselink_code_control_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_allowed_auto_tools?: LocalCliTool[] | null; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_models?: Partial<Record<LocalCliTool, string>>; agent_task_cli_efforts?: Partial<Record<LocalCliTool, string>>; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; task_notifications_enabled?: boolean; floating_icon_enabled?: boolean; floating_name_override?: string | null; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; muselink_code_control_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_allowed_auto_tools?: LocalCliTool[] | null; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_models?: Partial<Record<LocalCliTool, string>>; agent_task_cli_efforts?: Partial<Record<LocalCliTool, string>>; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings; health_poll_interval_sec?: number | null; exposed_custom_mcp_workers?: string[]; enqueue_hooks?: EnqueueHooksConfig };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };
@@ -870,6 +1082,7 @@ export function useBridge() {
   const fastPoll = snapshot?.index_status?.state === "indexing"
     || Boolean(snapshot?.file_access && snapshot.file_access.search !== "off" && snapshot.index_status?.state === "waiting")
     || Boolean(snapshot?.pending_approvals?.length)
+    || Boolean(snapshot?.scheduled_grants?.upcoming_alerts?.length)
     || Boolean(snapshot?.remote_approval?.pending_pairing);
   const toolMissing = Boolean(
     snapshot

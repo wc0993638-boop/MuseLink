@@ -1,6 +1,12 @@
 import { targetWorkerMeta } from "@/lib/cli-tools";
 import type { Language, Translate } from "@/lib/i18n";
-import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
+import type {
+  AdviceStance,
+  AgentTaskStatus,
+  AssistantAdvice,
+  TaskDetailView,
+  TaskEndpoint,
+} from "@/lib/use-bridge";
 
 export const TERMINAL_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "completed",
@@ -217,10 +223,26 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("发起澄清提问");
     case "clarification_answered":
       return t("已答复澄清");
+    case "assistant_advised":
+      return t("提交预审意见");
+    case "queued_unclaimed_timeout":
+      return t("排队超时未认领");
+    case "auto_continue_queued":
+      return t("自动续跑已排队");
     case "result_submitted":
       return t("提交执行结果");
     case "accepted":
       return t("验收通过");
+    case "auto_accepted":
+      return t("自动验收通过");
+    case "auto_accept_fallback":
+      return t("已回退人工验收");
+    case "advice_forwarded":
+      return t("已转交执行 Agent 核实助理意见");
+    case "worktree_server_committed":
+      return t("已由 MuseLink 在独立副本分支本地提交");
+    case "result_acked":
+      return t("Muse 已签收结果");
     case "revision_requested":
       return t("要求返工修改");
     case "escalated_to_user":
@@ -284,13 +306,71 @@ export function formatEventKind(t: Translate, kind: string): string {
   }
 }
 
-export function formatEventActor(t: Translate, actor: string): string {
-  if (actor === "desktop:local" || actor.startsWith("user:")) return t("你");
-  if (actor.startsWith("remote:") || actor.startsWith("remote_web:")) return t("远程审批台");
-  if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
-  if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
-  if (actor.startsWith("system:")) return t("系统");
-  return actor;
+export interface EventActorContext {
+  museLabel?: string | null;
+  tokenId?: string | null;
+  workerLabel?: string | null;
+  workerId?: string | null;
+  workerKind?: string | null;
+}
+
+const KNOWN_WORKER_PREFIXES: Record<string, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  claude_code: "Claude Code",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  workbuddy: "WorkBuddy",
+  codebuddy: "CodeBuddy",
+  dsh: "DeepSeek Harness",
+  omp: "Oh My Pi",
+  opencode: "OpenCode",
+  windsurf: "Windsurf",
+  cline: "Cline",
+};
+
+export function formatEventActor(
+  t: Translate,
+  actor: string,
+  context?: EventActorContext,
+): string {
+  const trimmed = actor.trim();
+  if (!trimmed) return t("系统");
+  if (trimmed === "desktop:local" || trimmed.startsWith("user:")) return t("你");
+  if (trimmed.startsWith("remote:") || trimmed.startsWith("remote_web:")) return t("远程审批台");
+  if (trimmed === "policy:auto_accept_when_clean") return t("自动验收策略");
+  if (trimmed === "system" || trimmed.startsWith("system:")) return t("系统");
+  if (trimmed.startsWith("muse:")) {
+    const rest = trimmed.slice(5).trim();
+    if (!rest) return context?.museLabel?.trim() || "Muse";
+    if (context?.tokenId && rest === context.tokenId && context.museLabel?.trim()) {
+      return context.museLabel.trim();
+    }
+    if (rest.startsWith("tok_")) return "Muse";
+    return rest;
+  }
+  if (trimmed.startsWith("worker:")) {
+    const rest = trimmed.slice(7).trim();
+    if (context?.workerId && rest === context.workerId && context.workerLabel?.trim()) {
+      return context.workerLabel.trim();
+    }
+    return rest || context?.workerLabel?.trim() || t("本机 Agent");
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    const prefix = trimmed.slice(0, colonIdx).toLowerCase();
+    const rest = trimmed.slice(colonIdx + 1).trim();
+    if (context?.workerId && rest === context.workerId && context.workerLabel?.trim()) {
+      return context.workerLabel.trim();
+    }
+    if (prefix in KNOWN_WORKER_PREFIXES) {
+      if (context?.workerKind?.toLowerCase() === prefix && context.workerLabel?.trim()) {
+        return context.workerLabel.trim();
+      }
+      return KNOWN_WORKER_PREFIXES[prefix];
+    }
+  }
+  return trimmed;
 }
 
 /** 将后端事件中的标准内部标识转换为四语可读文案；未知内容交由 diagnostic 兜底 */
@@ -309,6 +389,12 @@ export function formatEventDetail(
       return "Codex";
     case "antigravity":
       return "Antigravity";
+    case "workbuddy":
+      return "WorkBuddy";
+    case "codebuddy":
+      return "CodeBuddy";
+    case "dsh":
+      return "DeepSeek Harness";
     case "completed":
       return t("已完成");
     case "failed":
@@ -328,7 +414,45 @@ export function formatEventDetail(
       return t("超过确认时限，已自动过期");
     case "awaiting local or remote approval before delivery to Muse":
       return t("等待本地或远程确认后送达 Muse");
+    case "concern":
+      return t("存在偏差");
+    case "caution":
+      return t("需留意");
+    case "support":
+      return t("建议通过");
+    case "queued unclaimed > 180s":
+      return t("排队超过 3 分钟未被认领");
     default: {
+      const stancePrefix = /^\[(concern|caution|support)\]\s*(.*)$/i.exec(trimmed);
+      if (stancePrefix) {
+        const stanceKey = stancePrefix[1].toLowerCase();
+        const stanceText =
+          stanceKey === "concern"
+            ? t("存在偏差")
+            : stanceKey === "caution"
+              ? t("需留意")
+              : t("建议通过");
+        const rest = stancePrefix[2]?.trim();
+        return rest ? `${stanceText} · ${rest}` : stanceText;
+      }
+      const reasonMap: Record<string, string> = {
+        git_unavailable: t("未检测到可用 Git 仓库"),
+        evidence_incomplete: t("Git 证据采集不完整"),
+        uncommitted_changes_pending_finalization: t("存在未提交改动待人工定稿"),
+        preexisting_dirty_baseline: t("仓库存在原有未提交改动"),
+        drift_warnings_present: t("存在代码漂移警告"),
+        sensitive_paths_touched: t("触及敏感路径"),
+        out_of_scope_paths_touched: t("改动超出约定范围"),
+        unverified_items_present: t("存在待验证项"),
+        checklist_not_passed: t("自检清单存在未通过项"),
+        irreversible_side_effects: t("存在不可逆副作用"),
+      };
+      if (trimmed && trimmed.split(",").every((part) => part.trim() in reasonMap)) {
+        return trimmed
+          .split(",")
+          .map((part) => reasonMap[part.trim()])
+          .join(" · ");
+      }
       const handoffLimit = /^max handoffs \((\d+)\) reached; escalated to user$/i.exec(trimmed);
       if (handoffLimit) {
         return t("任务已达到最大交接次数上限（{0} 次），已暂停自动转手，请确认是否继续或人工介入。", handoffLimit[1]);
@@ -353,8 +477,17 @@ export function buildAgentPickupPrompt(
   task: TaskDetailView,
   spaceLabel: string,
 ): string {
-  const isResume = Boolean(task.previous_attempt);
-  const worktreePreserved = Boolean(task.previous_attempt?.worktree_preserved);
+  const isResume = Boolean(
+    task.previous_attempt ||
+      task.auto_continue_pending ||
+      (task.auto_continue_count ?? 0) > 0,
+  );
+  const worktreePreserved = Boolean(
+    task.previous_attempt?.worktree_preserved ||
+      (task.workspace_mode === "managed_worktree" &&
+        task.worktree_branch &&
+        !task.worktree_cleaned),
+  );
   const hasNotes =
     Boolean(task.failed_attempts && task.failed_attempts.length > 0) ||
     Boolean(task.side_effects && task.side_effects.length > 0);
@@ -363,6 +496,9 @@ export function buildAgentPickupPrompt(
   const cwdHint = task.effective_cwd || task.source_cwd;
   const targetWorker = task.effective_target_worker ?? task.spec.target_worker ?? null;
   const targetWorkerLabel = targetWorker ? targetWorkerMeta(targetWorker).label : null;
+  const mustPlanFirst =
+    Boolean(task.effective_require_plan_review ?? task.spec.require_plan_review) &&
+    task.plan?.approved !== true;
   if (language === "en") {
     return [
       `Please claim and complete MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
@@ -371,6 +507,9 @@ export function buildAgentPickupPrompt(
         ? `- Assigned tool: ${targetWorkerLabel} (must be claimed by a matching ${targetWorkerLabel} client with \`worker_kind: "${targetWorker}"\`; if you are not ${targetWorkerLabel}, do not call muselink_claim_task—tell the user this prompt was pasted into the wrong Agent or ask them to reassign it in MuseLink)`
         : null,
       cwdHint ? `- Working directory: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review` is true. Call `muselink_submit_plan` and wait for approval before editing files."
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -379,7 +518,8 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and verify the actual working directory and existing changes before continuing."
             : "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt` and verify the actual working directory and existing changes before continuing."
-        : "- Call `muselink_claim_task` directly with this `task_id`, follow `require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
+        : "- Call `muselink_claim_task` directly with this `task_id`, follow `effective_require_plan_review` (unless a plan is already approved) and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
+      "- If a managed worktree sandbox blocks `git commit` (`index.lock`), do not release the task—keep verified edits and call `muselink_submit_result` directly.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -392,6 +532,9 @@ export function buildAgentPickupPrompt(
         ? `- 指定ツール: ${targetWorkerLabel}（一致する ${targetWorkerLabel} クライアント専用です。受領時は \`worker_kind: "${targetWorker}"\` を渡してください。あなたが ${targetWorkerLabel} でない場合は muselink_claim_task を呼ばず、貼り付け先が違うこと、または MuseLink で担当ツールを変更できることをユーザーへ伝えてください）`
         : null,
       cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review` が有効です。ファイル編集前に `muselink_submit_plan` を呼んで承認を待ってください。"
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -400,7 +543,8 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects`、および実際の作業ディレクトリと既存変更を確認してから続行してください。"
             : "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt` と実際の作業ディレクトリ・既存変更を確認してから続行してください。"
-        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
+        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`effective_require_plan_review`（承認済みプランがない場合）と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
+      "- 独立コピー（Worktree）のサンドボックスで `git commit`（`index.lock`）が拒否された場合はタスクを解放せず、検証済みの変更を残してそのまま `muselink_submit_result` を呼び出してください。",
     ]
       .filter(Boolean)
       .join("\n");
@@ -413,6 +557,9 @@ export function buildAgentPickupPrompt(
         ? `- 지정 도구: ${targetWorkerLabel}(일치하는 ${targetWorkerLabel} 클라이언트 전용이며 수령 시 \`worker_kind: "${targetWorker}"\`를 전달하세요. 본인이 ${targetWorkerLabel}가 아니라면 muselink_claim_task를 호출하지 말고, 잘못된 Agent 창에 붙여넣었거나 MuseLink에서 도구를 변경해야 한다고 사용자에게 알려 주세요)`
         : null,
       cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review`가 활성화되어 있습니다. 파일 수정 전에 `muselink_submit_plan`을 호출해 승인을 기다리세요."
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -421,7 +568,8 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
             : "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
-        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
+        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `effective_require_plan_review`(승인된 계획이 없는 경우)와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
+      "- 독립 복사본(Worktree) 샌드박스에서 `git commit`(`index.lock`)이 차단되면 작업을 해제하지 말고 검증된 변경 사항을 유지한 채 바로 `muselink_submit_result`를 호출하세요.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -433,6 +581,9 @@ export function buildAgentPickupPrompt(
       ? `- 指定执行工具：${targetWorkerLabel}（仅限 ${targetWorkerLabel} 客户端认领，认领时 \`worker_kind\` 请传 \`"${targetWorker}"\`；如果你不是 ${targetWorkerLabel}，请不要调用 muselink_claim_task，直接提醒用户发错了窗口或到 MuseLink 改派执行工具）`
       : null,
     cwdHint ? `- 目标目录：${cwdHint}` : null,
+    mustPlanFirst
+      ? "- PLAN-FIRST：`effective_require_plan_review` 为 true；修改文件前请先调用 `muselink_submit_plan` 并等待确认通过。"
+      : null,
     isResume
       ? worktreePreserved
         ? hasNotes
@@ -441,7 +592,8 @@ export function buildAgentPickupPrompt(
         : hasNotes
           ? "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
           : "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
-      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
+      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `effective_require_plan_review`（若已有批准方案则无需重复提交）与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
+    "- 若独立副本（Worktree）中沙箱拦截 `git commit`（`index.lock`），请勿释放任务，保留已验证的修改直接调用 `muselink_submit_result`。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -718,6 +870,7 @@ const RECOMMENDATION_TEXT_RE = /\brecommended\b|推荐|おすすめ|추천/i;
 
 export interface OrderedClarificationOption {
   label: string;
+  originalIndex: number;
   recommended: boolean;
   showRecommendedBadge: boolean;
 }
@@ -737,12 +890,16 @@ export function orderClarificationOptions(
   const ordered =
     validRec !== null && validRec > 0
       ? [
-          { label: options[validRec], recommended: true },
+          { label: options[validRec], originalIndex: validRec, recommended: true },
           ...options
-            .filter((_, i) => i !== validRec)
-            .map((label) => ({ label, recommended: false })),
+            .map((label, i) => ({ label, originalIndex: i, recommended: false }))
+            .filter((item) => item.originalIndex !== validRec),
         ]
-      : options.map((label, i) => ({ label, recommended: validRec === i }));
+      : options.map((label, i) => ({
+          label,
+          originalIndex: i,
+          recommended: validRec === i,
+        }));
   return ordered.map((item) => ({
     ...item,
     showRecommendedBadge: item.recommended && !RECOMMENDATION_TEXT_RE.test(item.label),
@@ -807,4 +964,200 @@ export function buildMuseHandoffNotice(language: Language, task: TaskDetailView)
     return `MuseLink에 역방향 인계${codeSegment} 「${title}」(task_id: ${id})가 도착했습니다. GET /agent/v1/agent-tasks/${id}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/${id}/muse-result로 결과를 돌려주세요.`;
   }
   return `MuseLink 收到了反向交接${codeSegment}「${title}」（task_id: ${id}）。请用 GET /agent/v1/agent-tasks/${id} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/${id}/muse-result 交回结果。`;
+}
+
+const STANCE_PRIORITY: Record<AdviceStance, number> = {
+  concern: 3,
+  caution: 2,
+  support: 1,
+};
+
+export interface PartitionedTaskAdvices {
+  /** 针对当前阶段最新一轮提交的有效预审意见（按风险等级 concern > caution > support 降序排列） */
+  current: AssistantAdvice[];
+  /** 跨阶段历史意见，或执行方在该意见之后已重新提交新一轮方案/结果的往轮意见（按时间倒序排列） */
+  historical: Array<{ advice: AssistantAdvice; supersededByResubmit: boolean }>;
+  /** 当前有效意见中的最高风险立场 */
+  highestStance: AdviceStance | null;
+}
+
+/**
+ * 将任务的预审意见切分为「本轮有效意见」与「往轮/跨阶段历史意见」：
+ * - 若意见的 `task_status` 与当前状态不同，归入历史；
+ * - 若当前处于 `awaiting_plan_review` 或 `awaiting_review`，且意见创建时间严格早于最新方案/结果的 `submitted_at`，
+ *   说明执行 Agent 已提交新一轮版本回应，旧意见自动降级归入往轮历史（避免旧红灯持续误导）。
+ */
+export function partitionTaskAdvices(
+  task: Pick<TaskDetailView, "status" | "assistant_advices" | "plan" | "latest_result">,
+): PartitionedTaskAdvices {
+  const advices = task.assistant_advices ?? [];
+  if (advices.length === 0) {
+    return { current: [], historical: [], highestStance: null };
+  }
+
+  const activeSubmissionIso =
+    task.status === "awaiting_plan_review"
+      ? task.plan?.submitted_at
+      : task.status === "awaiting_review"
+        ? task.latest_result?.submitted_at
+        : null;
+  const submissionMs = activeSubmissionIso ? Date.parse(activeSubmissionIso) : Number.NaN;
+
+  const currentWithIdx: Array<{ advice: AssistantAdvice; idx: number }> = [];
+  const historical: Array<{ advice: AssistantAdvice; supersededByResubmit: boolean }> = [];
+
+  advices.forEach((advice, idx) => {
+    const matchesStage = !advice.task_status || advice.task_status === task.status;
+    if (!matchesStage) {
+      historical.push({ advice, supersededByResubmit: false });
+      return;
+    }
+    const adviceMs = Date.parse(advice.created_at);
+    const supersededByResubmit =
+      Number.isFinite(submissionMs) &&
+      Number.isFinite(adviceMs) &&
+      adviceMs < submissionMs;
+    if (supersededByResubmit) {
+      historical.push({ advice, supersededByResubmit: true });
+      return;
+    }
+    currentWithIdx.push({ advice, idx });
+  });
+
+  currentWithIdx.sort((a, b) => {
+    const diff = STANCE_PRIORITY[b.advice.stance] - STANCE_PRIORITY[a.advice.stance];
+    if (diff !== 0) return diff;
+    return b.idx - a.idx;
+  });
+
+  historical.sort((a, b) => {
+    const stageSame = (a.advice.task_status ?? "") === (b.advice.task_status ?? "");
+    if (stageSame && a.supersededByResubmit === b.supersededByResubmit) {
+      const stanceDiff =
+        STANCE_PRIORITY[b.advice.stance] - STANCE_PRIORITY[a.advice.stance];
+      if (stanceDiff !== 0) return stanceDiff;
+    }
+    return Date.parse(b.advice.created_at) - Date.parse(a.advice.created_at);
+  });
+  const current = currentWithIdx.map((item) => item.advice);
+  const highestStance = current.length > 0 ? current[0].stance : null;
+  return { current, historical, highestStance };
+}
+
+export interface ActiveAdviceEvalContext {
+  evalCount: number;
+  maxEvals: number;
+  forwardedSummary: string;
+}
+
+/**
+ * 检测当前任务是否正处于「转交执行 Agent 核实预审疑点」的运行轮次中：
+ * 当状态为 `planning` 或 `running`，且最近一次 `advice_forwarded` 事件晚于最近一次 `plan_submitted`/`result_submitted` 时返回。
+ */
+export function getActiveAdviceEvalContext(
+  task: Pick<TaskDetailView, "status" | "advice_eval_count" | "events" | "assistant_advices">,
+): ActiveAdviceEvalContext | null {
+  if (task.status !== "planning" && task.status !== "running") return null;
+  const events = task.events ?? [];
+  let lastForwardSeq = -1;
+  let lastForwardDetail = "";
+  let lastSubmitSeq = -1;
+  for (const ev of events) {
+    if (ev.kind === "advice_forwarded" && ev.seq > lastForwardSeq) {
+      lastForwardSeq = ev.seq;
+      lastForwardDetail = (ev.detail ?? "").trim();
+    } else if (
+      (ev.kind === "plan_submitted" || ev.kind === "result_submitted") &&
+      ev.seq > lastSubmitSeq
+    ) {
+      lastSubmitSeq = ev.seq;
+    }
+  }
+  if (lastForwardSeq <= 0 || lastForwardSeq < lastSubmitSeq) return null;
+  const latestAdviceSummary =
+    (task.assistant_advices ?? [])[Math.max(0, (task.assistant_advices?.length ?? 1) - 1)]?.summary?.trim() ?? "";
+  return {
+    evalCount: Math.max(1, task.advice_eval_count ?? 1),
+    maxEvals: 6,
+    forwardedSummary: lastForwardDetail || latestAdviceSummary,
+  };
+}
+
+/**
+ * 生成面向云端 Muse 的极简、低 Token 增量对齐提示词（不塞整份 Diff，仅传任务锚点、当前轮次结论与改动文件清单），
+ * 用于「主人让 Muse 看看本机 Agent 的最新方案/解释并对齐意见」场景。
+ */
+export function buildMuseAlignmentPrompt(
+  language: Language,
+  task: TaskDetailView,
+  spaceLabel: string,
+): string {
+  const code = formatTaskShortCode(task.short_code);
+  const codePrefix = code ? `${code} ` : "";
+  const workerName =
+    task.worker?.worker_name ??
+    task.worker?.worker_kind ??
+    (task.effective_target_worker ? targetWorkerMeta(task.effective_target_worker).label : null) ??
+    "Agent";
+  const isPlan = task.status === "awaiting_plan_review" && Boolean(task.plan);
+  const round = isPlan ? (task.plan?.revision ?? 1) : (task.latest_result?.revision ?? Math.max(1, task.revision));
+  const rawSummary = ((isPlan ? task.plan?.summary : task.latest_result?.summary) ?? "")
+    .trim()
+    .replace(/\s+/g, " ");
+  const summarySnippet = rawSummary.length > 320 ? `${rawSummary.slice(0, 320)}…` : rawSummary;
+  const files = isPlan
+    ? (task.plan?.files_to_touch ?? []).slice(0, 8)
+    : (task.latest_result?.git_evidence.task_changed_files ?? []).slice(0, 8);
+  const sensitive = task.latest_result?.git_evidence.sensitive_paths_touched ?? [];
+  const outOfScope = task.latest_result?.git_evidence.out_of_scope_paths_touched ?? [];
+  const endpoint = isPlan
+    ? `GET /agent/v1/agent-tasks/${task.task_id}`
+    : `GET /agent/v1/agent-tasks/${task.task_id}/result`;
+
+  if (language === "en") {
+    return [
+      `Please review ${workerName}'s latest ${isPlan ? "plan" : "delivery"} on MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}", space: ${spaceLabel}, round ${round}).`,
+      summarySnippet ? `- ${workerName} summary: ${summarySnippet}` : null,
+      files.length > 0 ? `- Files (${files.length}): ${files.join(", ")}` : null,
+      sensitive.length > 0 ? `- Sensitive paths touched: ${sensitive.join(", ")}` : null,
+      outOfScope.length > 0 ? `- Out-of-scope paths touched: ${outOfScope.join(", ")}` : null,
+      `- Inspect via \`${endpoint}\` if needed, and share your updated assessment or next action.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ja") {
+    return [
+      `MuseLink タスク ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」、スペース: ${spaceLabel}、第 ${round} 回）に対する ${workerName} の最新${isPlan ? "計画" : "提出結果"}を確認してください。`,
+      summarySnippet ? `- ${workerName} の要約: ${summarySnippet}` : null,
+      files.length > 0 ? `- 対象ファイル (${files.length}): ${files.join(", ")}` : null,
+      sensitive.length > 0 ? `- 機密パス変更: ${sensitive.join(", ")}` : null,
+      outOfScope.length > 0 ? `- 範囲外パス変更: ${outOfScope.join(", ")}` : null,
+      `- 必要に応じて \`${endpoint}\` を参照し、見解の更新または次の対応を教えてください。`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ko") {
+    return [
+      `MuseLink 작업 ${codePrefix}\`${task.task_id}\`("${task.spec.title}", 스페이스: ${spaceLabel}, ${round}차)에 대한 ${workerName}의 최신 ${isPlan ? "계획" : "제출 결과"}를 확인해 주세요.`,
+      summarySnippet ? `- ${workerName} 요약: ${summarySnippet}` : null,
+      files.length > 0 ? `- 변경 파일 (${files.length}): ${files.join(", ")}` : null,
+      sensitive.length > 0 ? `- 민감 경로 포함: ${sensitive.join(", ")}` : null,
+      outOfScope.length > 0 ? `- 범위 외 경로 포함: ${outOfScope.join(", ")}` : null,
+      `- 필요 시 \`${endpoint}\`로 세부 정보를 확인하고 업데이트된 검토 의견이나 다음 조치를 알려 주세요.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return [
+    `请查看 MuseLink 任务 ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」，空间：${spaceLabel}，第 ${round} 轮）中 ${workerName} 的最新${isPlan ? "方案" : "交付说明"}并帮我核对意见：`,
+    summarySnippet ? `- ${workerName} 说明摘要：${summarySnippet}` : null,
+    files.length > 0 ? `- 涉及文件（${files.length}）：${files.join(", ")}` : null,
+    sensitive.length > 0 ? `- 触及敏感路径：${sensitive.join(", ")}` : null,
+    outOfScope.length > 0 ? `- 触及越界路径：${outOfScope.join(", ")}` : null,
+    `- 如需核对详情可读取 \`${endpoint}\`，请告诉我你的最新判断或下一步处理建议。`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
