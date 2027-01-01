@@ -55,6 +55,7 @@ export default function TimedGrantDialog({
   const [customDays, setCustomDays] = useState<string>("3");
   const [longConfirmInput, setLongConfirmInput] = useState<string>("");
   const [acknowledged, setAcknowledged] = useState(false);
+  const [countdown, setCountdown] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -143,6 +144,7 @@ export default function TimedGrantDialog({
       grant_id: grantsByToken.get(tok.id)?.grant_id ?? null,
     }])),
   }), [bridge.snapshot?.run_id, selectedTokens, grantsByToken]);
+  const selectionKey = JSON.stringify(expected);
   useLayoutEffect(() => {
     if (!open) return;
     setAcknowledged(false);
@@ -203,7 +205,7 @@ export default function TimedGrantDialog({
     return t("清空");
   }, [ungrantedTokens, selectedIds, tokens.length, t]);
 
-  const canSubmit = (isPermanent || durationSec > 0) && selectedIds.length > 0 && acknowledged && longConfirmOk && !submitting;
+  const canSubmit = (isPermanent || durationSec > 0) && selectedIds.length > 0 && acknowledged && longConfirmOk && countdown === 0 && !submitting;
   const submit = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
@@ -621,7 +623,7 @@ export default function TimedGrantDialog({
             onClick={() => void submit()}
           >
             <AlertTriangle data-icon="inline-start" className="size-4" />
-            {t("确认开启")}
+            {countdown > 0 ? t("确认（{0}s）", countdown) : t("确认开启")}
           </Button>
         </DialogFooter>
       </DialogContent>
