@@ -298,6 +298,7 @@ async fn set_muselink_code_control_enabled(
 ) -> Result<(), String> {
     state.set_muselink_code_control_enabled(enabled).await
 }
+#[tauri::command]
 async fn set_health_poll_interval(
     interval_sec: Option<u64>,
     state: tauri::State<'_, Services>,
