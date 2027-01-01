@@ -1350,9 +1350,10 @@ test("task model summaries show configured, alias, MCP self-report, and Unknown 
   // Executed task with empty config/report shows Unknown in detail.
   await update({revision:4, taskRows:[{...task, cli_executions:[{...record,requested:null,requested_effort:null,configured:null,reported:[]}]}]});
   await page.getByText("Unknown", {exact:true}).first().waitFor();
-  // Legacy v0.7.2 task (no cli_executions, no mcp_reported_model) opens cleanly and shows Unknown.
+  // Legacy v0.7.2 task (no cli_executions, no mcp_reported_model) opens cleanly without cluttering subtitle with Unknown.
   await update({revision:5, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:undefined}]});
-  await page.getByText("Unknown", {exact:true}).first().waitFor();
+  await page.getByText(task.spec.title).first().waitFor();
+  assert.equal(await page.getByText("Unknown", {exact:true}).count(), 0);
   // External MCP self-reported model shows even without cli_executions.
   await update({revision:6, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:"claude-external-v1"}]});
   await page.getByText("claude-external-v1", {exact:true}).first().waitFor();
@@ -2262,4 +2263,1387 @@ test("remote approval console renders effective_target_worker route on pending c
     ],
   });
   await page.locator("#task-pending-list").getByText("Muse Work → Cursor").waitFor();
+});
+
+test("P2-01: remote approval console localizes collaboration task errors across all four languages", async t => {
+  const cases = [
+    ["zh-CN", "task_not_awaiting_approval", "不在待确认状态"],
+    ["zh-CN", "task is not awaiting approval", "不在待确认状态"],
+    ["zh-CN", "task_not_found", "不存在"],
+    ["zh-CN", "task_being_deleted", "正在移除"],
+    ["zh-CN", "task_approval_expired", "超时失效"],
+    ["zh-CN", "agent_tasks_unavailable", "未开启本机 Agent 协作"],
+    ["zh-CN", "agent tasks are disabled", "未开启本机 Agent 协作"],
+    ["zh-CN", "task_or_space_archived", "已归档"],
+    ["zh-CN", "internal_error", "处理失败"],
+    ["zh-CN", "unexpected_test_code", "操作未完成"],
+    ["en", "task_not_awaiting_approval", "no longer awaiting approval"],
+    ["en", "task_or_space_archived", "archived"],
+    ["en", "internal_error", "Could not complete"],
+    ["en", "unexpected_test_code", "Action could not be completed"],
+    ["ja", "task_not_awaiting_approval", "確認待ちではありません"],
+    ["ja", "task_or_space_archived", "アーカイブ済み"],
+    ["ja", "unexpected_test_code", "操作を完了できませんでした"],
+    ["ko", "task_not_awaiting_approval", "확인 대기 상태가 아닙니다"],
+    ["ko", "task_or_space_archived", "보관되어"],
+    ["ko", "unexpected_test_code", "작업을 완료하지 못했습니다"],
+  ];
+  for (const [locale, errorCode, expected] of cases) {
+    const {page} = await setup(t, true, {
+      language: locale,
+      has_pin: false,
+      pending_approvals: [],
+      pending_task_approvals: [
+        {
+          task_id: `tsk_err_${locale}_${errorCode}`,
+          space_id: "default",
+          token_id: "tok_1",
+          token_label: "Muse",
+          title: "Error localization test",
+          goal: "Trigger localized error toast",
+          root: "work",
+          cwd: "repo",
+          spec_hash: "sha256-err",
+          workspace_mode: "managed_worktree",
+          require_plan_review: true,
+          acceptance_count: 1,
+          out_of_scope_count: 1,
+          created_at: "2026-12-26T00:00:00Z",
+          expires_in_sec: 300,
+        },
+      ],
+    });
+    await page.evaluate((code) => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.includes("/task-approvals/") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: code }, { status: 409 }));
+        }
+        return original(path, options);
+      };
+    }, errorCode);
+    await page.locator(`#task-pending-list button`).first().click();
+    await page.locator("#toast").waitFor({ state: "visible" });
+    const toast = await page.locator("#toast").textContent();
+    assert.ok(toast && toast.includes(expected), `[${locale}/${errorCode}] expected "${expected}", got "${toast}"`);
+    assert.ok(!toast.includes(errorCode), `[${locale}/${errorCode}] leaked raw code "${errorCode}"`);
+    await page.close();
+  }
+});
+
+test("Issue #74: remote Full tier allows 1-3 days with exposure callout and blocks >24h without PIN", async t => {
+  const {page, update} = await setup(t, true, { exposure: "public", exposure_channel: "cloudflare_named", has_pin: false });
+  await page.locator("#timed-switch").click();
+  await page.locator("#tm-custom-days-btn").click();
+  const daysInput = page.locator("#tm-days-input");
+  await daysInput.fill("5");
+  await page.locator("#tm-tier-full").click();
+  // P2-08: switching Sandbox (5 days) -> Full preserves invalid "5" instead of silently clamping to "3".
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+  // P2-09: exposure_channel distinguishes Cloudflare Named Tunnel vs Tailscale Funnel vs Tailscale Serve.
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Cloudflare"));
+  await update({ exposure: "public", exposure_channel: "tailscale_funnel" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailscale Funnel"));
+  await update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailnet"));
+  // P2-09: unknown exposure_channel falls back conservatively to legacy exposure="public" (never "local").
+  await update({ exposure: "public", exposure_channel: "unknown_future_channel" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("公网 HTTPS"));
+  await update({ exposure: "local", exposure_channel: "local" });
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  // Return to public for remaining validation assertions.
+  await update({ exposure: "public", exposure_channel: "cloudflare_named" });
+  await daysInput.fill("4");
+  await page.locator("#tm-preset-900").click();
+  await page.locator("#tm-custom-days-btn").click();
+  assert.equal(await daysInput.inputValue(), "4");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+  await daysInput.fill("3");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
+  await page.locator("#tm-long-confirm-input").fill("3");
+  await page.locator("#tm-ack-checkbox").check();
+  await page.locator("#tm-pin-missing-notice").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+});
+
+test("Issue #74: desktop Full tier allows 1-3 days with exposure callout and rejects 4 days", async t => {
+  const {page} = await setup(t, false, {
+    desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example" } },
+  });
+  await page.locator("#auto-exec-switch").click();
+  await page.getByRole("button", { name: "自定义天数", exact: true }).click();
+  const daysInput = page.getByRole("spinbutton", { name: /天/ });
+  await daysInput.fill("5");
+  await page.getByRole("button", { name: "完全放行", exact: true }).click();
+  // P2-08: switching Sandbox (5 days) -> Full and re-clicking Custom Days preserves "5".
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await page.getByRole("button", { name: "自定义天数", exact: true }).click();
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await page.locator('[data-slot="exposure-callout"]').waitFor({ state: "visible" });
+  assert.ok((await page.locator('[data-slot="exposure-callout"]').textContent()).includes("Cloudflare"));
+  // P2-09: switching desktop providerKind resets acknowledged checkbox.
+  await daysInput.fill("3");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
+  assert.ok((await page.locator("#long-duration-label").textContent()).includes("24 小时"));
+  const ackBox = page.locator('[role="dialog"] input[type=checkbox]:not([name])');
+  await ackBox.check();
+  assert.equal(await ackBox.isChecked(), true);
+  await page.evaluate(() => window.renderQA({ desktop: { exec_enabled: true, provider: { kind: "tailscale" } } }));
+  assert.equal(await ackBox.isChecked(), false);
+});
+
+test("B-01: remote approval console localizes full_grant_conflict across all four languages", async t => {
+  const cases = [
+    ["zh-CN", "已有其他 Muse 开启了完全放行"],
+    ["en", "Another Muse already has an active Full grant"],
+    ["ja", "別の Muse で完全自動承認が有効です"],
+    ["ko", "다른 Muse에 전체 허용이 이미 활성화되어 있습니다"],
+  ];
+  for (const [locale, expected] of cases) {
+    const {page} = await setup(t, true, { language: locale, run_id: "r1", has_pin: false });
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.endsWith("/timed-grants") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: "full_grant_conflict" }, { status: 409 }));
+        }
+        return original(path, options);
+      };
+    });
+    await page.locator("#timed-switch").click();
+    await page.locator("#tm-tier-full").click();
+    await page.locator("#tm-ack-checkbox").check();
+    await page.waitForFunction(() => !document.getElementById("tm-confirm-btn").disabled, null, { timeout: 10000 });
+    await page.locator("#tm-confirm-btn").click();
+    await page.locator("#tm-error").waitFor({ state: "visible" });
+    const msg = await page.locator("#tm-error").textContent();
+    assert.ok(msg && msg.includes(expected), `[${locale}] expected "${expected}", got "${msg}"`);
+    await page.close();
+  }
+});
+
+test("C-01: remote approval console localizes full_single_token_only distinctly from full_grant_conflict", async t => {
+  const cases = [
+    ["zh-CN", "完全放行仅支持逐个 Muse 令牌单独开启", "已有其他 Muse 开启了完全放行"],
+    ["en", "only be enabled for one Muse token at a time", "Another Muse already has an active Full grant"],
+    ["ja", "Muse トークンごとに 1 つずつ有効にしてください", "別の Muse で完全自動承認が有効です"],
+    ["ko", "Muse 토큰 하나씩만 활성화할 수 있습니다", "다른 Muse에 전체 허용이 이미 활성화되어 있습니다"],
+  ];
+  for (const [locale, expected, forbidden] of cases) {
+    const {page} = await setup(t, true, { language: locale, run_id: "r1", has_pin: false });
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.endsWith("/timed-grants") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: "full_single_token_only" }, { status: 400 }));
+        }
+        return original(path, options);
+      };
+    });
+    await page.locator("#timed-switch").click();
+    await page.locator("#tm-tier-full").click();
+    await page.locator("#tm-ack-checkbox").check();
+    await page.waitForFunction(() => !document.getElementById("tm-confirm-btn").disabled, null, { timeout: 10000 });
+    await page.locator("#tm-confirm-btn").click();
+    await page.locator("#tm-error").waitFor({ state: "visible" });
+    const msg = await page.locator("#tm-error").textContent();
+    assert.ok(msg && msg.includes(expected), `[${locale}] expected "${expected}", got "${msg}"`);
+    assert.ok(!msg.includes(forbidden), `[${locale}] must not show conflict message: "${msg}"`);
+    await page.close();
+  }
+});
+
+test("Phase 3: batch accept dialog preselects only clean delivered tasks and prunes stale snapshots", async t => {
+  const mkReviewTask = (id, title, seq, latestResult) => ({
+    ...modelTask,
+    task_id: id,
+    space_id: "default",
+    status: "awaiting_review",
+    last_change_seq: seq,
+    spec: { ...modelTask.spec, title },
+    latest_result: latestResult,
+  });
+  const mkResult = (taskId, driftWarnings) => ({
+    task_id: taskId,
+    status: "awaiting_review",
+    revision: 1,
+    git_evidence: {
+      git_available: true,
+      workspace_mode: "inplace",
+      new_commits: [],
+      task_changed_files: ["src/app.ts"],
+      preexisting_dirty_files: [],
+      sensitive_paths_touched: [],
+      out_of_scope_paths_touched: [],
+      diff_stat: "1 file changed",
+      drift_warnings: driftWarnings,
+      evidence_complete: true,
+    },
+    handoff_files: [],
+    verification_runs: [],
+    checklist: [{ criterion: "ok", status: "passed", evidence: "" }],
+    failed_attempts: [],
+    unverified: [],
+    side_effects: [],
+    summary: "done",
+    summary_truncated: false,
+    submitted_at: "2026-12-26T00:00:00Z",
+  });
+
+  // 1. All-drift -> 0 preselected.
+  const drift1 = mkReviewTask("tsk_ba_d1", "Drift One", 10, mkResult("tsk_ba_d1", ["drift!"]));
+  const drift2 = mkReviewTask("tsk_ba_d2", "Drift Two", 11, mkResult("tsk_ba_d2", ["drift!"]));
+  const {page, update, calls} = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [drift1, drift2],
+  });
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  let dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 2. Drift + missing result -> 0 preselected, missing-result badge visible.
+  const missing = mkReviewTask("tsk_ba_m1", "No Result", 12, null);
+  await update({ taskRows: [drift1, missing] });
+  await page.evaluate(() => window.emitTasksChanged(2));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByText("缺少交付结果").waitFor();
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 2b. Missing version sequence -> checkbox disabled & warning badge visible.
+  const noSeqTask = { ...mkReviewTask("tsk_ba_ns", "No Seq", 13, mkResult("tsk_ba_ns", [])), last_change_seq: undefined };
+  await update({ taskRows: [drift1, noSeqTask] });
+  await page.evaluate(() => window.emitTasksChanged(25));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByText("缺少版本序号").waitFor();
+  assert.equal(await dialog.locator('input[type="checkbox"]').nth(1).isDisabled(), true);
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 3. Drift + clean -> only clean preselected; bumping last_change_seq prunes & shows notice.
+  const cleanResult = mkResult("tsk_ba_c1", []);
+  const clean = mkReviewTask("tsk_ba_c1", "Clean Task", 20, cleanResult);
+  await update({
+    taskRows: [drift1, clean],
+    batchAcceptOutcome: { accepted_ids: [], skipped: [{ task_id: "tsk_ba_c1", reason: "task_changed" }] },
+  });
+  await page.evaluate(() => window.emitTasksChanged(3));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 1);
+  // Bump clean task sequence while dialog is open -> auto-uncheck & show notice.
+  await update({ taskRows: [drift1, mkReviewTask("tsk_ba_c1", "Clean Task", 21, cleanResult)] });
+  await page.evaluate(() => window.emitTasksChanged(4));
+  await dialog.getByRole("status").waitFor();
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  // Re-check updated task and submit -> sends expected snapshot { items: [{ task_id, expected_space_id, expected_change_seq }], note: null }.
+  await dialog.locator('input[type="checkbox"]').nth(1).check();
+  await dialog.getByRole("button", { name: "验收已选（1）" }).click();
+  const batchCall = (await calls()).find((c) => c.command === "batch_accept_agent_tasks");
+  assert.deepEqual(batchCall.args, {
+    items: [{ task_id: "tsk_ba_c1", expected_space_id: "default", expected_change_seq: 21 }],
+    note: null,
+  });
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.getByText("tsk_ba_c1").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 4. P1-05: 4 skipped tasks including 2 identical titles -> dialog stays open and shows ALL task IDs and reasons.
+  const dup1 = mkReviewTask("t-dup-1", "Duplicate Task", 30, mkResult("t-dup-1", []));
+  const dup2 = mkReviewTask("t-dup-2", "Duplicate Task", 31, mkResult("t-dup-2", []));
+  const sk3 = mkReviewTask("t-3", "Third Task", 32, mkResult("t-3", []));
+  const sk4 = mkReviewTask("t-4", "Fourth Task", 33, mkResult("t-4", []));
+  await update({
+    taskRows: [dup1, dup2, sk3, sk4],
+    batchAcceptOutcome: {
+      accepted_ids: [],
+      skipped: [
+        { task_id: "t-dup-1", reason: "task_changed" },
+        { task_id: "t-dup-2", reason: "space_changed" },
+        { task_id: "t-3", reason: "not_awaiting_review" },
+        { task_id: "t-4", reason: "task_archived" },
+      ],
+    },
+  });
+  await page.evaluate(() => window.emitTasksChanged(30));
+  await page.getByRole("button", { name: "批量验收（4）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（4）" }).click();
+  const skippedList = dialog.getByTestId("batch-accept-skipped-list");
+  await skippedList.waitFor();
+  for (const [id, reason] of [
+    ["t-dup-1", "内容已更新"],
+    ["t-dup-2", "已移出原空间"],
+    ["t-3", "状态已变化"],
+    ["t-4", "已归档"],
+  ]) {
+    await skippedList.getByText(id).waitFor();
+    await skippedList.getByText(reason).waitFor();
+  }
+  assert.equal(await skippedList.getByText("Duplicate Task").count(), 2);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+  await dialog.waitFor({ state: "hidden" });
+
+  // 5. >50 selected tasks automatically chunk into 50 + 5 backend calls without exceeding backend limit.
+  const manyTasks = Array.from({ length: 55 }, (_, i) =>
+    mkReviewTask(`tsk_chunk_${i}`, `Chunk Task ${i}`, 100 + i, mkResult(`tsk_chunk_${i}`, [])),
+  );
+  const callsBeforeChunk = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  await update({
+    taskRows: manyTasks,
+    batchAcceptOutcome: { accepted_ids: ["ok"], skipped: [] },
+  });
+  await page.evaluate(() => window.emitTasksChanged(160));
+  await page.getByRole("button", { name: "批量验收（55）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（55）" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const chunkCalls = (await calls())
+    .filter((c) => c.command === "batch_accept_agent_tasks")
+    .slice(callsBeforeChunk);
+  assert.equal(chunkCalls.length, 2);
+  assert.equal(chunkCalls[0].args.items.length, 50);
+  assert.equal(chunkCalls[1].args.items.length, 5);
+
+  // 6. P1-01a: 101 tasks where chunk 1 accepts 49 + skips 1 and chunk 2 fails ->
+  // shows full 4-group summary (49 accepted, 1 skipped, 50 uncertain, 1 unsent) and refreshes list.
+  const tasks101 = Array.from({ length: 101 }, (_, i) =>
+    mkReviewTask(`tsk_p101_${i}`, `P101 Task ${i}`, 300 + i, mkResult(`tsk_p101_${i}`, [])),
+  );
+  await update({
+    taskRows: tasks101,
+    batchAcceptOutcome: null,
+    batchAcceptOutcomes: [
+      {
+        ok: true,
+        data: {
+          accepted_ids: tasks101.slice(0, 49).map((x) => x.task_id),
+          skipped: [{ task_id: "tsk_p101_49", reason: "task_changed" }],
+        },
+      },
+      { ok: false, error: "chunk2 failed" },
+    ],
+  });
+  await page.evaluate(() => window.emitTasksChanged(400));
+  const listCallsBefore101 = await page.evaluate(() => window.listTaskCalls ?? 0);
+  await page.getByRole("button", { name: "批量验收（101）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（101）" }).click();
+  const list101 = dialog.getByTestId("batch-accept-skipped-list");
+  await list101.waitFor();
+  await dialog.getByText("已验收 49 条，跳过 1 条，结果未确认 50 条，未发送 1 条。").waitFor();
+  await dialog.getByText("chunk2 failed").waitFor();
+  assert.equal(await list101.locator('[data-testid="batch-accept-uncertain-item"]').count(), 50);
+  assert.equal(await list101.locator('[data-testid="batch-accept-unsent-item"]').count(), 1);
+  assert.ok((await page.evaluate(() => window.listTaskCalls ?? 0)) > listCallsBefore101);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 7. P1-01b: 3 tasks where chunk 1 throws with 0 prior results -> STILL refreshes list & marks 3 uncertain.
+  const tasks3 = [
+    mkReviewTask("tsk_throw_0", "Throw Task 0", 500, mkResult("tsk_throw_0", [])),
+    mkReviewTask("tsk_throw_1", "Throw Task 1", 501, mkResult("tsk_throw_1", [])),
+    mkReviewTask("tsk_throw_2", "Throw Task 2", 502, mkResult("tsk_throw_2", [])),
+  ];
+  await update({
+    taskRows: tasks3,
+    batchAcceptOutcomes: [{ throwError: "ipc lost" }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(510));
+  const listCallsBeforeThrow = await page.evaluate(() => window.listTaskCalls ?? 0);
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  const throwList = dialog.getByTestId("batch-accept-skipped-list");
+  await throwList.waitFor();
+  await dialog.getByText("ipc lost").waitFor();
+  assert.equal(await throwList.locator('[data-testid="batch-accept-uncertain-item"]').count(), 3);
+  assert.ok((await page.evaluate(() => window.listTaskCalls ?? 0)) > listCallsBeforeThrow);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 8. P1-01c: Mid-submit push removes 1 of 3 items -> button count & checkboxes stay synchronized.
+  const tasksMid = [
+    mkReviewTask("tsk_mid_0", "Mid Task 0", 600, mkResult("tsk_mid_0", [])),
+    mkReviewTask("tsk_mid_1", "Mid Task 1", 601, mkResult("tsk_mid_1", [])),
+    mkReviewTask("tsk_mid_2", "Mid Task 2", 602, mkResult("tsk_mid_2", [])),
+  ];
+  await update({
+    taskRows: tasksMid,
+    batchAcceptOutcomes: [{ defer: true }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(610));
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  await page.waitForFunction(() => (window.pendingBatchAccept?.length ?? 0) === 1);
+  // Push removes tsk_mid_2 while submission is in-flight.
+  await update({ taskRows: tasksMid.slice(0, 2) });
+  await page.evaluate(() => window.emitTasksChanged(611));
+  await page.waitForFunction(
+    () => document.querySelectorAll('[role="dialog"] input[type="checkbox"]').length === 2,
+  );
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 2);
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  // Resolve deferred call as failed -> stays open in resultSummary mode and closes cleanly.
+  await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "aborted" }));
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 9. P1-01d: Same-ID last_change_seq bump mid-submit keeps 3 rows, syncs 2 checked & button (2),
+  // empty error falls back to localized text, and failed batch never auto-retries.
+  await update({
+    taskRows: tasksMid,
+    batchAcceptOutcomes: [{ defer: true }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(620));
+  const callsBeforeSeqBump = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  await page.waitForFunction(() => (window.pendingBatchAccept?.length ?? 0) === 1);
+  const bumpedRows = [
+    tasksMid[0],
+    tasksMid[1],
+    mkReviewTask("tsk_mid_2", "Mid Task 2", 603, mkResult("tsk_mid_2", [])),
+  ];
+  await update({ taskRows: bumpedRows });
+  await page.evaluate(() => window.emitTasksChanged(621));
+  await page.waitForFunction(
+    () => document.querySelectorAll('[role="dialog"] input[type="checkbox"]:checked').length === 2,
+  );
+  assert.equal(await dialog.locator('input[type="checkbox"]').count(), 3);
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "" }));
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.getByRole("alert").getByText("请求失败").waitFor();
+  const callsAfterSeqBump = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  assert.equal(callsAfterSeqBump, callsBeforeSeqBump + 1);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+});
+
+test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {
+  const {page} = await setup(t, true, {
+    has_pin: false,
+    pending_approvals: [],
+    pending_task_approvals: [
+      ["workbuddy", "WorkBuddy"],
+      ["codebuddy", "CodeBuddy"],
+      ["dsh", "DeepSeek Harness"],
+    ].map(([worker, _label], idx) => ({
+      task_id: `tsk_i75_${idx}`,
+      space_id: "default",
+      token_id: "tok_1",
+      token_label: "Muse",
+      target_worker: worker,
+      effective_target_worker: worker,
+      routing_generation: 0,
+      direction: "muse_to_agent",
+      from: {kind: "muse", token_id: "tok_1", label: "Muse"},
+      to: {kind: "agent"},
+      title: `Route ${worker}`,
+      goal: "Check label",
+      root: "work",
+      cwd: "repo",
+      spec_hash: "sha256-i75",
+      workspace_mode: "managed_worktree",
+      require_plan_review: true,
+      acceptance_count: 1,
+      out_of_scope_count: 1,
+      created_at: "2026-12-26T00:00:00Z",
+      expires_in_sec: 300,
+    })),
+  });
+  for (const label of ["WorkBuddy", "CodeBuddy", "DeepSeek Harness"]) {
+    await page.locator("#task-pending-list").getByText(`Muse → ${label}`).waitFor();
+  }
+});
+
+for (const remote of [false, true]) {
+  const surface = remote ? "remote" : "desktop";
+  test(`${surface}: per-grant Adjust button preselects token and tier when all tokens are granted`, async t => {
+    const activeTokens = tokens.slice(0, 2);
+    const activeGrants = [
+      { ...grant("A"), tier: "sandbox" },
+      { ...grant("B"), tier: "full", expires_at_ms: Date.now() + 2 * 86400 * 1000 },
+    ];
+    const { page } = await setup(t, remote, {
+      tokens: activeTokens,
+      timed_grants: activeGrants,
+      has_pin: false,
+    });
+    if (remote) {
+      assert.equal(await page.locator("#timed-add-row").isVisible(), false);
+      await page.locator("#timed-list .btn-outline").nth(1).click();
+      assert.equal(await page.locator("#tm-tier-full").evaluate(el => el.classList.contains("active")), true);
+      assert.equal(await page.locator('[name="tm-token-choice"]').nth(1).isChecked(), true);
+    } else {
+      assert.equal(await page.getByRole("button", { name: "+ 为其他 Muse 开启" }).count(), 0);
+      await page.getByRole("button", { name: "调整", exact: true }).nth(1).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByRole("heading", { name: "要开启完全放行吗？" }).waitFor();
+      assert.equal(await dialog.locator('[name="timed-grant-token"]').nth(1).isChecked(), true);
+    }
+  });
+}
+
+test("tasks: batch accept quick selection bar handles clean only, select all, clear, and drift warning", async t => {
+  const makeReviewTask = (id, title, driftWarnings = []) => ({
+    ...modelTask,
+    task_id: id,
+    space_id: "default",
+    status: "awaiting_review",
+    last_change_seq: 10,
+    spec: { ...modelTask.spec, title },
+    latest_result: {
+      task_id: id,
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        workspace_mode: "managed_worktree",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: driftWarnings,
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "ok",
+      summary_truncated: false,
+      submitted_at: "2026-12-26T00:00:00Z",
+    },
+  });
+  const rows = [
+    makeReviewTask("tsk_qs_1", "Clean 1"),
+    makeReviewTask("tsk_qs_2", "Clean 2"),
+    makeReviewTask("tsk_qs_3", "Drift 1", ["external change"]),
+  ];
+  const { page } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: rows,
+    taskDetails: Object.fromEntries(rows.map(r => [r.task_id, r])),
+  });
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("共 3 条待验收").waitFor();
+  await dialog.getByText("含告警 1 条").waitFor();
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（3）" }).waitFor();
+  await dialog.getByText("已勾选 1 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。").waitFor();
+
+  await dialog.getByRole("button", { name: "仅选干净项", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  assert.equal(await dialog.getByText("已勾选 1 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。").count(), 0);
+
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "清空", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（0）" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "验收已选（0）" }).isDisabled(), true);
+});
+
+test("Phase 5 P2-01/02/03: remote mixed banner, live badge language switch, and cross-poll Adjust focus recovery", async t => {
+  const activeTokens = tokens.slice(0, 2);
+  const mixedGrants = [
+    { ...grant("A"), tier: "sandbox" },
+    { ...grant("B"), tier: "full", expires_at_ms: Date.now() + 2 * 86400 * 1000 },
+  ];
+  const { page, update } = await setup(t, true, {
+    tokens: activeTokens,
+    timed_grants: mixedGrants,
+    has_pin: false,
+  });
+
+  // P2-01 + P2-02: mixed Full + Sandbox banner never implies both are Full, and conn-badge updates immediately on language switch.
+  const expectedByLocale = [
+    ["zh-CN", "另含 1 个沙箱免审批", "监听中"],
+    ["en", "+1 sandbox", "Listening"],
+    ["ja", "ほかサンドボックス 1 件", "監視中"],
+    ["ko", "샌드박스 1개 포함", "대기 중"],
+  ];
+  for (const [locale, bannerSub, connLabel] of expectedByLocale) {
+    await page.locator("#lang-toggle-btn").click();
+    await page.locator(`.lang-option[data-lang="${locale}"]`).click();
+    const bannerText = await page.locator("#timed-banner").innerText();
+    assert.ok(bannerText.includes(bannerSub), `[${locale}] expected "${bannerSub}" in "${bannerText}"`);
+    assert.equal(await page.locator("#conn-badge").innerText(), connLabel);
+  }
+
+  // P2-03: opening Adjust for B, surviving a poll DOM rebuild, then cancelling restores focus to the rebuilt Adjust button for B.
+  await page.locator('#timed-list [data-adjust-token-id="B"]').click();
+  await update({ seq: 11, timed_grants: mixedGrants });
+  await page.locator("#tm-cancel-btn").click();
+  const focusedToken = await page.evaluate(() => document.activeElement?.dataset?.adjustTokenId ?? null);
+  assert.equal(focusedToken, "B");
+
+  // P2-03 fallback: if B's grant disappears mid-dialog, focus falls back cleanly to #timed-switch.
+  await page.locator('#timed-list [data-adjust-token-id="B"]').click();
+  await update({ seq: 12, timed_grants: [mixedGrants[0]] });
+  await page.locator("#tm-cancel-btn").click();
+  const fallbackId = await page.evaluate(() => document.activeElement?.id ?? null);
+  assert.equal(fallbackId, "timed-switch");
+});
+
+test("v0.7.5 mesh safety notice: layered Connection checklist, per-OS help tooltip, and separate Serve/Funnel/Cloudflare exposure copy", async t => {
+  // 1. Desktop Connection page (Windows): Serve shows plain-language notice + `?` per-OS hardening tooltip + read-only mesh audit button.
+  const { page, update } = await setup(t, false, {
+    view: "connection",
+    platform: "windows",
+    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 8443 } },
+  });
+  const notice = page.locator('[data-slot="tailscale-mesh-notice"]');
+  await notice.waitFor({ state: "visible" });
+  const serveText = await notice.innerText();
+  assert.ok(serveText.includes("同网设备默认可互访"));
+  assert.ok(serveText.includes("文件共享或远程桌面"));
+  await notice.getByRole("button", { name: "只读自查" }).waitFor({ state: "visible" });
+
+  // Hovering the `?` icon reveals the OS-specific hardening tooltip with the active port.
+  const helpBtn = notice.locator('[data-slot="tailscale-mesh-help"]');
+  await helpBtn.hover();
+  const winTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(winTip.includes("Windows 收紧方式"));
+  assert.ok(winTip.includes("135/139/445"));
+  assert.ok(winTip.includes("3389"));
+  assert.ok(winTip.includes("HTTPS :8443"));
+
+  // macOS platform switches tooltip to macOS paths (and warns against Shields Up).
+  await update({ platform: "macos" });
+  await helpBtn.hover();
+  const macTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(macTip.includes("系统设置 → 通用 → 共享"));
+  assert.ok(macTip.includes("5900"));
+  assert.ok(macTip.includes("Shields Up"));
+  assert.ok(!macTip.includes("3389"));
+
+  // Linux platform switches tooltip to ufw/firewalld/nftables & tailscale0.
+  await update({ platform: "linux" });
+  await helpBtn.hover();
+  const linuxTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(linuxTip.includes("tailscale0"));
+  assert.ok(linuxTip.includes("ufw / firewalld / nftables"));
+  assert.ok(!linuxTip.includes("系统设置 → 通用 → 共享"));
+
+  // Funnel shows distinct copy (public + Tailscale network), not Serve copy.
+  await update({ platform: "windows", desktop: { exec_enabled: true, provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 } } });
+  const funnelText = await notice.innerText();
+  assert.ok(funnelText.includes("Funnel 公网可达"));
+  assert.ok(!funnelText.includes("同网设备默认可互访"));
+
+  // Cloudflare hides Tailscale mesh notice completely.
+  await update({ desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example", https_port: 443 } } });
+  assert.equal(await notice.count(), 0);
+
+  // 2. Remote approval modal: Serve / Funnel / Cloudflare each have distinct, non-mixed exposure descriptions.
+  const remote = await setup(t, true, { exposure: "public", exposure_channel: "cloudflare_named", has_pin: true });
+  await remote.page.locator("#timed-switch").click();
+  await remote.page.locator("#tm-tier-full").click();
+  const cfDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(cfDesc.includes("公网可达"));
+  assert.ok(!cfDesc.includes("Tailnet"));
+
+  await remote.update({ exposure: "public", exposure_channel: "tailscale_funnel" });
+  const fnDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(fnDesc.includes("公网可达"));
+  assert.ok(fnDesc.includes("Tailnet"));
+
+  await remote.update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
+  const svDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(svDesc.includes("Tailnet"));
+  assert.ok(svDesc.includes("文件共享或远程桌面"));
+});
+
+test("v0.8.0 Phase 1b: Direction A advice card hides suggested_options, forwards evaluate_advice, and never blocks approve/accept", async t => {
+  const advisedTask = {
+    ...modelTask,
+    task_id: "tsk_adv_1",
+    status: "awaiting_review",
+    worker: { worker_kind: "codex", worker_id: "w1", worker_name: "Codex" },
+    assistant_advices: [
+      {
+        id: "adv_1",
+        actor: "muse:Blue",
+        stance: "caution",
+        summary: "Please double-check edge case handling.",
+        referenced_guardrails: [],
+        suggested_options: ["Draft Choice A", "Draft Choice B"],
+        task_status: "awaiting_review",
+        created_at: "2026-12-28T00:00:00Z",
+      },
+      {
+        id: "adv_2",
+        actor: "muse:Blue",
+        stance: "support",
+        summary: "Core auth validation looks clean.",
+        referenced_guardrails: [],
+        suggested_options: [],
+        task_status: "awaiting_review",
+        created_at: "2026-12-28T00:01:00Z",
+      },
+    ],
+    advice_eval_count: 0,
+    latest_result: {
+      task_id: "tsk_adv_1",
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        server_finalized_commit: true,
+        has_uncommitted_changes: false,
+        workspace_mode: "managed_worktree",
+        branch: "muselink/tsk_adv_1",
+        base_commit: "aaa111",
+        head_commit: "bbb222",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: [],
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "Done.",
+      summary_truncated: false,
+      submitted_at: "2026-12-28T00:00:00Z",
+    },
+  };
+  const { page, calls } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [advisedTask],
+    taskDetails: { tsk_adv_1: advisedTask },
+  });
+
+  // Source label + highest-risk stance stay expanded even when a later `support` note exists;
+  // misleading suggested_options buttons are gone, and `support` does not render a second forward button.
+  await page.getByText("Blue · 预审意见").waitFor();
+  await page.getByText("Please double-check edge case handling.").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Draft Choice A" }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "Draft Choice B" }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "转交 Codex 核实" }).count(), 1);
+
+  // Server-finalized commit badge is visible.
+  await page.getByText("已本地提交", { exact: true }).waitFor();
+
+  // Accept button stays enabled right away without dismissing advice.
+  const acceptBtn = page.getByRole("button", { name: "验收通过" });
+  assert.equal(await acceptBtn.isDisabled(), false);
+
+  // Adopting advice populates the revision feedback box; clearing it keeps pure evaluate_advice payload.
+  await page.getByRole("button", { name: "填入打回意见" }).click();
+  const feedbackInput = page.getByPlaceholder("验收意见（打回返工时必填）");
+  assert.equal(await feedbackInput.inputValue(), "Please double-check edge case handling.");
+  await feedbackInput.fill("");
+
+  // Forwarding advice sends reply_agent_task with action: "evaluate_advice".
+  await page.getByRole("button", { name: "转交 Codex 核实" }).click();
+  await page.waitForFunction(
+    () => window.calls.some((c) => c.command === "reply_agent_task"),
+  );
+  const replyCall = (await calls()).find((c) => c.command === "reply_agent_task");
+  assert.equal(replyCall.args.taskId, "tsk_adv_1");
+  assert.equal(replyCall.args.req.action, "evaluate_advice");
+  assert.equal(replyCall.args.req.message, "Please double-check edge case handling.");
+
+  // Dismissing advice collapses it cleanly.
+  await page.getByRole("button", { name: "收起", exact: true }).click();
+  assert.equal(await page.getByRole("button", { name: "收起", exact: true }).count(), 0);
+});
+
+test("v0.8.0 Phase 1b: space editor supports claim-only pool (disable_auto_cli) and result shows uncommitted badge", async t => {
+  const uncommittedTask = {
+    ...modelTask,
+    task_id: "tsk_unc_1",
+    status: "awaiting_review",
+    latest_result: {
+      task_id: "tsk_unc_1",
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        server_finalized_commit: false,
+        has_uncommitted_changes: true,
+        workspace_mode: "managed_worktree",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: [],
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "Edited file, pending commit.",
+      summary_truncated: false,
+      submitted_at: "2026-12-28T00:00:00Z",
+    },
+  };
+  const { page, calls } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [uncommittedTask],
+    taskDetails: { tsk_unc_1: uncommittedTask },
+  });
+
+  // Uncommitted changes warning badge is visible.
+  await page.getByText("含未提交改动", { exact: true }).waitFor();
+
+  // Open Edit Space dialog, switch to Workflow tab, and pick claim-only mode.
+  await page.getByRole("button", { name: "空间操作" }).first().click();
+  await page.getByText("编辑空间", { exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: /协作流转/ }).click();
+  await dialog.locator("#space-policy-worker").click();
+  await page.getByRole("option", { name: "仅等待外部认领（不自动启动 CLI）" }).click();
+  assert.equal(
+    await dialog.getByText(/该工具当前未开启自动启动/).count(),
+    0,
+  );
+  await dialog.getByRole("button", { name: "保存设置" }).click();
+  await page.waitForFunction(
+    () => window.calls.some((c) => c.command === "update_task_space"),
+  );
+  const updateCall = (await calls()).find((c) => c.command === "update_task_space");
+  assert.equal(updateCall.args.policy?.disable_auto_cli, true);
+  assert.equal(updateCall.args.policy?.default_worker ?? null, null);
+});
+
+test("v0.8.0 Phase 3: desktop scheduled grants section skips next and creates via quick template", async t => {
+  const now = Date.now();
+  const { page, calls } = await setup(t, false, {
+    language: "zh-CN",
+    tokens: [
+      {
+        id: "tok_sched_1",
+        grant_version: "gv1",
+        muse_name: "BlueBean",
+        note: "main",
+        token_hint: "mfa_...1234",
+        enabled: true,
+        effective_exec: true,
+      },
+    ],
+    scheduled_grants: {
+      rules: [
+        {
+          id: "sch_night_1",
+          label: "夜间队列",
+          token_id: "tok_sched_1",
+          tier: "sandbox",
+          pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5, 6, 7], start_minute_of_day: 0, duration_sec: 28800 },
+          status: "enabled",
+          skip_next_start_ms: null,
+          mute_pre_alert: false,
+          idle_windows_count: 0,
+          idle_since_ms: null,
+          last_activated_at_ms: null,
+          last_skipped_reason: null,
+          created_at_ms: now - 10000,
+          updated_at_ms: now - 10000,
+        },
+      ],
+      upcoming_alerts: [],
+      tampered_alert: null,
+      storage_backend: "dpapi",
+    },
+  });
+
+  await page.getByText("定时允许 Muse 自动执行命令", { exact: true }).waitFor();
+  await page.getByText("夜间队列", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "暂停", exact: true }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "set_scheduled_grant_status"));
+  const pauseCall = (await calls()).find((c) => c.command === "set_scheduled_grant_status");
+  assert.equal(pauseCall.args.ruleId, "sch_night_1");
+  assert.equal(pauseCall.args.enabled, false);
+
+  await page.getByRole("button", { name: "新建定时" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("combobox", { name: "重复" }).click();
+  await page.getByRole("option", { name: "每天" }).click();
+  await dialog.getByRole("button", { name: "8h", exact: true }).click();
+  await dialog.getByRole("button", { name: "创建定时" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));
+  const upsertCall = (await calls()).find((c) => c.command === "upsert_scheduled_grant");
+  assert.equal(upsertCall.args.input.tier, "sandbox");
+  assert.equal(upsertCall.args.input.pattern.kind, "recurring");
+  assert.equal(upsertCall.args.input.pattern.duration_sec, 28800);
+});
+
+test("v0.8.0 Phase 3: remote approval console renders quiet 5-min alert bar, read-only schedules stop, and task plan review", async t => {
+  const now = Date.now();
+  const { page, calls } = await setup(t, true, {
+    language: "zh-CN",
+    server_now_ms: now,
+    scheduled_grants: [
+      {
+        id: "sch_night_1",
+        label: "夜间队列",
+        token_id: "A",
+        tier: "sandbox",
+        pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5, 6, 7], start_minute_of_day: 0, duration_sec: 28800 },
+        status: "enabled",
+        skip_next_start_ms: null,
+        mute_pre_alert: false,
+      },
+    ],
+    upcoming_alerts: [
+      {
+        rule_id: "sch_night_1",
+        label: "夜间队列",
+        token_id: "A",
+        token_label: "A",
+        tier: "sandbox",
+        start_at_ms: now + 180000,
+        duration_sec: 28800,
+        starts_in_sec: 180,
+        muted: false,
+      },
+    ],
+    pending_task_reviews: [
+      {
+        task_id: "tsk_rev_1",
+        review_seq: 42,
+        kind: "plan",
+        title: "Refactor auth helper",
+        root: "work",
+        cwd: "src",
+        token_label: "BlueBean",
+        worker_label: "codex",
+        summary: "Update token refresh helper cleanly",
+        items: ["src/auth.rs"],
+        warnings: [],
+        changed_files_count: 1,
+        has_uncommitted_changes: false,
+        server_finalized_commit: false,
+        updated_at: "2026-12-28T00:00:00Z",
+      },
+    ],
+  });
+
+  // 1. Quiet 5-min alert bar & skip-once carries expected_start_at_ms (P1-05).
+  await page.locator("#schedule-alert-banner").getByText("即将按预约自动放行 · 夜间队列").waitFor();
+  await page.locator("#schedule-alert-banner").getByRole("button", { name: "跳过本次" }).click();
+  await page.waitForFunction(() =>
+    window.calls.some((c) => c.command === "/approval/api/scheduled-grants/sch_night_1/skip-next"),
+  );
+  const skipCall = (await calls()).find(
+    (c) => c.command === "/approval/api/scheduled-grants/sch_night_1/skip-next",
+  );
+  assert.equal(skipCall.args.expected_start_at_ms, now + 180000);
+
+  // 2. Read-only schedules card & repeated PIN-free emergency stop on same page (P1-04).
+  await page.locator("#scheduled-section").getByText("夜间队列").waitFor();
+  await page.locator("#scheduled-emergency-btn").click();
+  await page.waitForFunction(() =>
+    window.calls.filter((c) => c.command === "/approval/api/scheduled-grants/emergency-stop").length === 1,
+  );
+  await page.waitForFunction(() => !document.getElementById("scheduled-emergency-btn").disabled);
+  await page.locator("#scheduled-emergency-btn").click();
+  await page.waitForFunction(() =>
+    window.calls.filter((c) => c.command === "/approval/api/scheduled-grants/emergency-stop").length === 2,
+  );
+
+  // 3. Collaboration plan review card: empty reject is blocked client-side (P2-01),
+  //    approve_plan sends expected_review_seq (P0-03).
+  await page.locator("#task-review-section").getByText("Refactor auth helper").waitFor();
+  await page.locator("#task-review-section").getByRole("button", { name: "打回计划" }).click();
+  assert.equal(
+    (await calls()).filter((c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide").length,
+    0,
+  );
+  await page.locator("#task-review-section").getByRole("button", { name: "批准计划" }).click();
+  await page.waitForFunction(() =>
+    window.calls.some((c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide"),
+  );
+  const reviewCall = (await calls()).find(
+    (c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide",
+  );
+  assert.equal(reviewCall.args.action, "approve_plan");
+  assert.equal(reviewCall.args.expected_review_seq, 42);
+});
+
+test("v0.8.0 Phase 4: settings health poll interval selector saves chosen interval", async t => {
+  const { page, calls } = await setup(t, false, {
+    view: "settings",
+    language: "zh-CN",
+    desktop: {
+      exec_enabled: true,
+      health_poll_interval_sec: 30,
+      provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+  });
+  await page.locator("#health-poll-interval").click();
+  await page.getByRole("option", { name: "60 秒" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "set_health_poll_interval"));
+  const call = (await calls()).find((c) => c.command === "set_health_poll_interval");
+  assert.equal(call.args.intervalSec, 60);
+});
+
+test("v0.8.0 Phase 4: connection Tailscale read-only mesh audit dialog renders ports and copyable hints", async t => {
+  const { page, calls } = await setup(t, false, {
+    view: "connection",
+    language: "zh-CN",
+    platform: "windows",
+    desktop: {
+      exec_enabled: true,
+      provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+  });
+  await page.getByRole("button", { name: "只读自查" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("heading", { name: "组网只读自查" }).waitFor();
+  await dialog.getByText("系统文件共享", { exact: true }).waitFor();
+  await dialog.getByText("端口 445", { exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "高级：查看终端排查命令" }).click();
+  await dialog.getByText("Get-NetFirewallRule -DisplayGroup '*File and Printer Sharing*'").waitFor();
+  const call = (await calls()).find((c) => c.command === "run_tailscale_mesh_audit");
+  assert.ok(call);
+});
+
+test("v0.8.0 Phase 4+4b: connect page toggles unknown MCP client sharing and manages enqueue hooks", async t => {
+  const { page, calls } = await setup(t, false, {
+    view: "connect",
+    language: "zh-CN",
+    remote_approval: { enabled: false, mode: "remote_preferred", has_pin: false, active_clients: 0, devices: [] },
+    cli_runner: { detected_tools: [], auto_run_enabled: false, permission_mode: "workspace_auto", runs: [] },
+    agent_tasks: {
+      enabled: true,
+      mcp_running: true,
+      mcp_port: 18796,
+      mcp_endpoint: "http://127.0.0.1:18796/mcp",
+      mcp_token_hint: "mcp_...fake",
+      default_workspace_mode: "managed_worktree",
+      spaces: [],
+      pending_approvals: [],
+      active_count: 0,
+      mcp_clients: [],
+      discovered_mcp_clients: [
+        {
+          slug: "acme-agent",
+          client_name: "Acme Agent",
+          version: "1.2.0",
+          last_seen_at: "2026-12-28T00:00:00Z",
+          request_count: 4,
+          exposed_to_muse: false,
+        },
+      ],
+    },
+  });
+
+  // 1. Toggle unknown MCP client visibility to Muse.
+  await page.getByText("发现的其他本机 MCP 客户端（1）").waitFor();
+  await page.getByRole("switch", { name: "向 Muse 公开 Acme Agent" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "set_custom_mcp_worker_exposed"));
+  const exposeCall = (await calls()).find((c) => c.command === "set_custom_mcp_worker_exposed");
+  assert.deepEqual(exposeCall.args, { slug: "acme-agent", exposed: true });
+
+  // 2. Enable global switch to reveal the collapsed hooks card, add a loopback webhook rule, and run manual test.
+  const hookCard = page.locator('[data-slot="enqueue-hooks-card"]');
+  await hookCard.getByRole("switch", { name: "开启或关闭外部工具自动唤醒" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "save_enqueue_hooks_config"));
+
+  await hookCard.getByRole("button", { name: "添加规则" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#enqueue-hook-label").fill("Local queue");
+  await dialog.locator("#enqueue-hook-kind").click();
+  await page.getByRole("option", { name: "本地 HTTP（Webhook）" }).click();
+  await dialog.locator("#enqueue-hook-url").fill("http://127.0.0.1:8787/hook");
+  await dialog.getByRole("button", { name: "保存规则" }).click();
+  await page.waitForFunction(() =>
+    window.calls.filter((c) => c.command === "save_enqueue_hooks_config").length >= 2,
+  );
+
+  await hookCard.getByRole("button", { name: "测试规则 Local queue" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "test_enqueue_hook"));
+  const testCall = (await calls()).find((c) => c.command === "test_enqueue_hook");
+  assert.equal(testCall.args.ruleId, "ehk_qa_1");
+});
+
+test("v0.8.0 Phase 4: tasks sidebar and detail surface queued_unclaimed_timeout attention notice", async t => {
+  const staleQueuedTask = {
+    ...modelTask,
+    task_id: "tsk_stale_q1",
+    status: "queued",
+    needs_attention: true,
+    attention_reason: "queued_unclaimed_timeout",
+  };
+  const { page } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [staleQueuedTask],
+    taskDetails: { tsk_stale_q1: staleQueuedTask },
+  });
+  await page.getByText("任务已排队超过 3 分钟仍无人认领，请检查目标工具是否在线，或手动复制指令交由本机 Agent 认领。").waitFor();
+});
+
+test("v0.8.0 Phase 5 QA: health poll defaults to 15s when unset, failed mesh audit avoids green check, hook filter rejects comma-only", async t => {
+  // 1. P1-12: unset health_poll_interval_sec shows 15s default.
+  const { page: settingsPage } = await setup(t, false, {
+    view: "settings",
+    language: "zh-CN",
+    desktop: {
+      exec_enabled: true,
+      health_poll_interval_sec: null,
+      provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+  });
+  await settingsPage.locator("#health-poll-interval").getByText("15 秒（默认）").waitFor();
+
+  // 2. P1-13: failed port scan coverage shows warning instead of green all-clear.
+  const { page: connPage } = await setup(t, false, {
+    view: "connection",
+    language: "zh-CN",
+    platform: "windows",
+    desktop: {
+      exec_enabled: true,
+      provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+    mesh_audit_report: {
+      platform: "windows",
+      checked_at: "2026-12-28T00:00:00Z",
+      severity: "info",
+      tailscale_installed: true,
+      tailscale_running: true,
+      exposure_mode: "tailscale_serve",
+      peer_count: 1,
+      port_scan_coverage: "failed",
+      health_warnings: ["部分只读检查未能完成，请稍后重试。"],
+      risky_ports: [],
+      hints: [],
+    },
+  });
+  await connPage.getByRole("button", { name: "只读自查" }).click();
+  const auditDialog = connPage.getByRole("dialog");
+  await auditDialog.getByText("未能读取本机监听端口列表，无法确认端口暴露情况，请稍后重试。").waitFor();
+  assert.equal(await auditDialog.getByText("未发现暴露在非回环地址的高风险共享或远程端口").count(), 0);
+
+  // 3. P2-05: hook dialog validates required/non-loopback target before saving (spaces now use safe toggle chips).
+  const { page: hookPage, calls: hookCalls } = await setup(t, false, {
+    view: "connect",
+    language: "zh-CN",
+    remote_approval: { enabled: false, mode: "remote_preferred", has_pin: false, active_clients: 0, devices: [] },
+    cli_runner: { detected_tools: [], auto_run_enabled: false, permission_mode: "workspace_auto", runs: [] },
+    enqueue_hooks: { config: { enabled: true, rules: [] }, recent_runs: [] },
+    agent_tasks: {
+      enabled: true,
+      mcp_running: true,
+      mcp_port: 18796,
+      mcp_endpoint: "http://127.0.0.1:18796/mcp",
+      mcp_token_hint: "mcp_...fake",
+      default_workspace_mode: "managed_worktree",
+      spaces: [],
+      pending_approvals: [],
+      active_count: 0,
+      mcp_clients: [],
+      discovered_mcp_clients: [],
+    },
+  });
+  const hookCard = hookPage.locator('[data-slot="enqueue-hooks-card"]');
+  await hookCard.getByRole("button", { name: "添加规则" }).click();
+  const hDialog = hookPage.getByRole("dialog");
+  await hDialog.locator("#enqueue-hook-label").fill("Invalid hook");
+  await hDialog.locator("#enqueue-hook-kind").click();
+  await hookPage.getByRole("option", { name: "本地 HTTP（Webhook）" }).click();
+  await hDialog.locator("#enqueue-hook-url").fill("   ");
+  await hDialog.getByRole("button", { name: "保存规则" }).click();
+  await hDialog.getByText("请填写带端口的 HTTP 回环地址。").waitFor();
+  assert.equal((await hookCalls()).filter((c) => c.command === "save_enqueue_hooks_config").length, 0);
+});
+
+test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and resists background poll resets", async t => {
+  const pausedHalfHourRule = {
+    id: "sch_half_1",
+    label: "30m window",
+    token_id: "tok_a",
+    tier: "sandbox",
+    pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5], start_minute_of_day: 60, duration_sec: 1800 },
+    status: "paused_user",
+    rule_revision: 7,
+    skip_next_start_ms: null,
+    mute_pre_alert: false,
+    idle_windows_count: 0,
+    idle_since_ms: null,
+    last_activated_at_ms: null,
+    last_skipped_reason: null,
+    created_at_ms: 1700000000000,
+    updated_at_ms: 1700000001234,
+  };
+  const { page, calls } = await setup(t, false, {
+    language: "zh-CN",
+    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 } },
+    tokens: [
+      { id: "tok_a", note: "Alpha", enabled: true, effective_exec: true, effective_read: true, effective_write: true, effective_search: true, token_hint: "mfa_...a", grant_version: "gv1" },
+    ],
+    scheduled_grants: {
+      rules: [pausedHalfHourRule],
+      upcoming_alerts: [],
+      tampered_alert: null,
+      storage_backend: "windows_dpapi",
+    },
+  });
+  await page.getByRole("button", { name: "编辑", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  // P1-07: 1800s displays as 30 minutes (01:00–01:30), not rounded to 1h.
+  await dialog.getByText("共 30 分钟", { exact: true }).waitFor();
+  await dialog.getByText("当前为暂停状态，保存后需在列表手动启用").waitFor();
+
+  // Edit label, then simulate a background snapshot poll with fresh tokens array reference (P1-06).
+  await dialog.locator("#sched-label").fill("30m renamed");
+  await page.evaluate(() => {
+    window.renderQA({
+      tokens: [
+        { id: "tok_a", note: "Alpha", enabled: true, effective_exec: true, effective_read: true, effective_write: true, effective_search: true, token_hint: "mfa_...a", grant_version: "gv2" },
+      ],
+    });
+  });
+  // Input and preserved 30-minute range must NOT be clobbered!
+  assert.equal(await dialog.locator("#sched-label").inputValue(), "30m renamed");
+  await dialog.getByText("共 30 分钟", { exact: true }).waitFor();
+
+  await dialog.getByRole("button", { name: "保存修改" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));
+  const upsert = (await calls()).find((c) => c.command === "upsert_scheduled_grant");
+  assert.equal(upsert.args.input.pattern.duration_sec, 1800);
+  assert.equal(upsert.args.input.expected_revision, 7);
+  assert.equal(upsert.args.input.expected_updated_at_ms, 1700000001234);
+  assert.equal(upsert.args.input.label, "30m renamed");
+});
+
+const tokenPage = {
+  view: "connection", guiding: false, tokens: [], agent_tasks: { enabled: true },
+  desktop: { provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 8443 } },
+};
+
+test("phase5f first-use guide and editor explicitly require human decisions on new tokens", async t => {
+  const { page, calls, update } = await setup(t, false, { ...tokenPage, view: "setup-guide" });
+  await page.getByRole("button", { name: "生成 Muse 专用令牌" }).click();
+  const first = (await calls()).find(c => c.command === "create_agent_token").args.draft;
+  assert.equal(first.scopes.agent_tasks, true);
+  assert.equal(first.agent_task_role, "dispatch_only");
+  assert.equal(first.require_task_approval, true);
+  assert.equal(first.agent_task_inbox_mode, "strict_approval");
+  await update({ view: "connection" });
+  await page.getByRole("button", { name: "新建 Muse 专用令牌" }).click();
+  const dialog = page.getByRole("dialog");
+  assert.equal(await dialog.getByRole("switch", { name: /审批与验收任务/ }).isChecked(), false);
+  await dialog.getByRole("button", { name: "生成专用令牌" }).click();
+  const drafts = (await calls()).filter(c => c.command === "create_agent_token");
+  assert.equal(drafts.length, 2);
+  assert.deepEqual(drafts[1].args.draft, first);
+});
+
+test("phase5f first-use guide does not grant latent collaboration when globally disabled", async t => {
+  const { page, calls } = await setup(t, false, {
+    ...tokenPage, view: "setup-guide", agent_tasks: { enabled: false },
+  });
+  await page.getByRole("button", { name: "生成 Muse 专用令牌" }).click();
+  const draft = (await calls()).find(c => c.command === "create_agent_token").args.draft;
+  assert.equal(draft.scopes.agent_tasks, false);
+});
+
+test("phase5f saved permission removal requires fresh opt-in for decisions after reopening", async t => {
+  const token = { ...tokens[0], roots: null, scopes: { read: true, write: true, search: true, exec: false, agent_tasks: true } };
+  const { page, calls } = await setup(t, false, { ...tokenPage, tokens: [token] });
+  const dialog = page.getByRole("dialog");
+  const edit = async () => {
+    await page.getByRole("button", { name: "编辑令牌" }).click();
+    await dialog.waitFor();
+  };
+  const save = async () => {
+    await dialog.getByRole("button", { name: "保存修改" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    return (await calls()).filter(c => c.command === "update_agent_token").at(-1).args.update;
+  };
+  const decisions = dialog.getByRole("switch", { name: /审批与验收任务/ });
+  for (const name of ["写入与建目录", "Agent 任务协作", "读取与列目录"]) {
+    await edit();
+    assert.equal(await decisions.isChecked(), true);
+    await dialog.getByRole("switch", { name }).click();
+    assert.equal(await decisions.isChecked(), false);
+    assert.equal(await decisions.isDisabled(), true);
+    const limited = await save();
+    if (name === "写入与建目录") assert.equal(limited.agent_task_role, "assistant_only");
+    else assert.equal(limited.scopes.agent_tasks, false);
+    await edit();
+    await dialog.getByRole("switch", { name }).click();
+    if (name === "读取与列目录") await dialog.getByRole("switch", { name: "Agent 任务协作" }).click();
+    assert.equal(await decisions.isEnabled(), true);
+    assert.equal(await decisions.isChecked(), false);
+    const restricted = await save();
+    assert.equal(restricted.agent_task_role, "dispatch_only");
+    assert.equal(restricted.require_task_approval, true);
+    await edit();
+    assert.equal(await decisions.isChecked(), false);
+    await decisions.click();
+    const optedIn = await save();
+    assert.equal(optedIn.agent_task_role, "full_collab");
+    assert.equal(optedIn.require_task_approval, false);
+  }
+});
+
+test("remote approval console allows resuming paused_user schedules with PIN and blocks non-user-paused rules", async t => {
+  const mkRule = (id, label, status, paused_remotely = false) => ({
+    id,
+    label,
+    token_id: "A",
+    tier: "sandbox",
+    pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5], start_minute_of_day: 60, duration_sec: 3600 },
+    status,
+    paused_remotely,
+    rule_revision: 1,
+    skip_next_start_ms: null,
+    mute_pre_alert: false,
+    idle_windows_count: 0,
+    idle_since_ms: null,
+    last_activated_at_ms: null,
+    last_skipped_reason: null,
+    created_at_ms: 1700000000000,
+    updated_at_ms: 1700000000000,
+  });
+  const { page, calls } = await setup(t, true, {
+    language: "zh-CN",
+    has_pin: true,
+    scheduled_grants: [
+      mkRule("sch_paused_remote", "远程手动暂停规则", "paused_user", true),
+      mkRule("sch_paused_desktop", "桌面或急停暂停规则", "paused_user", false),
+      mkRule("sch_grant_changed", "权限变更暂停规则", "paused_grant_changed", false),
+      mkRule("sch_idle", "闲置暂停规则", "paused_idle", false),
+    ],
+  });
+  await page.locator("#scheduled-list").getByText("远程手动暂停规则").waitFor();
+  const list = page.locator("#scheduled-list");
+  // Only paused_user with paused_remotely=true gets a Resume button and PIN box.
+  const resumeButtons = list.getByRole("button", { name: "恢复", exact: true });
+  assert.equal(await resumeButtons.count(), 1);
+  const pinInput = list.locator('input[data-schedule-pin-id="sch_paused_remote"]');
+  await pinInput.fill("246810");
+  await resumeButtons.first().click();
+  await page.waitForFunction(() => window.calls.some(c => c.command.includes("/scheduled-grants/sch_paused_remote/resume")));
+  const req = (await calls()).find(c => c.command.includes("/scheduled-grants/sch_paused_remote/resume"));
+  assert.deepEqual(req.args, { pin: "246810" });
 });

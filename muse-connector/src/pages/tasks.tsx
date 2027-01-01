@@ -20,6 +20,7 @@ import type { Confirmation } from "@/components/feedback";
 import { TaskCanvas } from "@/components/tasks/task-canvas";
 import { TaskDetail } from "@/components/tasks/task-detail";
 import { TaskTopToolbar } from "@/components/tasks/space-switcher-bar";
+import { SpaceEditDialog, type SpaceEditSubmitPayload } from "@/components/tasks/space-edit-dialog";
 import {
   buildMergeConflictPrompt,
   canRequeueTask,
@@ -27,10 +28,12 @@ import {
   isReverseHandoff,
   isTerminal,
   mayHaveActiveExternalAgent,
+  partitionTaskAdvices,
   taskStatusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -41,10 +44,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Switch } from "@/components/ui/switch";
 import {
   formatBytes,
+  type BatchAcceptOutcome,
   type BridgeModel,
   type LocalCliTool,
   type TargetWorker,
@@ -68,7 +72,16 @@ function formatCountdown(seconds: number): string {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-const EXTERNAL_MCP_WORKERS: TargetWorker[] = ["cursor", "omp", "opencode", "windsurf", "cline"];
+const EXTERNAL_MCP_WORKERS: TargetWorker[] = [
+  "cursor",
+  "workbuddy",
+  "codebuddy",
+  "dsh",
+  "omp",
+  "opencode",
+  "windsurf",
+  "cline",
+];
 
 function computeRemainingSec(baseSec: number, receivedTick?: number, nowTick = performance.now()): number {
   const elapsedSec = receivedTick !== undefined ? Math.max(0, (nowTick - receivedTick) / 1000) : 0;
@@ -248,13 +261,23 @@ export default function TasksPage({
   );
   const openMcp = () => onOpenMcpModal?.();
 
-  // 新建空间 / 编辑空间上下文弹窗状态
+  // 新建空间 / 编辑空间弹窗状态
   const [spaceDialog, setSpaceDialog] = useState<{
     mode: "create" | "edit";
-    spaceId: string | null;
-    isDefault: boolean;
-    name: string;
-    description: string;
+    space: TaskSpaceSummary | null;
+  } | null>(null);
+  const [batchAcceptDialog, setBatchAcceptDialog] = useState<{
+    spaceId: string;
+    selected: Record<string, { spaceId: string; lastChangeSeq: number }>;
+    changedNotice: boolean;
+    submitting: boolean;
+    resultSummary: {
+      acceptedCount: number;
+      skipped: Array<{ taskId: string; title: string; reason: string }>;
+      uncertain: Array<{ taskId: string; title: string }>;
+      unsent: Array<{ taskId: string; title: string }>;
+      errorMessage?: string;
+    } | null;
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
@@ -292,10 +315,27 @@ export default function TasksPage({
     };
   }, []);
 
+  const selectedReviewOrClarificationKey = useMemo(() => {
+    const task = allTasks.find((item) => item.task_id === selectedTaskId);
+    if (!task) return "";
+    if (task.status === "awaiting_plan_review" || task.status === "awaiting_review") {
+      return `review:${task.status}:${task.active_review_seq ?? 0}`;
+    }
+    if (task.status === "needs_input") {
+      const pending = task.clarifications.find((c) => !c.answer);
+      return `clarify:${pending?.id ?? task.clarifications.length}`;
+    }
+    return `other:${task.status}`;
+  }, [allTasks, selectedTaskId]);
+
   useEffect(() => {
     setReplyText("");
     setMessageText("");
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    setReplyText("");
+  }, [selectedReviewOrClarificationKey]);
 
   useEffect(() => {
     setBriefNoticeDismissed(isCollabBriefSynced(profileKey));
@@ -607,62 +647,69 @@ export default function TasksPage({
   };
 
   const openCreateSpace = () => {
-    setSpaceDialog({
-      mode: "create",
-      spaceId: null,
-      isDefault: false,
-      name: "",
-      description: "",
-    });
+    setSpaceDialog({ mode: "create", space: null });
   };
 
   const openEditSpaceContext = (space: TaskSpaceSummary) => {
-    setSpaceDialog({
-      mode: "edit",
-      spaceId: space.space_id,
-      isDefault: space.space_id === "default",
-      name: space.space_id === "default" ? t("默认空间") : space.name,
-      description: space.description ?? "",
-    });
+    setSpaceDialog({ mode: "edit", space });
   };
 
-  const handleSaveSpaceDialog = async () => {
-    if (!spaceDialog) return;
-    const trimmedName = spaceDialog.name.trim();
-    const trimmedDesc = spaceDialog.description.trim();
-    if (spaceDialog.mode === "create") {
-      if (!trimmedName) return;
+  const handleSaveSpaceDialog = async (payload: SpaceEditSubmitPayload): Promise<boolean> => {
+    if (payload.mode === "create") {
+      if (!payload.name) return false;
+      const hasCustomPolicy = payload.policy !== null;
       const res = await bridge.run(
         t("正在新建任务空间"),
         "create_task_space",
-        { name: trimmedName, description: trimmedDesc || null },
-        t("任务空间已创建"),
+        {
+          name: payload.name,
+          description: payload.description || null,
+          governance: payload.governance,
+        },
+        hasCustomPolicy ? undefined : t("任务空间已创建"),
       );
-      if (res.ok) {
-        setSpaceDialog(null);
-        const created = res.data as { space_id?: string };
-        if (created?.space_id) {
-          hasInitializedSelectionRef.current = true;
-          setSelectedSpaceId(created.space_id);
-          setSelectedTaskId(null);
-          setCanvasFocusRequest(null);
+      if (!res.ok) return false;
+      const created = res.data as { space_id?: string };
+      if (created?.space_id) {
+        if (hasCustomPolicy) {
+          const policyRes = await bridge.run(
+            t("正在保存空间策略"),
+            "set_task_space_policy",
+            { spaceId: created.space_id, policy: payload.policy },
+            t("任务空间已创建"),
+          );
+          if (!policyRes.ok) {
+            toast.warning(t("任务空间已创建，但协作流转策略未能保存，请重新打开编辑空间设置。"));
+          }
         }
+        hasInitializedSelectionRef.current = true;
+        setSelectedSpaceId(created.space_id);
+        setSelectedTaskId(null);
+        setCanvasFocusRequest(null);
       }
-      return;
+      return true;
     }
-    if (!spaceDialog.spaceId) return;
-    if (!spaceDialog.isDefault && !trimmedName) return;
+
+    if (!payload.spaceId) return false;
+    if (!payload.isDefault && !payload.name) return false;
     const res = await bridge.run(
       t("正在保存空间设置"),
       "update_task_space",
       {
-        spaceId: spaceDialog.spaceId,
-        name: spaceDialog.isDefault ? null : trimmedName,
-        description: trimmedDesc,
+        spaceId: payload.spaceId,
+        name: payload.isDefault ? null : payload.name,
+        description: payload.description,
+        governance: payload.governance,
+        policy: payload.policyChanged ? payload.policy : null,
+        updatePolicy: payload.policyChanged,
       },
       t("空间设置已保存"),
     );
-    if (res.ok) setSpaceDialog(null);
+    if (!res.ok) return false;
+    if (payload.policyChanged) {
+      void loadTasks();
+    }
+    return true;
   };
 
   const handleArchiveSpace = (space: TaskSpaceSummary, spaceName: string) => {
@@ -850,9 +897,29 @@ export default function TasksPage({
 
   const handleReply = (
     taskId: string,
-    action: "answer" | "approve_plan" | "reject_plan" | "accept" | "request_revision",
+    action:
+      | "answer"
+      | "approve_plan"
+      | "reject_plan"
+      | "accept"
+      | "request_revision"
+      | "evaluate_advice",
     message?: string,
+    selectedOptionIndex?: number,
   ) => {
+    const isReviewAction =
+      action === "approve_plan" ||
+      action === "reject_plan" ||
+      action === "accept" ||
+      action === "request_revision";
+    const expectedReviewSeq = isReviewAction
+      ? (allTasks.find((item) => item.task_id === taskId)?.active_review_seq ?? null)
+      : null;
+    if (isReviewAction && (expectedReviewSeq === null || expectedReviewSeq <= 0)) {
+      toast.warning(t("方案或结果版本未就绪，正在刷新最新状态…"));
+      void loadTasks();
+      return;
+    }
     void bridge
       .run(
         t("正在提交任务操作"),
@@ -863,12 +930,15 @@ export default function TasksPage({
             action,
             message: message?.trim() || null,
             failed_criteria: [],
+            selected_option_index:
+              typeof selectedOptionIndex === "number" ? selectedOptionIndex : null,
+            expected_review_seq: expectedReviewSeq,
           },
         },
-        t("已更新任务状态"),
+        action === "evaluate_advice" ? t("已转交执行 Agent 核实") : t("已更新任务状态"),
       )
       .then((res) => {
-        if (res.ok) setReplyText("");
+        if (res.ok && action !== "evaluate_advice") setReplyText("");
         void loadTasks();
       });
   };
@@ -1107,6 +1177,221 @@ export default function TasksPage({
     const ts = Date.parse(c.last_seen_at);
     return Number.isFinite(ts) && serverNowMs - ts <= 15 * 60 * 1000;
   });
+  const awaitingReviewTasksInSpace = useMemo(
+    () =>
+      canvasTasks.filter(
+        (item) => item.status === "awaiting_review" && !isReverseHandoff(item),
+      ),
+    [canvasTasks],
+  );
+  const visibleSelectedEntries = useMemo(() => {
+    if (!batchAcceptDialog || batchAcceptDialog.resultSummary) return [];
+    const currentById = new Map(
+      awaitingReviewTasksInSpace.map((item) => [item.task_id, item]),
+    );
+    const out: Array<{
+      task_id: string;
+      expected_space_id: string;
+      expected_change_seq: number;
+    }> = [];
+    for (const [taskId, snap] of Object.entries(batchAcceptDialog.selected)) {
+      const cur = currentById.get(taskId);
+      if (
+        cur &&
+        cur.space_id === snap.spaceId &&
+        cur.last_change_seq === snap.lastChangeSeq
+      ) {
+        out.push({
+          task_id: taskId,
+          expected_space_id: snap.spaceId,
+          expected_change_seq: snap.lastChangeSeq,
+        });
+      }
+    }
+    return out;
+  }, [batchAcceptDialog, awaitingReviewTasksInSpace]);
+  const visibleSelectedIdSet = useMemo(
+    () => new Set(visibleSelectedEntries.map((item) => item.task_id)),
+    [visibleSelectedEntries],
+  );
+  const isBatchAcceptSubmitting = Boolean(batchAcceptDialog?.submitting);
+  const openBatchAcceptDialog = () => {
+    const selected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+    for (const item of awaitingReviewTasksInSpace) {
+      const warnings = item.latest_result?.git_evidence?.drift_warnings;
+      const hasAdviceConcern = partitionTaskAdvices(item).highestStance === "concern";
+      if (
+        item.latest_result &&
+        Array.isArray(warnings) &&
+        warnings.length === 0 &&
+        !hasAdviceConcern &&
+        typeof item.last_change_seq === "number"
+      ) {
+        selected[item.task_id] = {
+          spaceId: item.space_id,
+          lastChangeSeq: item.last_change_seq,
+        };
+      }
+    }
+    setBatchAcceptDialog({
+      spaceId: selectedSpaceId,
+      selected,
+      changedNotice: false,
+      submitting: false,
+      resultSummary: null,
+    });
+  };
+  useEffect(() => {
+    setBatchAcceptDialog((prev) => {
+      if (!prev || prev.submitting || prev.resultSummary) return prev;
+      if (prev.spaceId !== selectedSpaceId) return null;
+      const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
+      const entries = Object.entries(prev.selected);
+      let pruned = false;
+      const nextSelected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+      for (const [taskId, snap] of entries) {
+        const cur = currentById.get(taskId);
+        if (cur && cur.space_id === snap.spaceId && cur.last_change_seq === snap.lastChangeSeq) {
+          nextSelected[taskId] = snap;
+        } else {
+          pruned = true;
+        }
+      }
+      return pruned ? { ...prev, selected: nextSelected, changedNotice: true } : prev;
+    });
+  }, [awaitingReviewTasksInSpace, selectedSpaceId, isBatchAcceptSubmitting]);
+  const formatSkipReason = (reason: string) => {
+    switch (reason) {
+      case "space_changed":
+        return t("已移出原空间");
+      case "task_changed":
+        return t("内容已更新");
+      case "not_awaiting_review":
+        return t("状态已变化");
+      case "task_archived":
+        return t("已归档");
+      case "task_not_found":
+        return t("已不存在");
+      case "task_being_deleted":
+        return t("正在删除");
+      case "wrong_direction":
+        return t("方向不支持");
+      default:
+        return reason;
+    }
+  };
+  const confirmBatchAccept = async () => {
+    if (!batchAcceptDialog || batchAcceptDialog.submitting) return;
+    const items = visibleSelectedEntries;
+    if (items.length === 0) return;
+    const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
+    setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: true } : null));
+    const CHUNK_SIZE = 50;
+    const acceptedIds: string[] = [];
+    const allSkipped: BatchAcceptOutcome["skipped"] = [];
+    let failedChunkIndex: number | null = null;
+    let currentChunkIndex = 0;
+    let errorMessage: string | undefined;
+    const formatBatchError = (raw: string | undefined) => {
+      const trimmed = (raw ?? "").trim();
+      return trimmed ? diagnostic(trimmed) : t("请求失败");
+    };
+    try {
+      for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        currentChunkIndex = i;
+        const chunk = items.slice(i, i + CHUNK_SIZE);
+        const res = await bridge.run<BatchAcceptOutcome>(
+          t("正在批量验收任务"),
+          "batch_accept_agent_tasks",
+          { items: chunk, note: null },
+          undefined,
+        );
+        if (!res.ok) {
+          failedChunkIndex = i;
+          errorMessage = formatBatchError(res.error);
+          break;
+        }
+        acceptedIds.push(...res.data.accepted_ids);
+        allSkipped.push(...res.data.skipped);
+      }
+    } catch (err) {
+      failedChunkIndex = currentChunkIndex;
+      errorMessage = formatBatchError(err instanceof Error ? err.message : String(err));
+    }
+    await loadTasks();
+    if (!mountedRef.current) return;
+    const accepted = acceptedIds.length;
+    const skippedEntries = allSkipped.map((s) => ({
+      taskId: s.task_id,
+      title: titleById.get(s.task_id) ?? s.task_id,
+      reason: formatSkipReason(s.reason),
+    }));
+    if (failedChunkIndex !== null) {
+      const uncertain = items
+        .slice(failedChunkIndex, failedChunkIndex + CHUNK_SIZE)
+        .map((it) => ({
+          taskId: it.task_id,
+          title: titleById.get(it.task_id) ?? it.task_id,
+        }));
+      const unsent = items.slice(failedChunkIndex + CHUNK_SIZE).map((it) => ({
+        taskId: it.task_id,
+        title: titleById.get(it.task_id) ?? it.task_id,
+      }));
+      toast.warning(
+        t(
+          "批量验收中断：已验收 {0} 条，跳过 {1} 条，未确认 {2} 条，未发送 {3} 条",
+          accepted,
+          skippedEntries.length,
+          uncertain.length,
+          unsent.length,
+        ),
+      );
+      setBatchAcceptDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              resultSummary: {
+                acceptedCount: accepted,
+                skipped: skippedEntries,
+                uncertain,
+                unsent,
+                errorMessage,
+              },
+            }
+          : null,
+      );
+      return;
+    }
+    if (skippedEntries.length > 0) {
+      if (accepted === 0) {
+        toast.warning(
+          t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skippedEntries.length),
+        );
+      } else {
+        toast.warning(
+          t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skippedEntries.length),
+        );
+      }
+      setBatchAcceptDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              resultSummary: {
+                acceptedCount: accepted,
+                skipped: skippedEntries,
+                uncertain: [],
+                unsent: [],
+              },
+            }
+          : null,
+      );
+      return;
+    }
+    toast.success(t("已验收 {0} 条任务", accepted));
+    setBatchAcceptDialog(null);
+  };
   const pendingApprovalTasksInSpace = useMemo(
     () => canvasTasks.filter((item) => item.status === "awaiting_approval"),
     [canvasTasks],
@@ -1240,6 +1525,10 @@ export default function TasksPage({
     />
   );
 
+  const archivedSpaceIds = useMemo(
+    () => new Set(spaces.filter((s) => s.archived).map((s) => s.space_id)),
+    [spaces],
+  );
   const detailBusy = Boolean(
     busy || (selectedTask && decidingTaskIds.includes(selectedTask.task_id)),
   );
@@ -1247,6 +1536,7 @@ export default function TasksPage({
     <TaskDetail
       task={selectedTask}
       allTasks={allTasks}
+      archivedSpaceIds={archivedSpaceIds}
       mode="canvas"
       spaceLabel={currentSpaceLabel}
       platform={snap.platform}
@@ -1296,8 +1586,26 @@ export default function TasksPage({
       noConnectedAgent ||
       eligibleMuseCount === 0 ||
       showLegacyBriefNotice ||
-      pendingApprovalTasksInSpace.length >= 2 ? (
+      pendingApprovalTasksInSpace.length >= 2 ||
+      awaitingReviewTasksInSpace.length >= 2 ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
+          {awaitingReviewTasksInSpace.length >= 2 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs">
+              <span className="text-foreground tabular-nums">
+                {t("当前空间有 {0} 条已完成交付待验收。", awaitingReviewTasksInSpace.length)}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                className="h-7 px-2.5 text-xs"
+                onClick={openBatchAcceptDialog}
+              >
+                <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+                {t("批量验收（{0}）", awaitingReviewTasksInSpace.length)}
+              </Button>
+            </div>
+          ) : null}
           {pendingApprovalTasksInSpace.length >= 2 ? (() => {
             const expiryValues = pendingApprovalTasksInSpace
               .map((item) => approvalBaseExpiryMap.get(item.task_id))
@@ -1460,6 +1768,7 @@ export default function TasksPage({
           <TaskDetail
             task={selectedTask}
             allTasks={allTasks}
+            archivedSpaceIds={archivedSpaceIds}
             mode="list"
             topBar={topToolbarNode}
             spaceLabel={currentSpaceLabel}
@@ -1515,72 +1824,339 @@ export default function TasksPage({
         </div>
       )}
 
-      {/* 新建 / 编辑空间与上下文说明弹窗 */}
-      <Dialog open={spaceDialog !== null} onOpenChange={(open) => { if (!open) setSpaceDialog(null); }}>
+      {/* 新建 / 编辑空间弹窗 */}
+      <SpaceEditDialog
+        open={spaceDialog !== null}
+        mode={spaceDialog?.mode ?? "create"}
+        space={spaceDialog?.space ?? null}
+        globalInboxMode={tasksSnap?.inbox_mode ?? "strict_approval"}
+        globalWorkspaceMode={tasksSnap?.default_workspace_mode ?? "managed_worktree"}
+        cliRunner={cliRunner}
+        busy={busy}
+        onOpenChange={(open) => {
+          if (!open) setSpaceDialog(null);
+        }}
+        onSubmit={handleSaveSpaceDialog}
+      />
+
+      {/* 批量验收待审阅交付弹窗 */}
+      <Dialog
+        open={batchAcceptDialog !== null}
+        onOpenChange={(open) => {
+          if (!open && !batchAcceptDialog?.submitting) setBatchAcceptDialog(null);
+        }}
+      >
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>
-              {spaceDialog?.mode === "edit" ? t("编辑空间") : t("新建任务空间")}
+              {batchAcceptDialog?.resultSummary
+                ? t("批量验收结果明细")
+                : t("批量验收待审阅交付")}
             </DialogTitle>
             <DialogDescription>
-              {spaceDialog?.mode === "edit"
-                ? t("调整空间名称，或填写该空间所有任务共享的公共约定。")
-                : t("用独立空间整理某一条开发线或主题的全部交接任务与执行记录。")}
+              {batchAcceptDialog?.resultSummary
+                ? batchAcceptDialog.resultSummary.uncertain.length > 0 ||
+                  batchAcceptDialog.resultSummary.unsent.length > 0
+                  ? t(
+                      "已验收 {0} 条，跳过 {1} 条，结果未确认 {2} 条，未发送 {3} 条。未确认批次可能已部分生效，请先核对最新状态再决定是否重试。",
+                      batchAcceptDialog.resultSummary.acceptedCount,
+                      batchAcceptDialog.resultSummary.skipped.length,
+                      batchAcceptDialog.resultSummary.uncertain.length,
+                      batchAcceptDialog.resultSummary.unsent.length,
+                    )
+                  : t(
+                      "已验收 {0} 条，以下 {1} 条任务被跳过，请按任务编号核对原因：",
+                      batchAcceptDialog.resultSummary.acceptedCount,
+                      batchAcceptDialog.resultSummary.skipped.length,
+                    )
+                : t("勾选确认验收的任务；存在代码漂移警告或预审偏差的任务默认不勾选，建议先打开核对。")}
             </DialogDescription>
           </DialogHeader>
-          {spaceDialog ? (
-            <div className="flex flex-col gap-3">
-              {!spaceDialog.isDefault ? (
-                <Field className="gap-1.5">
-                  <FieldLabel htmlFor="space-dialog-name">{t("空间名称")}</FieldLabel>
-                  <Input
-                    id="space-dialog-name"
-                    value={spaceDialog.name}
-                    maxLength={64}
-                    placeholder={t("例如：子机线验证、v0.7 发版")}
-                    onChange={(e) =>
-                      setSpaceDialog((prev) => (prev ? { ...prev, name: e.target.value } : null))
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !busy && spaceDialog.name.trim()) {
-                        e.preventDefault();
-                        void handleSaveSpaceDialog();
-                      }
-                    }}
-                  />
-                </Field>
+          {batchAcceptDialog?.resultSummary ? (
+            <div className="flex flex-col gap-2">
+              {batchAcceptDialog.resultSummary.errorMessage ? (
+                <p role="alert" className="rounded-md border border-danger-border bg-danger-surface/60 px-2.5 py-1.5 text-[11px] break-all text-danger-foreground">
+                  {batchAcceptDialog.resultSummary.errorMessage}
+                </p>
               ) : null}
-              <Field className="gap-1.5">
-                <FieldLabel htmlFor="space-dialog-desc">{t("空间公共约定（选填）")}</FieldLabel>
-                <textarea
-                  id="space-dialog-desc"
-                  rows={5}
-                  maxLength={2000}
-                  value={spaceDialog.description}
-                  placeholder={t("例如：必须运行的检查命令、禁止改动的目录、统一代码规范（留空则不附带）")}
-                  onChange={(e) =>
-                    setSpaceDialog((prev) =>
-                      prev ? { ...prev, description: e.target.value } : null,
-                    )
-                  }
-                  className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
-                />
-                <FieldDescription>
-                  {t("最多 2,000 字；本机 Agent 接取此空间内的任务时会自动带上，平时不填也可以。")}
-                </FieldDescription>
-              </Field>
+              <ScrollArea
+                type="always"
+                className="rounded-lg border border-border/70 bg-muted/15 [&>[data-slot=scroll-area-viewport]]:max-h-[min(52vh,420px)] [&>[data-slot=scroll-area-viewport]>div]:!block [&>[data-slot=scroll-area-viewport]>div]:w-full [&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong hover:[&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong-hover"
+              >
+                <div className="flex flex-col gap-1.5 p-2 pr-3" data-testid="batch-accept-skipped-list">
+                {batchAcceptDialog.resultSummary.skipped.map((entry) => (
+                  <div
+                    key={`skip-${entry.taskId}`}
+                    className="flex items-start justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {entry.reason}
+                    </Badge>
+                  </div>
+                ))}
+                {batchAcceptDialog.resultSummary.uncertain.map((entry) => (
+                  <div
+                    key={`uncertain-${entry.taskId}`}
+                    data-testid="batch-accept-uncertain-item"
+                    className="flex items-start justify-between gap-2 rounded-md border border-danger-border/60 bg-danger-surface/30 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="danger" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("结果未确认")}
+                    </Badge>
+                  </div>
+                ))}
+                {batchAcceptDialog.resultSummary.unsent.map((entry) => (
+                  <div
+                    key={`unsent-${entry.taskId}`}
+                    data-testid="batch-accept-unsent-item"
+                    className="flex items-start justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("未发送")}
+                    </Badge>
+                  </div>
+                ))}
+                </div>
+              </ScrollArea>
             </div>
-          ) : null}
+          ) : batchAcceptDialog ? (() => {
+            const totalCount = awaitingReviewTasksInSpace.length;
+            const selectableItems = awaitingReviewTasksInSpace.filter(
+              (item) => typeof item.last_change_seq === "number",
+            );
+            const cleanItems = selectableItems.filter(
+              (item) =>
+                item.latest_result &&
+                Array.isArray(item.latest_result.git_evidence?.drift_warnings) &&
+                item.latest_result.git_evidence.drift_warnings.length === 0 &&
+                partitionTaskAdvices(item).highestStance !== "concern",
+            );
+            const cleanIdSet = new Set(cleanItems.map((item) => item.task_id));
+            const concernIdSet = new Set(
+              awaitingReviewTasksInSpace
+                .filter((item) => partitionTaskAdvices(item).highestStance === "concern")
+                .map((item) => item.task_id),
+            );
+            const flaggedCount = totalCount - cleanItems.length;
+            const selectedFlaggedEntries = visibleSelectedEntries.filter(
+              (entry) => !cleanIdSet.has(entry.task_id),
+            );
+            const selectedFlaggedCount = selectedFlaggedEntries.length;
+            const selectedHasConcern = selectedFlaggedEntries.some((entry) =>
+              concernIdSet.has(entry.task_id),
+            );
+            const allSelectableChecked =
+              selectableItems.length > 0 &&
+              visibleSelectedEntries.length >= selectableItems.length;
+            return (
+            <div className="flex flex-col gap-2">
+              {batchAcceptDialog.changedNotice ? (
+                <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
+                  {t("部分已选任务已更新或移出当前空间，已自动取消勾选，请核对后再验收。")}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+                <span className="tabular-nums">
+                  {t("共 {0} 条待验收", totalCount)}
+                  {flaggedCount > 0 ? (
+                    <>
+                      {" · "}
+                      <span className="text-status-warning">
+                        {t("含告警 {0} 条", flaggedCount)}
+                      </span>
+                    </>
+                  ) : null}
+                </span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={batchAcceptDialog.submitting || cleanItems.length === 0}
+                    onClick={() =>
+                      setBatchAcceptDialog((prev) => {
+                        if (!prev) return prev;
+                        const next: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+                        for (const item of cleanItems) {
+                          if (typeof item.last_change_seq === "number") {
+                            next[item.task_id] = {
+                              spaceId: item.space_id,
+                              lastChangeSeq: item.last_change_seq,
+                            };
+                          }
+                        }
+                        return { ...prev, selected: next, changedNotice: false };
+                      })
+                    }
+                  >
+                    {t("仅选干净项")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={batchAcceptDialog.submitting || selectableItems.length === 0}
+                    onClick={() =>
+                      setBatchAcceptDialog((prev) => {
+                        if (!prev) return prev;
+                        if (allSelectableChecked) {
+                          return { ...prev, selected: {}, changedNotice: false };
+                        }
+                        const next: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+                        for (const item of selectableItems) {
+                          if (typeof item.last_change_seq === "number") {
+                            next[item.task_id] = {
+                              spaceId: item.space_id,
+                              lastChangeSeq: item.last_change_seq,
+                            };
+                          }
+                        }
+                        return { ...prev, selected: next, changedNotice: false };
+                      })
+                    }
+                  >
+                    {allSelectableChecked ? t("清空") : t("全选")}
+                  </Button>
+                </div>
+              </div>
+              <ScrollArea
+                type="always"
+                className="rounded-lg border border-border/70 bg-muted/15 [&>[data-slot=scroll-area-viewport]]:max-h-[min(52vh,420px)] [&>[data-slot=scroll-area-viewport]>div]:!block [&>[data-slot=scroll-area-viewport]>div]:w-full [&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong hover:[&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong-hover"
+              >
+                <div className="flex flex-col gap-1.5 p-2 pr-3">
+                  {awaitingReviewTasksInSpace.map((item) => {
+                    const checked = visibleSelectedIdSet.has(item.task_id);
+                    const missingResult = !item.latest_result;
+                    const missingSeq = typeof item.last_change_seq !== "number";
+                    const hasDrift =
+                      (item.latest_result?.git_evidence?.drift_warnings?.length ?? 0) > 0;
+                    const adviceStance = partitionTaskAdvices(item).highestStance;
+                    return (
+                      <label
+                        key={item.task_id}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs hover:bg-muted/40"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={batchAcceptDialog.submitting || missingSeq}
+                            onChange={() =>
+                              setBatchAcceptDialog((prev) => {
+                                if (!prev || typeof item.last_change_seq !== "number") return prev;
+                                const next = { ...prev.selected };
+                                if (visibleSelectedIdSet.has(item.task_id)) {
+                                  delete next[item.task_id];
+                                } else {
+                                  next[item.task_id] = {
+                                    spaceId: item.space_id,
+                                    lastChangeSeq: item.last_change_seq,
+                                  };
+                                }
+                                return { ...prev, selected: next };
+                              })
+                            }
+                            className="size-3.5 shrink-0 cursor-pointer accent-checkbox-info"
+                          />
+                          <span className="truncate font-medium text-foreground">
+                            {item.spec.title}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {adviceStance === "concern" ? (
+                            <Badge variant="danger" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {t("存在偏差")}
+                            </Badge>
+                          ) : adviceStance === "caution" ? (
+                            <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {t("需留意")}
+                            </Badge>
+                          ) : adviceStance === "support" ? (
+                            <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {t("建议通过")}
+                            </Badge>
+                          ) : null}
+                          {missingSeq ? (
+                            <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {t("缺少版本序号")}
+                            </Badge>
+                          ) : missingResult ? (
+                            <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {t("缺少交付结果")}
+                            </Badge>
+                          ) : hasDrift ? (
+                            <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {t("含漂移警告")}
+                            </Badge>
+                          ) : null}
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+              {selectedFlaggedCount > 0 ? (
+                <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
+                  {selectedHasConcern
+                    ? t("已勾选 {0} 条含漂移警告、预审偏差或缺少交付结果的任务，请确认已逐项核对。", selectedFlaggedCount)
+                    : t("已勾选 {0} 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。", selectedFlaggedCount)}
+                </p>
+              ) : null}
+            </div>
+            );
+          })() : null}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setSpaceDialog(null)}>
-              {t("取消")}
-            </Button>
-            <Button
-              disabled={busy || !spaceDialog || (!spaceDialog.isDefault && !spaceDialog.name.trim())}
-              onClick={() => void handleSaveSpaceDialog()}
-            >
-              {spaceDialog?.mode === "edit" ? t("保存设置") : t("创建空间")}
-            </Button>
+            {batchAcceptDialog?.resultSummary ? (
+              <Button onClick={() => setBatchAcceptDialog(null)}>
+                {t("关闭")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="outline"
+                  disabled={Boolean(batchAcceptDialog?.submitting)}
+                  onClick={() => setBatchAcceptDialog(null)}
+                >
+                  {t("取消")}
+                </Button>
+                <Button
+                  disabled={
+                    !batchAcceptDialog ||
+                    batchAcceptDialog.submitting ||
+                    visibleSelectedEntries.length === 0
+                  }
+                  onClick={() => void confirmBatchAccept()}
+                >
+                  {t("验收已选（{0}）", visibleSelectedEntries.length)}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1650,7 +2226,9 @@ export default function TasksPage({
                         (r) => r.task_id === requeueDialog.task.task_id,
                       ) ?? null;
                     const managedCliActive =
-                      requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
+                      requeueCliRun?.state === "starting" ||
+                      requeueCliRun?.state === "running" ||
+                      requeueCliRun?.state === "verifying";
                     if (requeueDialog.task.cli_interrupted || !mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
                       return null;
                     }
@@ -1680,7 +2258,7 @@ export default function TasksPage({
                   onChange={(e) =>
                     setRequeueDialog((prev) => (prev ? { ...prev, note: e.target.value } : null))
                   }
-                  className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
+                  className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground outline-none transition-[border-color] placeholder:text-muted-foreground hover:border-ring/70 focus:border-ring active:border-foreground"
                 />
                 <FieldDescription>
                   {t("新 Agent 领单时会自动收到这段备注、已有代码改动和历史对话，不用重新解释。")}

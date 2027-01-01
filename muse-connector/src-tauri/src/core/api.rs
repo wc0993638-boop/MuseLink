@@ -27,16 +27,17 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, broadcast};
 
 use super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, ERR_REPARSE, Operation};
 use super::access_runtime::{AccessRuntime, AgentSearchError};
+use super::agent_tasks::runtime::AgentTaskUnavailableReason;
 use super::agent_tasks::{
     AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskSubmitRequest, MAX_TASK_WAIT_MS, TaskError,
 };
-use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
+use super::agent_tokens::{AgentPrincipal, AgentTaskRole, IdentityUpdateError};
 use super::audit::{
     AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT,
     RuntimeLogCategory, now_iso, query_agent_logs,
@@ -46,6 +47,7 @@ use super::exec_policy::ExecRequest;
 use super::exec_runtime::{ExecJobStatus, ExecRuntime, ExecSubmitError, MAX_STATUS_WAIT_MS};
 use super::handle;
 use super::path_guard;
+use super::raw_uploads::{self as raw, RawUploads};
 use super::remote_approval::RemoteApprovalRuntime;
 use super::remote_approval_api;
 use super::search::{SearchError, SearchRequest};
@@ -106,6 +108,11 @@ pub struct ApiOptions {
     pub max_chunk_read: u64,
     pub max_raw_read: u64,
     pub max_write: u64,
+    pub max_raw_write_chunk: u64,
+    pub max_raw_write_file: u64,
+    pub max_raw_write_staging: u64,
+    pub max_concurrent_raw_uploads: usize,
+    pub raw_upload_idle_ttl_secs: u64,
     pub list_max: usize,
 }
 
@@ -120,8 +127,26 @@ impl Default for ApiOptions {
             max_chunk_read: MAX_CHUNK_READ_BYTES,
             max_raw_read: MAX_RAW_READ_BYTES,
             max_write: MAX_WRITE_BYTES,
+            max_raw_write_chunk: raw::DEFAULT_RAW_WRITE_CHUNK_BYTES,
+            max_raw_write_file: raw::DEFAULT_RAW_WRITE_MAX_FILE_BYTES,
+            max_raw_write_staging: raw::DEFAULT_RAW_WRITE_MAX_STAGING_BYTES,
+            max_concurrent_raw_uploads: raw::MAX_CONCURRENT_RAW_UPLOADS,
+            raw_upload_idle_ttl_secs: raw::RAW_UPLOAD_IDLE_TTL_SECS,
             list_max: LIST_MAX_ENTRIES,
         }
+    }
+}
+
+impl ApiOptions {
+    fn raw_chunk(&self) -> u64 {
+        self.max_raw_write_chunk.min(raw::MAX_RAW_WRITE_CHUNK_BYTES)
+    }
+    fn raw_file(&self) -> u64 {
+        self.max_raw_write_file
+            .min(raw::MAX_RAW_WRITE_FILE_BYTES_CAP)
+    }
+    fn raw_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.raw_upload_idle_ttl_secs)
     }
 }
 
@@ -168,7 +193,10 @@ impl Stats {
                 self.read_bytes
                     .fetch_add(bytes.unwrap_or(0), Ordering::Relaxed);
             }
-            if matches!(endpoint, "/api/write" | "/agent/v1/write") {
+            if matches!(endpoint, "/api/write" | "/agent/v1/write")
+                || (endpoint.starts_with("/agent/v1/write/uploads/")
+                    && endpoint.ends_with("/commit"))
+            {
                 self.written_bytes
                     .fetch_add(bytes.unwrap_or(0), Ordering::Relaxed);
             }
@@ -224,6 +252,7 @@ struct Inner {
     paths: BridgePaths,
     token: RwLock<String>,
     config: RwLock<BridgeConfig>,
+    raw_uploads: RawUploads,
     file_commits: RwLock<()>,
     token_update: RwLock<()>,
     legacy_enabled: AtomicBool,
@@ -264,6 +293,7 @@ impl ApiState {
                     paths: BridgePaths::default(),
                     token: RwLock::new(tok),
                     config: RwLock::new(cfg),
+                    raw_uploads: RawUploads::default(),
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
@@ -305,6 +335,7 @@ impl ApiState {
                     paths,
                     token: RwLock::new(tok),
                     config: RwLock::new(cfg),
+                    raw_uploads: RawUploads::default(),
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
@@ -412,11 +443,17 @@ impl ApiState {
         &self,
         principal: &AgentPrincipal,
     ) -> Option<Arc<AgentTaskRuntime>> {
-        self.inner
-            .agent_tasks
-            .get()
-            .filter(|t| t.available_for(principal))
-            .cloned()
+        self.agent_tasks_check_for(principal).ok()
+    }
+    fn agent_tasks_check_for(
+        &self,
+        principal: &AgentPrincipal,
+    ) -> Result<Arc<AgentTaskRuntime>, AgentTaskUnavailableReason> {
+        let tasks = self
+            .agent_tasks()
+            .ok_or(AgentTaskUnavailableReason::Disabled)?;
+        tasks.agent_tasks_availability(principal)?;
+        Ok(tasks.clone())
     }
     pub(crate) fn remote_approval(&self) -> Option<&Arc<RemoteApprovalRuntime>> {
         self.inner.remote_approval.get()
@@ -590,6 +627,40 @@ impl ApiState {
         *self.inner.token.write().unwrap() = new_token;
         Ok(true)
     }
+    pub(crate) fn raw_uploads(&self) -> &RawUploads {
+        &self.inner.raw_uploads
+    }
+
+    pub(crate) fn reconcile_uploads(&self) {
+        let Some(access) = self.access() else {
+            self.raw_uploads().abort_all();
+            return;
+        };
+        self.raw_uploads().retain(|session| {
+            let u = &session.upload;
+            let Some(principal) = access.principal_by_id(&u.owner.token_id) else {
+                return false;
+            };
+            access.token_rotation_epoch(&u.owner.token_id) == u.owner.rotation_epoch
+                && access
+                    .resolve_agent_file_for(&principal, Operation::Write, &u.root, &u.rel)
+                    .is_ok_and(|current| current.path == u.resolved.path)
+        });
+    }
+
+    pub(crate) async fn pause_uploads(&self) {
+        let api = self.clone();
+        tokio::task::spawn_blocking(move || api.raw_uploads().pause())
+            .await
+            .expect("upload cleanup worker");
+    }
+
+    pub(crate) async fn gc_uploads(&self) {
+        let api = self.clone();
+        let _ = tokio::task::spawn_blocking(move || api.raw_uploads().gc(api.options().raw_ttl()))
+            .await;
+    }
+
     fn options(&self) -> &ApiOptions {
         &self.inner.options
     }
@@ -769,11 +840,12 @@ fn record_response(
             | "/agent/v1/mkdir"
             | "/agent/v1/search"
             | "/agent/v1/locations/desktop"
-    ) || (state.legacy_api_enabled()
-        && matches!(
-            endpoint,
-            "/api/list" | "/api/read" | "/api/write" | "/api/mkdir"
-        ));
+    ) || endpoint.starts_with("/agent/v1/write/uploads")
+        || (state.legacy_api_enabled()
+            && matches!(
+                endpoint,
+                "/api/list" | "/api/read" | "/api/write" | "/api/mkdir"
+            ));
     if is_active_file_endpoint {
         // Keep all requests in the audit and diagnostics. File activity has a
         // separate counter and only authenticated attempts update its time.
@@ -900,6 +972,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/list", get(list))
         .route("/read", get(read))
         .route("/write", post(write_ep))
+        .route("/write/uploads", post(upload_init))
+        .route(
+            "/write/uploads/{id}",
+            get(upload_status).delete(upload_status).put(upload_chunk),
+        )
+        .route("/write/uploads/{id}/commit", post(upload_commit))
         .route("/mkdir", post(mkdir_ep))
         .route("/exec", post(agent_exec_submit))
         .route("/exec/{job_id}", get(agent_exec_status))
@@ -908,6 +986,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/agent-tasks/capabilities", get(agent_task_capabilities))
         .route("/agent-tasks/spaces", get(agent_task_spaces))
         .route("/agent-tasks/feed", get(agent_task_feed))
+        .route(
+            "/agent-tasks/pending-results",
+            get(agent_task_pending_results),
+        )
+        .route(
+            "/agent-tasks/{task_id}/result-ack",
+            post(agent_task_result_ack),
+        )
         .route("/agent-tasks/{task_id}/ack", post(agent_task_ack))
         .route(
             "/agent-tasks/{task_id}/muse-result",
@@ -1431,7 +1517,7 @@ async fn agent_connection_switch_status(
 
 async fn agent_roots(State(state): State<ApiState>, request: Request) -> Response {
     let exec = state.inner.exec.get().cloned();
-    let tasks = state.inner.agent_tasks.get().cloned();
+    let task_state = state.clone();
     agent_metadata(state, request, move |access, principal| {
         let aliases = |operation| {
             access
@@ -1441,16 +1527,54 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
                 .collect::<Vec<_>>()
         };
         let (exec_cwd_required_roots, network_roots) = access.agent_root_hints_for(principal);
-        let tasks_available = tasks.as_ref().is_some_and(|t| t.available_for(principal));
+        let tasks_available = task_state.agent_tasks_for(principal).is_some();
+        use super::exec_policy::{DEFAULT_TIMEOUT_SEC, ExecMode, MAX_TIMEOUT_SEC};
+        let enabled = exec.as_ref().is_some_and(|e| e.available_for(principal));
+        let modes: Vec<_> = [
+            ExecMode::Direct,
+            ExecMode::Powershell,
+            ExecMode::Cmd,
+            ExecMode::Sh,
+            ExecMode::Bash,
+            ExecMode::Zsh,
+        ]
+        .into_iter()
+        .filter(|m| m.is_supported_on_current_os())
+        .collect();
+        let search = aliases(Operation::Search);
+        // IndexStatus also contains local storage statistics. Export only the phase.
+        let index = serde_json::to_value(access.index_status()).unwrap_or_default();
+        let phase = index["state"].as_str().unwrap_or("unavailable");
+        let searchable = !search.is_empty() && matches!(phase, "ready" | "directory_search");
         Some(json!({
-            "exec": exec.as_ref().is_some_and(|e| e.available_for(principal)),
+            "exec": enabled,
+            "write_capabilities": {
+                "max_inline_write_bytes": task_state.options().max_write,
+                "raw_upload_supported": true,
+                "max_raw_chunk_bytes": task_state.options().raw_chunk(),
+                "max_raw_file_bytes": task_state.options().raw_file(),
+                "resumable_offset": true,
+                "sha256_verify": true,
+            },
+            "exec_capabilities": {
+                "enabled": enabled,
+                "default_timeout_sec": DEFAULT_TIMEOUT_SEC,
+                "max_timeout_sec": MAX_TIMEOUT_SEC,
+                "max_output_bytes": super::exec_runtime::MAX_STREAM_BYTES,
+                "write_restricted_sandbox": true,
+                "sandbox_scope": "workspace_only",
+                "unsandboxed_requires_approval": true,
+                "supported_modes": modes,
+            },
+            "search_index_status": {"state": phase, "searchable": searchable},
             "agent_tasks": tasks_available,
+            "agent_task_role": tasks_available.then_some(principal.agent_task_role),
             "agent_task_modes": if tasks_available { json!(["mcp_desktop"]) } else { json!([]) },
             "agent_worktree_supported": tasks_available,
             "logs": true,
             "version": "1",
             "roots": {
-                "search": aliases(Operation::Search),
+                "search": search,
                 "read": aliases(Operation::Read),
                 "write": aliases(Operation::Write),
             },
@@ -2143,23 +2267,31 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
     };
     let client = client_of(&parts);
     let wait_ms = exec_req.wait_ms;
-    let submitted_job: Arc<std::sync::Mutex<Option<(String, String)>>> =
+    let wait_for_approval = exec_req.wait_for_approval;
+    let submitted_job: Arc<std::sync::Mutex<Option<(String, String, ExecJobStatus)>>> =
         Arc::new(std::sync::Mutex::new(None));
     let submitted_job_sink = submitted_job.clone();
     let exec_for_wait = exec.clone();
+    let submit_parts = parts.clone();
+    let submit_state = state.clone();
     let mut response = blocking_response(state.inner.file_jobs.clone(), move || {
-        let _guard = state.access_guard();
-        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
-            return unauthorized_response(&state, &parts);
+        let _guard = submit_state.access_guard();
+        let Some(principal) = submit_state.agent_principal(auth_header(&submit_parts)) else {
+            return unauthorized_response(&submit_state, &submit_parts);
         };
         let Some(guard) = _guard else {
             return json_resp(403, &json!({"error":"command execution unavailable"}));
         };
         match exec.submit(&principal, exec_req, guard, &client) {
             Ok((code, view)) => {
-                if view.status == ExecJobStatus::Running && wait_ms != Some(0) {
+                let should_wait = match view.status {
+                    ExecJobStatus::Running => wait_ms != Some(0),
+                    ExecJobStatus::AwaitingApproval => wait_for_approval && wait_ms != Some(0),
+                    _ => false,
+                };
+                if should_wait {
                     *submitted_job_sink.lock().unwrap() =
-                        Some((principal.token_id.clone(), view.job_id.clone()));
+                        Some((principal.token_id.clone(), view.job_id.clone(), view.status));
                 }
                 let mut response = json_resp(code, &view);
                 response.headers_mut().insert(
@@ -2169,8 +2301,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 response
             }
             Err(ExecSubmitError::Disabled) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 403,
                 json!({"error": "exec_disabled", "message": "command execution is disabled"}),
                 true,
@@ -2179,8 +2311,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::Forbidden(message)) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 403,
                 json!({"error": message}),
                 true,
@@ -2189,8 +2321,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::Invalid(message)) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 400,
                 json!({"error": message}),
                 true,
@@ -2199,8 +2331,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::Busy) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 429,
                 json!({"error": "too many commands running; retry shortly"}),
                 true,
@@ -2209,8 +2341,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::TooManyPendingApprovals) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 429,
                 json!({"error": "too many pending approvals; wait for approval or expiry"}),
                 true,
@@ -2221,22 +2353,64 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
         }
     })
     .await;
-    // The submit short-wait runs here, after the file_jobs permit has been
-    // released, so a waiting submit no longer queues /read, /write, and
-    // /list behind it. The response contract is unchanged: the waited-for
-    // view replaces the immediate one under the same status-code rule.
+    // The submit wait runs here, after the file_jobs permit has been released,
+    // so a waiting submit never queues /read, /write, or /list behind it.
     let submitted = submitted_job.lock().unwrap().take();
-    if let Some((token_id, job_id)) = submitted {
-        let waited = tokio::task::spawn_blocking(move || {
-            exec_for_wait.wait_for_job(&token_id, &job_id, wait_ms);
-            exec_for_wait.get_job_for(&token_id, &job_id)
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(view) = waited {
-            let code = if view.status.is_terminal() { 200 } else { 202 };
-            response = exec_no_store_response(code, &view);
+    if let Some((token_id, job_id, initial_status)) = submitted {
+        if initial_status == ExecJobStatus::Running && !wait_for_approval {
+            let waited = tokio::task::spawn_blocking(move || {
+                exec_for_wait.wait_for_job(&token_id, &job_id, wait_ms);
+                exec_for_wait.get_job_for(&token_id, &job_id)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(view) = waited {
+                let code = if view.status.is_terminal() { 200 } else { 202 };
+                response = exec_no_store_response(code, &view);
+            }
+        } else if wait_for_approval {
+            let capped_ms = wait_ms.unwrap_or(20_000).min(MAX_STATUS_WAIT_MS);
+            if capped_ms > 0 {
+                if let Some((view, rx, expires)) =
+                    exec_for_wait.subscribe_job_for(&token_id, &job_id)
+                {
+                    match wait_exec_job_view(
+                        &state,
+                        &parts,
+                        &exec_for_wait,
+                        &token_id,
+                        &job_id,
+                        view,
+                        rx,
+                        expires,
+                        capped_ms,
+                    )
+                    .await
+                    {
+                        Ok(waited_view) => {
+                            let code = if waited_view.status.is_terminal() {
+                                200
+                            } else {
+                                202
+                            };
+                            response = exec_no_store_response(code, &waited_view);
+                        }
+                        Err(err_resp) => {
+                            if err_resp.status() == StatusCode::UNAUTHORIZED {
+                                response = *err_resp;
+                            }
+                        }
+                    }
+                } else if !state.check_auth_readonly(auth_header(&parts)) {
+                    let state = state.clone();
+                    let parts = parts.clone();
+                    response = blocking_response(state.inner.control_jobs.clone(), move || {
+                        unauthorized_response(&state, &parts)
+                    })
+                    .await;
+                }
+            }
         }
     }
     response
@@ -2249,6 +2423,96 @@ fn exec_no_store_response(code: u16, view: &impl Serialize) -> Response {
         header::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_exec_job_view(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    exec: &Arc<ExecRuntime>,
+    token_id: &str,
+    job_id: &str,
+    mut current_view: crate::core::exec_runtime::ExecJobView,
+    mut rx: tokio::sync::watch::Receiver<u64>,
+    mut current_expires: Option<Instant>,
+    wait_ms: u64,
+) -> Result<crate::core::exec_runtime::ExecJobView, Box<Response>> {
+    if !state.check_auth_readonly(auth_header(parts)) {
+        let state = state.clone();
+        let parts = parts.clone();
+        return Err(Box::new(
+            blocking_response(state.inner.control_jobs.clone(), move || {
+                unauthorized_response(&state, &parts)
+            })
+            .await,
+        ));
+    }
+    if wait_ms == 0 || current_view.status.is_terminal() {
+        return Ok(current_view);
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        let now_tokio = tokio::time::Instant::now();
+        if now_tokio >= deadline {
+            break;
+        }
+        let step_deadline = if current_view.status == ExecJobStatus::AwaitingApproval {
+            if let Some(exp) = current_expires {
+                let remaining = exp.saturating_duration_since(Instant::now());
+                deadline.min(now_tokio + remaining + std::time::Duration::from_millis(15))
+            } else {
+                deadline
+            }
+        } else {
+            deadline
+        };
+
+        let waited = tokio::time::timeout_at(step_deadline, rx.changed()).await;
+
+        if !state.check_auth_readonly(auth_header(parts)) {
+            let state = state.clone();
+            let parts = parts.clone();
+            return Err(Box::new(
+                blocking_response(state.inner.control_jobs.clone(), move || {
+                    unauthorized_response(&state, &parts)
+                })
+                .await,
+            ));
+        }
+
+        let Some((next_view, next_expires)) = exec.get_job_with_expiry_for(token_id, job_id) else {
+            let state = state.clone();
+            let parts = parts.clone();
+            return Err(Box::new(
+                blocking_response(state.inner.control_jobs.clone(), move || {
+                    respond(
+                        &state,
+                        &parts,
+                        404,
+                        json!({"error": "job not found"}),
+                        true,
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .await,
+            ));
+        };
+        current_view = next_view;
+        current_expires = next_expires;
+
+        if current_view.status.is_terminal() {
+            break;
+        }
+        match waited {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    Ok(current_view)
 }
 
 async fn agent_exec_status(
@@ -2314,72 +2578,27 @@ async fn agent_exec_status(
         ))
     });
 
-    let (exec, token_id, mut current_view, mut rx, mut current_expires) = match initial {
+    let (exec, token_id, current_view, rx, current_expires) = match initial {
         Ok(sub) => sub,
         Err(response) => return response,
     };
 
-    if wait_ms == 0 || current_view.status.is_terminal() {
-        return exec_no_store_response(200, &current_view);
+    match wait_exec_job_view(
+        &state,
+        &parts,
+        &exec,
+        &token_id,
+        &job_id,
+        current_view,
+        rx,
+        current_expires,
+        wait_ms,
+    )
+    .await
+    {
+        Ok(view) => exec_no_store_response(200, &view),
+        Err(response) => *response,
     }
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    loop {
-        let now_tokio = tokio::time::Instant::now();
-        if now_tokio >= deadline {
-            break;
-        }
-        let step_deadline = if current_view.status == ExecJobStatus::AwaitingApproval {
-            if let Some(exp) = current_expires {
-                let remaining = exp.saturating_duration_since(Instant::now());
-                deadline.min(now_tokio + remaining + std::time::Duration::from_millis(15))
-            } else {
-                deadline
-            }
-        } else {
-            deadline
-        };
-
-        let waited = tokio::time::timeout_at(step_deadline, rx.changed()).await;
-
-        if !state.check_auth_readonly(auth_header(&parts)) {
-            let state = state.clone();
-            return blocking_response(state.inner.control_jobs.clone(), move || {
-                unauthorized_response(&state, &parts)
-            })
-            .await;
-        }
-
-        let Some((next_view, next_expires)) = exec.get_job_with_expiry_for(&token_id, &job_id)
-        else {
-            let state = state.clone();
-            return blocking_response(state.inner.control_jobs.clone(), move || {
-                respond(
-                    &state,
-                    &parts,
-                    404,
-                    json!({"error": "job not found"}),
-                    true,
-                    None,
-                    None,
-                    None,
-                )
-            })
-            .await;
-        };
-        current_view = next_view;
-        current_expires = next_expires;
-
-        if current_view.status.is_terminal() {
-            break;
-        }
-        match waited {
-            Ok(Ok(())) => continue,
-            Ok(Err(_)) | Err(_) => break,
-        }
-    }
-
-    exec_no_store_response(200, &current_view)
 }
 
 async fn agent_exec_cancel(
@@ -2425,6 +2644,44 @@ async fn agent_exec_cancel(
     .await
 }
 
+fn task_unavailable(reason: AgentTaskUnavailableReason) -> Value {
+    use AgentTaskUnavailableReason::*;
+    let (error, message) = match reason {
+        Disabled => ("agent_tasks_disabled", "agent tasks are disabled"),
+        Scope => (
+            "token_agent_tasks_scope_disabled",
+            "token does not have agent_tasks permission enabled",
+        ),
+        WritableRoot => (
+            "token_missing_writable_root",
+            "token requires at least one non-network local directory with both read and write permissions to create or manage tasks",
+        ),
+        ReadableRoot => (
+            "token_missing_readable_root",
+            "assistant_only token requires at least one readable non-network local directory",
+        ),
+    };
+    json!({"error":error,"message":message})
+}
+
+fn task_unavailable_response(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    id: Option<&str>,
+    reason: AgentTaskUnavailableReason,
+) -> Response {
+    respond(
+        state,
+        parts,
+        403,
+        task_unavailable(reason),
+        true,
+        None,
+        id,
+        None,
+    )
+}
+
 fn task_error_response(
     state: &ApiState,
     parts: &axum::http::request::Parts,
@@ -2432,10 +2689,7 @@ fn task_error_response(
     err: TaskError,
 ) -> Response {
     let (code, body) = match err {
-        TaskError::Disabled => (
-            403,
-            json!({"error": "agent_tasks_disabled", "message": "agent tasks are disabled"}),
-        ),
+        TaskError::Disabled => (403, task_unavailable(AgentTaskUnavailableReason::Disabled)),
         TaskError::Forbidden(m) => (403, json!({"error": m})),
         TaskError::Invalid(m) => (400, json!({"error": m})),
         TaskError::NotFound => (404, json!({"error": "task not found"})),
@@ -2447,6 +2701,7 @@ fn task_error_response(
 }
 
 enum TaskInspection {
+    PendingResults,
     List,
     Spaces,
     Feed,
@@ -2467,14 +2722,10 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
             };
         };
         state.hit(true);
-        if !principal.allows_agent_tasks()
-            || !state.agent_tasks().is_some_and(|tasks| tasks.is_enabled())
-        {
-            return exec_no_store_response(
-                403,
-                &json!({"error":"agent_tasks_disabled","message":"agent tasks are disabled"}),
-            );
-        }
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => return exec_no_store_response(403, &task_unavailable(reason)),
+        };
         let caps = state
             .inner
             .task_capabilities
@@ -2485,11 +2736,12 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
             200,
             &json!({
                 "protocol_version": 1,
-                "features": {"target_worker": true},
+                "features": {"target_worker": true, "space_policy": true, "pending_results": true, "result_ack": true},
                 "auto_dispatch_enabled": caps.enabled,
                 "default_worker": caps.default_worker,
                 "available_workers": caps.available_workers,
                 "connected_mcp_workers": caps.connected_mcp_workers,
+                "custom_mcp_workers": tasks.exposed_active_custom_mcp_workers(),
             }),
         )
     })
@@ -2498,6 +2750,9 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
 
 async fn agent_task_list(State(state): State<ApiState>, request: Request) -> Response {
     inspect_agent_tasks(state, request, TaskInspection::List).await
+}
+async fn agent_task_pending_results(State(state): State<ApiState>, request: Request) -> Response {
+    inspect_agent_tasks(state, request, TaskInspection::PendingResults).await
 }
 async fn agent_task_spaces(State(state): State<ApiState>, request: Request) -> Response {
     inspect_agent_tasks(state, request, TaskInspection::Spaces).await
@@ -2526,6 +2781,7 @@ fn parse_task_query(
             .transpose()
             .map_err(|_| "invalid direction")?,
         needs_attention: parse_bool_query_flag(q, "needs_attention")?,
+        decisions_only: parse_bool_query_flag(q, "decisions_only")?,
         include_archived: parse_bool_query_flag(q, "include_archived")?,
         limit: number("limit")?.map(|n| n.min(100) as usize),
         since_seq: number("since_seq")?.unwrap_or(0),
@@ -2543,9 +2799,22 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, None, TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, None, reason);
+            }
         };
+        if matches!(mode, TaskInspection::PendingResults)
+            && principal.agent_task_role == AgentTaskRole::AssistantOnly
+        {
+            return task_error_response(
+                &state,
+                &parts,
+                None,
+                TaskError::Forbidden("assistant_only cannot access pending results".into()),
+            );
+        }
         if matches!(mode, TaskInspection::Spaces) {
             return exec_no_store_response(200, &tasks.spaces_for(&principal.token_id));
         }
@@ -2553,6 +2822,12 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
             Ok(q) => q,
             Err(e) => return task_error_response(&state, &parts, None, TaskError::Invalid(e)),
         };
+        if matches!(mode, TaskInspection::PendingResults) {
+            return exec_no_store_response(
+                200,
+                &tasks.pending_results(&principal.token_id, q.space_id.as_deref(), q.limit),
+            );
+        }
         let feed = matches!(mode, TaskInspection::Feed);
         // Keep one of the four control slots free for replies/cancellation. Never
         // hold the access read guard across a poll that could delay revocation.
@@ -2570,16 +2845,24 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
         } else {
             None
         };
-        drop(guard);
-        let result = tasks.inspect_tasks(&principal.token_id, &q, feed);
-        let _guard = state.access_guard();
-        if !state
-            .agent_principal(auth_header(&parts))
-            .is_some_and(|p| p.token_id == principal.token_id && tasks.available_for(&p))
-        {
-            return unauthorized_response(&state, &parts);
-        }
-        match result {
+        let mut q = q;
+        let _guard = if feed && q.wait_ms > 0 {
+            drop(guard);
+            // The poll is only a wake-up. Project again under the current grant, including narrowed roots.
+            let _ = tasks.inspect_tasks(&principal.token_id, &q, feed);
+            q.wait_ms = 0;
+            let current = state.access_guard();
+            if !state
+                .agent_principal(auth_header(&parts))
+                .is_some_and(|p| p.token_id == principal.token_id && tasks.available_for(&p))
+            {
+                return unauthorized_response(&state, &parts);
+            }
+            current
+        } else {
+            guard
+        };
+        match tasks.inspect_tasks(&principal.token_id, &q, feed) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, None, e),
         }
@@ -2591,6 +2874,23 @@ async fn agent_task_ack(
     State(state): State<ApiState>,
     AxumPath(task_id): AxumPath<String>,
     request: Request,
+) -> Response {
+    acknowledge_task(state, task_id, request, false).await
+}
+
+async fn agent_task_result_ack(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    acknowledge_task(state, task_id, request, true).await
+}
+
+async fn acknowledge_task(
+    state: ApiState,
+    task_id: String,
+    request: Request,
+    result_ack: bool,
 ) -> Response {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -2610,9 +2910,29 @@ async fn agent_task_ack(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
+        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+            return task_error_response(
+                &state,
+                &parts,
+                Some(&task_id),
+                TaskError::Forbidden("assistant_only cannot acknowledge tasks or results".into()),
+            );
+        }
+        if result_ack {
+            return match tasks.ack_result(&principal.token_id, &task_id, req.note.as_deref()) {
+                Ok(view) => exec_no_store_response(200, &view),
+                Err(TaskError::Internal(_)) => {
+                    exec_no_store_response(500, &json!({"error":"result_ack_failed"}))
+                }
+                Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
+            };
+        }
         match tasks.ack_task(&principal.token_id, &task_id, req.note.as_deref()) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
@@ -2647,9 +2967,20 @@ async fn agent_task_muse_result(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
+        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+            return task_error_response(
+                &state,
+                &parts,
+                Some(&task_id),
+                TaskError::Forbidden("assistant_only cannot submit results".into()),
+            );
+        }
         match tasks.submit_muse_result(&principal.token_id, &task_id, req.outcome, &req.summary) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
@@ -2658,14 +2989,427 @@ async fn agent_task_muse_result(
     .await
 }
 
+const MAX_FIELD_ERRORS: usize = 16;
+const MAX_REPORTED_FIELD_NAME_LEN: usize = 32;
+
+const AGENT_TASK_SUBMIT_KNOWN_FIELDS: &[&str] = &[
+    "target_worker",
+    "target_agent",
+    "title",
+    "goal",
+    "root",
+    "cwd",
+    "acceptance_criteria",
+    "out_of_scope",
+    "scope_paths",
+    "context_refs",
+    "instructions",
+    "require_plan_review",
+    "workspace_mode",
+    "space",
+    "parent_task_id",
+    "depends_on",
+    "timeout_sec",
+    "max_revisions",
+    "idempotency_key",
+];
+
+const AGENT_TASK_REPLY_KNOWN_FIELDS: &[&str] = &[
+    "action",
+    "message",
+    "failed_criteria",
+    "selected_option_index",
+    "stance",
+    "referenced_guardrails",
+    "suggested_options",
+    "expected_review_seq",
+];
+
+const WORKSPACE_MODE_VALUES: &str = "inplace, managed_worktree, external_worktree";
+const REPLY_ACTION_VALUES: &str =
+    "requeue, comment, advise, answer, approve_plan, reject_plan, accept, request_revision";
+const ADVICE_STANCE_VALUES: &str = "support, caution, concern";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct FieldError {
+    field: String,
+    code: &'static str,
+    message: String,
+}
+
+fn push_field_error(
+    errors: &mut Vec<FieldError>,
+    field: impl Into<String>,
+    code: &'static str,
+    message: impl Into<String>,
+) {
+    if errors.len() < MAX_FIELD_ERRORS {
+        errors.push(FieldError {
+            field: field.into(),
+            code,
+            message: message.into(),
+        });
+    }
+}
+
+fn sanitize_unknown_field_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let has_token_prefix = raw.len() >= 4
+        && (raw.as_bytes()[..4].eq_ignore_ascii_case(b"mfa_")
+            || raw.as_bytes()[..4].eq_ignore_ascii_case(b"mas_"));
+    if !bytes.is_empty()
+        && bytes.len() <= MAX_REPORTED_FIELD_NAME_LEN
+        && !has_token_prefix
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        raw.to_owned()
+    } else {
+        "<redacted>".to_owned()
+    }
+}
+
+fn push_unknown_fields(
+    map: &Map<String, Value>,
+    known: &[&str],
+    message: &str,
+    errors: &mut Vec<FieldError>,
+) {
+    let mut unknown_keys: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !known.contains(key))
+        .collect();
+    unknown_keys.sort_unstable();
+    let mut saw_redacted = false;
+    for key in unknown_keys {
+        if errors.len() >= MAX_FIELD_ERRORS {
+            break;
+        }
+        let field = sanitize_unknown_field_name(key);
+        if field == "<redacted>" {
+            if saw_redacted {
+                continue;
+            }
+            saw_redacted = true;
+        }
+        push_field_error(errors, field, "unknown_field", message);
+    }
+}
+
+fn check_required_string(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    match map.get(field) {
+        None => push_field_error(
+            errors,
+            field,
+            "missing_field",
+            "required string field is missing",
+        ),
+        Some(Value::String(_)) => {}
+        Some(_) => push_field_error(errors, field, "invalid_type", "expected string"),
+    }
+}
+
+fn check_default_string(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_string()
+    {
+        push_field_error(errors, field, "invalid_type", "expected string");
+    }
+}
+
+fn check_optional_string(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && !value.is_string()
+    {
+        push_field_error(errors, field, "invalid_type", "expected string or null");
+    }
+}
+
+fn check_string_array_value(field: &str, value: &Value, errors: &mut Vec<FieldError>) {
+    if errors.len() >= MAX_FIELD_ERRORS {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_string() {
+                    push_field_error(
+                        errors,
+                        format!("{field}[{idx}]"),
+                        "invalid_type",
+                        "expected string",
+                    );
+                    if errors.len() >= MAX_FIELD_ERRORS {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => push_field_error(errors, field, "invalid_type", "expected array of strings"),
+    }
+}
+
+fn check_required_string_array(
+    map: &Map<String, Value>,
+    field: &str,
+    errors: &mut Vec<FieldError>,
+) {
+    match map.get(field) {
+        None => push_field_error(
+            errors,
+            field,
+            "missing_field",
+            "required array of strings is missing",
+        ),
+        Some(value) => check_string_array_value(field, value, errors),
+    }
+}
+
+fn check_default_string_array(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field) {
+        check_string_array_value(field, value, errors);
+    }
+}
+
+fn check_default_bool(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_boolean()
+    {
+        push_field_error(errors, field, "invalid_type", "expected boolean");
+    }
+}
+
+fn check_optional_u64(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && !value.is_u64()
+    {
+        push_field_error(
+            errors,
+            field,
+            "invalid_type",
+            "expected non-negative integer or null",
+        );
+    }
+}
+
+fn check_optional_u32(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && value.as_u64().is_none_or(|v| u32::try_from(v).is_err())
+    {
+        push_field_error(
+            errors,
+            field,
+            "invalid_type",
+            "expected non-negative 32-bit integer or null",
+        );
+    }
+}
+
+fn check_optional_usize(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && value.as_u64().is_none_or(|v| usize::try_from(v).is_err())
+    {
+        push_field_error(
+            errors,
+            field,
+            "invalid_type",
+            "expected non-negative integer or null",
+        );
+    }
+}
+
+fn diagnose_agent_task_submit_error(body: &Value) -> Vec<FieldError> {
+    let mut errors = Vec::new();
+    let Some(map) = body.as_object() else {
+        push_field_error(&mut errors, "$", "invalid_type", "expected JSON object");
+        return errors;
+    };
+
+    check_required_string(map, "title", &mut errors);
+    check_required_string(map, "goal", &mut errors);
+    check_required_string(map, "root", &mut errors);
+    check_required_string_array(map, "acceptance_criteria", &mut errors);
+    check_required_string_array(map, "out_of_scope", &mut errors);
+    check_required_string(map, "idempotency_key", &mut errors);
+
+    if map.contains_key("target_worker") && map.contains_key("target_agent") {
+        push_field_error(
+            &mut errors,
+            "target_agent",
+            "duplicate_field",
+            "duplicate alias of target_worker; provide only one",
+        );
+    }
+    check_optional_string(map, "target_worker", &mut errors);
+    check_optional_string(map, "target_agent", &mut errors);
+    check_default_string(map, "cwd", &mut errors);
+    check_default_string_array(map, "scope_paths", &mut errors);
+    check_default_string_array(map, "context_refs", &mut errors);
+    check_optional_string(map, "instructions", &mut errors);
+    check_default_bool(map, "require_plan_review", &mut errors);
+    if let Some(value) = map.get("workspace_mode")
+        && !value.is_null()
+        && super::agent_tasks::model::WorkspaceMode::deserialize(value).is_err()
+    {
+        match value {
+            Value::String(_) => push_field_error(
+                &mut errors,
+                "workspace_mode",
+                "invalid_value",
+                format!("expected one of: {WORKSPACE_MODE_VALUES}"),
+            ),
+            _ => push_field_error(
+                &mut errors,
+                "workspace_mode",
+                "invalid_type",
+                format!("expected string ({WORKSPACE_MODE_VALUES}) or null"),
+            ),
+        }
+    }
+    check_optional_string(map, "space", &mut errors);
+    check_optional_string(map, "parent_task_id", &mut errors);
+    check_default_string_array(map, "depends_on", &mut errors);
+    check_optional_u64(map, "timeout_sec", &mut errors);
+    check_optional_u32(map, "max_revisions", &mut errors);
+
+    push_unknown_fields(
+        map,
+        AGENT_TASK_SUBMIT_KNOWN_FIELDS,
+        "unknown field is not allowed",
+        &mut errors,
+    );
+
+    if errors.is_empty() {
+        push_field_error(
+            &mut errors,
+            "$",
+            "invalid_payload",
+            "request payload does not match the expected schema",
+        );
+    }
+    errors
+}
+
+fn diagnose_agent_task_reply_error(body: &Value) -> Vec<FieldError> {
+    let mut errors = Vec::new();
+    let Some(map) = body.as_object() else {
+        push_field_error(&mut errors, "$", "invalid_type", "expected JSON object");
+        return errors;
+    };
+
+    match map.get("action") {
+        None => push_field_error(
+            &mut errors,
+            "action",
+            "missing_field",
+            format!("required string field is missing; expected one of: {REPLY_ACTION_VALUES}"),
+        ),
+        Some(value)
+            if super::agent_tasks::model::AgentTaskReplyAction::deserialize(value).is_err() =>
+        {
+            match value {
+                Value::String(_) => push_field_error(
+                    &mut errors,
+                    "action",
+                    "invalid_value",
+                    format!("expected one of: {REPLY_ACTION_VALUES}"),
+                ),
+                _ => push_field_error(
+                    &mut errors,
+                    "action",
+                    "invalid_type",
+                    format!("expected string; one of: {REPLY_ACTION_VALUES}"),
+                ),
+            }
+        }
+        Some(_) => {}
+    }
+
+    check_optional_string(map, "message", &mut errors);
+    check_default_string_array(map, "failed_criteria", &mut errors);
+    check_optional_usize(map, "selected_option_index", &mut errors);
+    if let Some(value) = map.get("stance")
+        && !value.is_null()
+        && super::agent_tasks::model::AdviceStance::deserialize(value).is_err()
+    {
+        match value {
+            Value::String(_) => push_field_error(
+                &mut errors,
+                "stance",
+                "invalid_value",
+                format!("expected one of: {ADVICE_STANCE_VALUES}"),
+            ),
+            _ => push_field_error(
+                &mut errors,
+                "stance",
+                "invalid_type",
+                format!("expected string ({ADVICE_STANCE_VALUES}) or null"),
+            ),
+        }
+    }
+    check_default_string_array(map, "referenced_guardrails", &mut errors);
+    check_default_string_array(map, "suggested_options", &mut errors);
+    check_optional_u64(map, "expected_review_seq", &mut errors);
+
+    let reply_allowed = format!(
+        "unknown field; allowed fields: {}",
+        AGENT_TASK_REPLY_KNOWN_FIELDS.join(", ")
+    );
+    push_unknown_fields(
+        map,
+        AGENT_TASK_REPLY_KNOWN_FIELDS,
+        &reply_allowed,
+        &mut errors,
+    );
+
+    if errors.is_empty() {
+        push_field_error(
+            &mut errors,
+            "$",
+            "invalid_payload",
+            "request payload does not match the expected schema",
+        );
+    }
+    errors
+}
+
+fn task_deser_failure_response(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    message: &'static str,
+    task_id: Option<&str>,
+    field_errors: Vec<FieldError>,
+) -> Response {
+    let hint = crate::profile::msg(
+        "请检查必填字段和枚举值，详见 GET /agent/v1/agent-tasks/capabilities。",
+        "Check required fields and enum values. See GET /agent/v1/agent-tasks/capabilities.",
+        "必須フィールドと列挙値を確認してください。詳細は GET /agent/v1/agent-tasks/capabilities を参照してください。",
+        "필수 필드와 열거 값을 확인하세요. 자세한 내용은 GET /agent/v1/agent-tasks/capabilities를 참조하세요.",
+    );
+    respond(
+        state,
+        parts,
+        400,
+        json!({"error": message, "field_errors": field_errors, "hint": hint}),
+        true,
+        None,
+        task_id,
+        None,
+    )
+}
+
 async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let body = match post_gate_limited(&state, &parts, body, 64 * 1024).await {
         Ok(body) => body,
         Err(response) => return response,
-    };
-    let Ok(req) = serde_json::from_value::<AgentTaskSubmitRequest>(body) else {
-        return post_failure(&state, &parts, 400, "invalid agent task request", true).await;
     };
     let client = client_of(&parts);
     blocking_response(state.inner.control_jobs.clone(), move || {
@@ -2673,8 +3417,33 @@ async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> R
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, None, TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, None, reason);
+            }
+        };
+        if !principal.agent_task_role.allows_dispatch() {
+            return task_error_response(
+                &state,
+                &parts,
+                None,
+                TaskError::Forbidden(
+                    "token role is assistant_only and cannot dispatch tasks".to_owned(),
+                ),
+            );
+        }
+        let req = match AgentTaskSubmitRequest::deserialize(&body) {
+            Ok(req) => req,
+            Err(_) => {
+                return task_deser_failure_response(
+                    &state,
+                    &parts,
+                    "invalid agent task request",
+                    None,
+                    diagnose_agent_task_submit_error(&body),
+                );
+            }
         };
         match tasks.submit_task(&principal, req, &client) {
             Ok((code, view)) => exec_no_store_response(code, &view),
@@ -2716,14 +3485,11 @@ async fn agent_task_status(
         let Some(principal) = init_state.agent_principal(auth_header(&init_parts)) else {
             return Err(unauthorized_response(&init_state, &init_parts));
         };
-        let Some(tasks) = init_state.agent_tasks_for(&principal) else {
-            return Err(task_error_response(
-                &init_state,
-                &init_parts,
-                Some(&init_id),
-                TaskError::Disabled,
-            ));
-        };
+        let tasks = init_state
+            .agent_tasks_check_for(&principal)
+            .map_err(|reason| {
+                task_unavailable_response(&init_state, &init_parts, Some(&init_id), reason)
+            })?;
         match tasks.get_status_for(&principal.token_id, &init_id) {
             Ok(view) => Ok((principal.token_id, tasks, view)),
             Err(err) => Err(task_error_response(
@@ -2750,7 +3516,7 @@ async fn agent_task_status(
     let post_parts = parts.clone();
     let waited_id = task_id.clone();
     match tokio::task::spawn_blocking(move || {
-        let wait_result = tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms);
+        let _ = tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms);
         // Re-verify token identity and collaboration scope under the access guard before
         // returning any waited payload so mid-poll revocation never leaks task content.
         let _guard = post_state.access_guard();
@@ -2760,7 +3526,7 @@ async fn agent_task_status(
         {
             return unauthorized_response(&post_state, &post_parts);
         }
-        match wait_result {
+        match tasks.wait_for_change(Some(&token_id), &waited_id, since_event, 0) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(err) => task_error_response(&post_state, &post_parts, Some(&waited_id), err),
         }
@@ -2786,8 +3552,11 @@ async fn agent_task_result(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
         match tasks.get_result_for(&principal.token_id, &task_id) {
             Ok(result) => exec_no_store_response(200, &result),
@@ -2814,8 +3583,11 @@ async fn agent_task_handoff_read(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
         match tasks.read_handoff_file_for(&principal.token_id, &task_id, &rel_path) {
             Ok((bytes, sha256)) => {
@@ -2881,17 +3653,73 @@ async fn agent_task_reply(
         Ok(body) => body,
         Err(response) => return response,
     };
-    let Ok(req) = serde_json::from_value::<AgentTaskReplyRequest>(body) else {
-        return post_failure(&state, &parts, 400, "invalid agent task reply", true).await;
-    };
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => return task_unavailable_response(&state,&parts,Some(&task_id),reason),
         };
+        let req = match AgentTaskReplyRequest::deserialize(&body) {
+            Ok(req) => req,
+            Err(_) => {
+                return task_deser_failure_response(
+                    &state,
+                    &parts,
+                    "invalid agent task reply",
+                    Some(&task_id),
+                    diagnose_agent_task_reply_error(&body),
+                );
+            }
+        };
+        use super::agent_tasks::model::AgentTaskReplyAction;
+        match req.action {
+            AgentTaskReplyAction::EvaluateAdvice => return task_error_response(&state,&parts,Some(&task_id),
+                TaskError::Forbidden("evaluate_advice is restricted to human confirmation on desktop or /approval".into())),
+            AgentTaskReplyAction::Advise => {}
+            AgentTaskReplyAction::Comment => {
+                if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+                    return task_error_response(
+                        &state,
+                        &parts,
+                        Some(&task_id),
+                        TaskError::Forbidden(
+                            "token role is assistant_only; use advise instead of comment".to_owned(),
+                        ),
+                    );
+                }
+            }
+            AgentTaskReplyAction::Answer | AgentTaskReplyAction::Requeue => {
+                if !principal.agent_task_role.allows_requeue_or_answer() {
+                    return task_error_response(
+                        &state,
+                        &parts,
+                        Some(&task_id),
+                        TaskError::Forbidden(
+                            "token role is assistant_only; cannot modify task workflow".to_owned(),
+                        ),
+                    );
+                }
+            }
+            AgentTaskReplyAction::ApprovePlan
+            | AgentTaskReplyAction::RejectPlan
+            | AgentTaskReplyAction::Accept
+            | AgentTaskReplyAction::RequestRevision => {
+                if principal.require_task_approval || !principal.agent_task_role.allows_decisions() {
+                    return task_error_response(
+                        &state,
+                        &parts,
+                        Some(&task_id),
+                        TaskError::Forbidden(
+                            "token role does not permit plan or review decisions; confirm via desktop or remote approval"
+                                .to_owned(),
+                        ),
+                    );
+                }
+            }
+        }
         let actor = format!("muse:{}", principal.display_label());
         match tasks.reply_task(Some(&principal.token_id), &actor, &task_id, req) {
             Ok(view) => exec_no_store_response(200, &view),
@@ -2920,9 +3748,22 @@ async fn agent_task_cancel(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
+        if !principal.agent_task_role.allows_cancel() {
+            return task_error_response(
+                &state,
+                &parts,
+                Some(&task_id),
+                TaskError::Forbidden(
+                    "token role is assistant_only and cannot cancel tasks".to_owned(),
+                ),
+            );
+        }
         let actor = format!("muse:{}", principal.display_label());
         match tasks.cancel_task(
             Some(&principal.token_id),
@@ -3424,6 +4265,467 @@ fn changed_response(
         Some(relative),
         None,
     )
+}
+
+fn upload_hash(value: &Value, key: &str) -> Result<Option<String>, ()> {
+    let Some(value) = value.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = value.as_str().ok_or(())?;
+    let hex = match raw.strip_prefix("sha256-") {
+        Some(hex) => hex,
+        None if key == "expected_sha256" => raw,
+        None => return Err(()),
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    Ok(Some(hex.to_ascii_lowercase()))
+}
+
+struct UploadRequest<'a> {
+    state: &'a ApiState,
+    parts: &'a axum::http::request::Parts,
+}
+
+impl UploadRequest<'_> {
+    fn reply(&self, status: u16, body: Value) -> Response {
+        respond(self.state, self.parts, status, body, true, None, None, None)
+    }
+
+    fn failure(&self, status: u16, error: &str) -> Response {
+        self.reply(status, json!({"error":error}))
+    }
+
+    fn error(&self, root: &str, rel: &str, error: raw::Error) -> Response {
+        match error {
+            raw::Error::Missing => self.failure(404, "upload not found"),
+            raw::Error::Busy => self.failure(409, "upload chunk already in progress"),
+            raw::Error::Paused => self.failure(503, "uploads paused"),
+            raw::Error::Full => self.failure(429, "too many active uploads"),
+            raw::Error::Quota => self.failure(507, "upload staging quota exceeded"),
+            raw::Error::File(error) => file_error(self.state, self.parts, root, rel, error, None),
+        }
+    }
+
+    // Caller holds the same access read guard as write_sync. Rotation and
+    // revocation callbacks hold its write side, including session cleanup.
+    fn owner(&self) -> Result<raw::Owner, Box<Response>> {
+        let s = self.state;
+        if let Some(response) = reject_changed_credential(s, self.parts) {
+            return Err(Box::new(response));
+        }
+        let Some(principal) = s.agent_principal(auth_header(self.parts)) else {
+            return Err(Box::new(unauthorized_response(s, self.parts)));
+        };
+        let rotation_epoch = s
+            .access()
+            .unwrap()
+            .token_rotation_epoch(&principal.token_id);
+        s.raw_uploads().gc(s.options().raw_ttl());
+        Ok(raw::Owner {
+            token_id: principal.token_id,
+            rotation_epoch,
+        })
+    }
+
+    fn lookup(&self, id: &str) -> Result<Arc<raw::Session>, Box<Response>> {
+        let owner = self.owner()?;
+        self.state
+            .raw_uploads()
+            .get(id, &owner)
+            .map_err(|_| Box::new(self.failure(404, "upload not found")))
+    }
+
+    fn check_target(
+        &self,
+        upload: &raw::Upload,
+        op: Operation,
+    ) -> Result<path_guard::Resolved, Box<Response>> {
+        match resolve_file_request(self.state, self.parts, &upload.root, &upload.rel, op) {
+            Ok(current) if current.path == upload.resolved.path => Ok(current),
+            Ok(_) => Err(Box::new(changed_response(
+                self.state,
+                self.parts,
+                &upload.root,
+                &upload.rel,
+            ))),
+            Err(response) => Err(Box::new(response)),
+        }
+    }
+
+    fn status(&self, session: &raw::Session, created: bool) -> Response {
+        let upload = &session.upload;
+        let status = match session.status(self.state.options().raw_ttl()) {
+            Ok(status) => status,
+            Err(e) => return self.error(&upload.root, &upload.rel, e),
+        };
+        let mut body = json!({
+            "upload_id": session.id, "total_bytes": upload.total, "received_bytes": status.received,
+            "chunk_max_bytes": self.state.options().raw_chunk(), "expires_at": status.expires_at,
+        });
+        if created {
+            body["root"] = json!(upload.root);
+            body["path"] = json!(upload.rel);
+        }
+        respond(
+            self.state,
+            self.parts,
+            if created { 201 } else { 200 },
+            body,
+            true,
+            Some(&upload.root),
+            Some(&upload.rel),
+            None,
+        )
+    }
+}
+
+async fn upload_init(State(s): State<ApiState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let data = match post_gate_limited(&s, &parts, body, 4096).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _guard = s.access_guard();
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        let owner = match r.owner() {
+            Ok(owner) => owner,
+            Err(response) => return *response,
+        };
+        if !data.is_object() {
+            return r.failure(400, "json object required");
+        }
+        let (Some(root), Some(rel), Some(total)) = (
+            data["root"].as_str(),
+            data["path"].as_str(),
+            data["total_bytes"].as_u64(),
+        ) else {
+            return r.failure(400, "root, path and total_bytes required");
+        };
+        if total > s.options().raw_file() {
+            return r.reply(
+                413,
+                json!({"error":"file too large","max_bytes":s.options().raw_file()}),
+            );
+        }
+        let Ok(expected) = upload_hash(&data, "expected_sha256") else {
+            return r.failure(400, "invalid expected_sha256");
+        };
+        let Ok(if_version) = upload_hash(&data, "if_version") else {
+            return r.failure(400, "invalid edit version");
+        };
+        let resolved = match resolve_file_request(&s, &parts, root, rel, Operation::Write) {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
+        let upload = raw::Upload {
+            owner,
+            root: root.to_owned(),
+            rel: rel.to_owned(),
+            resolved,
+            total,
+            expected,
+            if_version,
+        };
+        match s.raw_uploads().begin(upload, s.options()) {
+            Ok(session) => r.status(&session, true),
+            Err(e) => r.error(root, rel, e),
+        }
+    })
+    .await
+}
+
+async fn upload_status(
+    State(s): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _guard = s.access_guard();
+        if let Some(response) = get_auth_failure(&s, &parts) {
+            return response;
+        }
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        let session = match r.lookup(&id) {
+            Ok(session) => session,
+            Err(response) => return *response,
+        };
+        if parts.method == axum::http::Method::DELETE {
+            if !s.raw_uploads().abort(&session) {
+                return r.failure(404, "upload not found");
+            }
+            return r.reply(200, json!({"ok":true}));
+        }
+        r.status(&session, false)
+    })
+    .await
+}
+
+async fn upload_commit(
+    State(s): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let data = match post_gate_limited(&s, &parts, body, 4096).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _guard = s.access_guard();
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        let session = match r.lookup(&id) {
+            Ok(session) => session,
+            Err(response) => return *response,
+        };
+        let upload = &session.upload;
+        let flight = match session.acquire() {
+            Ok(flight) => flight,
+            Err(e) => return r.error(&upload.root, &upload.rel, e),
+        };
+        if !data.is_object() {
+            return r.failure(400, "json object required");
+        }
+        let Ok(expected) = upload_hash(&data, "expected_sha256") else {
+            return r.failure(400, "invalid expected_sha256");
+        };
+        if matches!((&expected, &upload.expected), (Some(a),Some(b)) if a != b) {
+            return r.failure(400, "inconsistent expected_sha256");
+        }
+        match session.status(s.options().raw_ttl()) {
+            Ok(status) if status.received != upload.total => {
+                return r.failure(409, "incomplete upload");
+            }
+            Err(e) => return r.error(&upload.root, &upload.rel, e),
+            _ => {}
+        }
+        let digest = flight.digest();
+        if expected
+            .as_ref()
+            .or(upload.expected.as_ref())
+            .is_some_and(|e| e != &digest)
+        {
+            s.raw_uploads().abort(&session);
+            return r.failure(422, "sha256 mismatch");
+        }
+
+        if let Err(response) = r.check_target(upload, Operation::Write) {
+            s.raw_uploads().abort(&session);
+            return *response;
+        }
+        let conditional = upload.if_version.is_some();
+        let _ordinary = (!conditional).then(|| s.inner.file_commits.read().unwrap());
+        let _exclusive = conditional.then(|| s.inner.file_commits.write().unwrap());
+        if let Some(version) = &upload.if_version {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+            let target = match r.check_target(upload, Operation::Read) {
+                Ok(target) => target,
+                Err(response) => return *response,
+            };
+            let mismatch = || r.failure(412, "edit version changed; reread");
+            let file = match handle::read(&target) {
+                Ok(file) => file,
+                Err(handle::Error::Missing) => return mismatch(),
+                Err(e) => return r.error(&upload.root, &upload.rel, raw::Error::File(e)),
+            };
+            let mut hash = Sha256::new();
+            let limit = s.options().raw_file();
+            match std::io::copy(&mut file.take(limit + 1), &mut hash) {
+                Ok(n) if n <= limit && format!("{:x}", hash.finalize()) == *version => {}
+                Ok(_) => return mismatch(),
+                Err(e) => return r.error(&upload.root, &upload.rel, raw::Error::File(e.into())),
+            }
+        }
+        if let Err(response) = r.check_target(upload, Operation::Write) {
+            s.raw_uploads().abort(&session);
+            return *response;
+        }
+        if let Err(e) = s.raw_uploads().finish(&flight) {
+            return r.error(&upload.root, &upload.rel, e);
+        }
+        s.mark_index_dirty();
+        respond(
+            &s,
+            &parts,
+            200,
+            json!({"ok":true, "bytes":upload.total, "sha256":digest,
+            "edit_version": format!("sha256-{digest}")}),
+            true,
+            Some(&upload.root),
+            Some(&upload.rel),
+            Some(upload.total),
+        )
+    })
+    .await
+}
+
+fn prepare_chunk(
+    s: &ApiState,
+    parts: &axum::http::request::Parts,
+    id: &str,
+) -> Result<(raw::Flight, u64), Box<Response>> {
+    let _guard = s.access_guard();
+    if let Some(response) = get_auth_failure(s, parts) {
+        return Err(Box::new(response));
+    }
+    let r = UploadRequest { state: s, parts };
+    let session = r.lookup(id)?;
+    let upload = &session.upload;
+    let media = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or("")
+        .trim();
+    if !media.eq_ignore_ascii_case("application/octet-stream") {
+        return Err(Box::new(
+            r.failure(415, "application/octet-stream required"),
+        ));
+    }
+    let Some(offset) = query_map(parts.uri.query())
+        .get("offset")
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return Err(Box::new(r.failure(400, "invalid offset")));
+    };
+    let flight = session
+        .acquire()
+        .map_err(|e| Box::new(r.error(&upload.root, &upload.rel, e)))?;
+    r.check_target(upload, Operation::Write)?;
+    let status = session
+        .status(s.options().raw_ttl())
+        .map_err(|e| Box::new(r.error(&upload.root, &upload.rel, e)))?;
+    if offset != status.received {
+        return Err(Box::new(r.reply(
+            409,
+            json!({
+                "error":"offset mismatch",
+                "expected_offset":status.received,
+                "total_bytes":upload.total,
+            }),
+        )));
+    }
+    let limit = s.options().raw_chunk().min(upload.total - offset);
+    if let Some(length) = parts.headers.get(header::CONTENT_LENGTH) {
+        let Some(length) = length.to_str().ok().and_then(|v| v.parse::<u64>().ok()) else {
+            return Err(Box::new(r.failure(400, "invalid content length")));
+        };
+        if length > limit {
+            return Err(Box::new(r.failure(413, "chunk too large")));
+        }
+    }
+    Ok((flight, limit))
+}
+
+async fn upload_chunk(
+    State(s): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    use axum::body::HttpBody;
+    use std::future::poll_fn;
+    let (parts, mut body) = req.into_parts();
+    let state = s.clone();
+    let headers = parts.clone();
+    let unavailable = || json_resp(500, &json!({"error":"upload worker unavailable"}));
+    let Ok(slot) = s.inner.file_jobs.clone().acquire_owned().await else {
+        return unavailable();
+    };
+    let (mut flight, mut remaining) = match tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        prepare_chunk(&state, &headers, &id)
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(response)) => return *response,
+        Err(_) => return unavailable(),
+    };
+    let session = flight.0.clone();
+    let ttl = s.options().raw_ttl();
+    // Do not hold a worker, access guard or filesystem lock while awaiting the network.
+    let result = loop {
+        let frame = tokio::select! {
+            _ = session.cancelled() => break Err((404, "upload not found")),
+            frame = tokio::time::timeout(ttl, poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))) => frame,
+        };
+        let frame = match frame {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(None) => break Ok(()),
+            Ok(Some(Err(_))) => break Err((400, "upload interrupted")),
+            Err(_) => break Err((408, "upload timed out")),
+        };
+        let Ok(bytes) = frame.into_data() else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let Some(left) = remaining.checked_sub(bytes.len() as u64) else {
+            break Err((413, "chunk too large"));
+        };
+        remaining = left;
+        let state = s.clone();
+        let write = tokio::task::spawn_blocking(move || {
+            let result = flight.append(&bytes);
+            if matches!(result, Err(raw::Error::File(_))) {
+                state.raw_uploads().abort(&flight.0);
+            }
+            (flight, result)
+        })
+        .await;
+        let Ok((guard, written)) = write else {
+            return unavailable();
+        };
+        flight = guard;
+        match written {
+            Ok(()) => {}
+            Err(raw::Error::Missing) => break Err((404, "upload not found")),
+            Err(_) => break Err((500, "upload write failed")),
+        }
+    };
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _flight = flight;
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        if let Err((code, message)) = result {
+            return r.failure(code, message);
+        }
+        let upload = &session.upload;
+        let status = match session.status(ttl) {
+            Ok(status) => status,
+            Err(e) => return r.error(&upload.root, &upload.rel, e),
+        };
+        r.reply(
+            200,
+            json!({
+                "ok": true,
+                "upload_id": session.id,
+                "received_bytes": status.received,
+                "total_bytes": upload.total,
+                "remaining_bytes": upload.total - status.received,
+                "expires_at": status.expires_at,
+            }),
+        )
+    })
+    .await
 }
 
 async fn write_ep(State(s): State<ApiState>, req: Request) -> Response {
@@ -5298,6 +6600,534 @@ mod tests {
         (fixture, key)
     }
 
+    mod phase4c {
+        use super::*;
+        use std::{fs, time::Duration};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const BASE: &str = "/agent/v1/write/uploads";
+
+        struct Client {
+            env: Env,
+            root: PathBuf,
+            key: String,
+        }
+
+        impl Client {
+            fn new(opts: ApiOptions) -> Self {
+                let env = setup(false, opts);
+                let (root, key) = setup_agent_file_grant(&env);
+                Self { env, root, key }
+            }
+            async fn request(
+                &self,
+                method: &str,
+                uri: &str,
+                bytes: impl Into<Body>,
+                code: u16,
+            ) -> Value {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", self.key))
+                    .header(header::CONTENT_TYPE, "application/octet-stream; test=1")
+                    .body(bytes.into())
+                    .unwrap();
+                let resp = self.env.app.clone().oneshot(req).await.unwrap();
+                let actual = resp.status().as_u16();
+                let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(actual, code, "{method} {uri}: {value}");
+                value
+            }
+            async fn init(&self, path: &str, total: u64, mut extras: Value, code: u16) -> String {
+                extras["root"] = json!("fixture");
+                extras["path"] = json!(path);
+                extras["total_bytes"] = json!(total);
+                let body = self.request("POST", BASE, extras.to_string(), code).await;
+                if code != 201 {
+                    return String::new();
+                }
+                assert_eq!(body["received_bytes"], 0);
+                assert_eq!(body["path"], path);
+                assert!(body["expires_at"].is_string());
+                let id = body["upload_id"].as_str().unwrap();
+                assert!(id.starts_with("upl_"));
+                format!("{BASE}/{id}")
+            }
+            async fn start(&self, total: u64) -> String {
+                self.init("out", total, json!({}), 201).await
+            }
+            async fn put(&self, url: &str, offset: u64, bytes: &'static [u8], code: u16) -> Value {
+                self.request("PUT", &format!("{url}?offset={offset}"), bytes, code)
+                    .await
+            }
+            async fn commit(&self, url: &str, code: u16) -> Value {
+                self.request("POST", &format!("{url}/commit"), "", code)
+                    .await
+            }
+            fn temps(&self) -> usize {
+                fs::read_dir(&self.root)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".muse-"))
+                    .count()
+            }
+
+            // Force two independent frames without relying on TCP packet boundaries.
+            async fn stalled(
+                &self,
+                url: &str,
+            ) -> (tokio::net::TcpStream, tokio::task::JoinHandle<()>) {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let app = self.env.app.clone();
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+                socket.write_all(format!("PUT {url}?offset=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n",self.key).as_bytes()).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while self.request("GET", url, "", 200).await["received_bytes"] != 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                (socket, server)
+            }
+        }
+
+        #[tokio::test]
+        async fn phase5f_parallel_raw_uploads_at_chunk_and_session_limits() {
+            let c = Client::new(default_opts());
+            let chunk = raw::DEFAULT_RAW_WRITE_CHUNK_BYTES;
+            // Opt in to actual 2 GiB disk pressure without imposing it on every CI run.
+            let stress = std::env::var("MUSE_CONNECTOR_RAW_UPLOAD_STRESS").as_deref() == Ok("1");
+            let sizes = if stress {
+                let max = raw::DEFAULT_RAW_WRITE_MAX_FILE_BYTES;
+                [max, max / 2, max / 4, max / 4]
+            } else {
+                [chunk; 4]
+            };
+            c.init(
+                "oversize",
+                raw::DEFAULT_RAW_WRITE_MAX_FILE_BYTES + 1,
+                json!({}),
+                413,
+            )
+            .await;
+            let mut urls = Vec::new();
+            for (i, &size) in sizes.iter().enumerate() {
+                if stress && i == 3 {
+                    c.init("overquota", size + 1, json!({}), 507).await;
+                }
+                urls.push(c.init(&format!("out{i}"), size, json!({}), 201).await);
+            }
+            c.init("excess", chunk, json!({}), 429).await;
+            let upload = |i: usize| {
+                let url = &urls[i];
+                let c = &c;
+                async move {
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    for offset in (0..sizes[i]).step_by(chunk as usize) {
+                        let bytes =
+                            vec![(i * 64 + (offset / chunk) as usize) as u8; chunk as usize];
+                        hash.update(&bytes);
+                        let uri = format!("{url}?offset={offset}");
+                        let result = c.request("PUT", &uri, bytes, 200).await;
+                        assert_eq!(result["received_bytes"], offset + chunk);
+                    }
+                    format!("{:x}", hash.finalize())
+                }
+            };
+            let (first, second, third, fourth) =
+                tokio::join!(upload(0), upload(1), upload(2), upload(3));
+            // All files remain staged until every upload reaches its full size.
+            assert_eq!(c.temps(), 4);
+            for (i, digest) in [first, second, third, fourth].iter().enumerate() {
+                let body = json!({"expected_sha256":digest}).to_string();
+                let result = c
+                    .request("POST", &format!("{}/commit", urls[i]), body, 200)
+                    .await;
+                assert_eq!(result["sha256"], *digest);
+                let mut saved = fs::File::open(c.root.join(format!("out{i}"))).unwrap();
+                let mut hash = sha2::Sha256::default();
+                assert_eq!(std::io::copy(&mut saved, &mut hash).unwrap(), sizes[i]);
+                assert_eq!(format!("{:x}", sha2::Digest::finalize(hash)), *digest);
+            }
+            assert_eq!(c.temps(), 0);
+            let next = c.start(1).await;
+            c.request("DELETE", &next, "", 200).await;
+            assert_eq!(c.temps(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_01_binary_commit_audit() {
+            let c = Client::new(default_opts());
+            let data = b"\x00\xff\x80abc";
+            let version = edit_version(data);
+            let url = c
+                .init(
+                    "out",
+                    6,
+                    json!({"expected_sha256":format!("sha256-{}",version[7..].to_uppercase())}),
+                    201,
+                )
+                .await;
+            for (n, bytes) in data.chunks(2).enumerate() {
+                let body = c.put(&url, n as u64 * 2, bytes, 200).await;
+                assert_eq!(body["remaining_bytes"], 4 - 2 * n);
+                assert!(!c.root.join("out").exists());
+            }
+            let result = c.commit(&url, 200).await;
+            assert_eq!(
+                result,
+                json!({"ok":true,"bytes":6,"sha256":&version[7..],"edit_version":version})
+            );
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), data);
+            assert_eq!(c.temps(), 0);
+            assert_eq!(c.env.state.stats_snapshot()["written_bytes"], 6);
+            assert_eq!(
+                c.env.state.stats_snapshot()["file_activity"]["written_bytes"],
+                6
+            );
+            let log = fs::read_to_string(&c.env.state.inner.paths.audit).unwrap();
+            let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(last["endpoint"], format!("{url}/commit"));
+            assert_eq!(last["root"], "fixture");
+            assert_eq!(last["path"], "out");
+            assert_eq!(last["bytes"], 6);
+            assert_eq!(last["code"], 200);
+        }
+
+        #[tokio::test]
+        async fn phase4c_02_resume_offset() {
+            let c = Client::new(default_opts());
+            let url = c.start(4).await;
+            c.put(&url, 0, b"ab", 200).await;
+            assert_eq!(
+                c.put(&url, 1, b"c", 409).await,
+                json!({"error":"offset mismatch","expected_offset":2,"total_bytes":4})
+            );
+            let status = c.request("GET", &url, "", 200).await;
+            assert_eq!(status["received_bytes"], 2);
+            assert!(status.get("path").is_none());
+            c.put(&url, status["received_bytes"].as_u64().unwrap(), b"cd", 200)
+                .await;
+            c.commit(&url, 200).await;
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"abcd");
+        }
+
+        #[tokio::test]
+        async fn phase4c_03_mismatch_preserves_original() {
+            let c = Client::new(default_opts());
+            fs::write(c.root.join("out"), "v1").unwrap();
+            c.init("out", 2, json!({"expected_sha256":"bad"}), 400)
+                .await;
+            let url = c.start(2).await;
+            c.put(&url, 0, b"v2", 200).await;
+            let failure = c
+                .request(
+                    "POST",
+                    &format!("{url}/commit"),
+                    json!({"expected_sha256":&edit_version(b"wrong")[7..]}).to_string(),
+                    422,
+                )
+                .await;
+            assert_eq!(failure["error"], "sha256 mismatch");
+            c.request("GET", &url, "", 404).await;
+            assert_eq!(c.temps(), 0);
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"v1");
+        }
+
+        #[tokio::test]
+        async fn phase4c_04_incomplete_and_conflicting_hash() {
+            let c = Client::new(default_opts());
+            let url = c
+                .init(
+                    "out",
+                    2,
+                    json!({"expected_sha256":edit_version(b"ab")}),
+                    201,
+                )
+                .await;
+            c.put(&url, 0, b"a", 200).await;
+            assert_eq!(c.commit(&url, 409).await["error"], "incomplete upload");
+            c.put(&url, 1, b"b", 200).await;
+            c.request(
+                "POST",
+                &format!("{url}/commit"),
+                json!({"expected_sha256":edit_version(b"x")}).to_string(),
+                400,
+            )
+            .await;
+            c.request(
+                "POST",
+                &format!("{url}/commit"),
+                r#"{"expected_sha256":null}"#,
+                200,
+            )
+            .await;
+            let null_init = c
+                .init(
+                    "out-null",
+                    0,
+                    json!({"expected_sha256": null, "if_version": null}),
+                    201,
+                )
+                .await;
+            c.commit(&null_init, 200).await;
+        }
+
+        #[tokio::test]
+        async fn phase4c_05_stream_limits_and_partial_progress() {
+            let c = Client::new(ApiOptions {
+                max_raw_write_file: 5,
+                max_raw_write_chunk: 3,
+                ..default_opts()
+            });
+            assert_eq!(
+                c.request(
+                    "POST",
+                    BASE,
+                    r#"{"root":"fixture","path":"out","total_bytes":6}"#,
+                    413
+                )
+                .await["max_bytes"],
+                5
+            );
+            let url = c.start(5).await;
+            c.request("PUT", &url, "a", 400).await;
+            let (code, _, _) = call(
+                &c.env.app,
+                "PUT",
+                &format!("{url}?offset=0"),
+                Some(&c.key),
+                "a",
+            )
+            .await;
+            assert_eq!(code, 415);
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("{url}?offset=0"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", c.key))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("a"))
+                .unwrap();
+            assert_eq!(c.env.app.clone().oneshot(req).await.unwrap().status(), 413);
+            let (mut socket, server) = c.stalled(&url).await;
+            socket.write_all(b"2\r\ncd\r\n0\r\n\r\n").await.unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            server.abort();
+            assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+            assert_eq!(c.request("GET", &url, "", 200).await["received_bytes"], 2);
+            c.put(&url, 2, b"cd", 200).await;
+            c.put(&url, 4, b"ef", 413).await;
+            assert_eq!(c.request("GET", &url, "", 200).await["received_bytes"], 4);
+            c.put(&url, 4, b"e", 200).await;
+            assert_eq!(
+                c.commit(&url, 200).await["edit_version"],
+                edit_version(b"abcde")
+            );
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"abcde");
+        }
+
+        #[tokio::test]
+        async fn phase4c_06_reservations_and_expiry() {
+            let c = Client::new(ApiOptions {
+                max_concurrent_raw_uploads: 2,
+                max_raw_write_staging: 5,
+                raw_upload_idle_ttl_secs: 1,
+                ..default_opts()
+            });
+            let url = c.start(4).await;
+            c.init("x", 2, json!({}), 507).await;
+            c.start(1).await;
+            c.init("x", 1, json!({}), 429).await;
+            assert_eq!(c.temps(), 2);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            c.request("GET", &url, "", 404).await;
+            assert_eq!(c.temps(), 0);
+            let next = c.start(5).await;
+            c.request("DELETE", &next, "", 200).await;
+            assert_eq!(c.temps(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_07_owner_isolation() {
+            let mut c = Client::new(default_opts());
+            let url = c.start(1).await;
+            let other = c
+                .env
+                .state
+                .access()
+                .unwrap()
+                .issue_agent_token(|_| {})
+                .unwrap();
+            let original = std::mem::replace(&mut c.key, other);
+            c.request("GET", &url, "", 404).await;
+            c.put(&url, 0, b"a", 404).await;
+            c.commit(&url, 404).await;
+            c.request("DELETE", &url, "", 404).await;
+            c.key = original;
+            c.put(&url, 0, b"a", 200).await;
+            c.commit(&url, 200).await;
+        }
+
+        #[tokio::test]
+        async fn phase4c_08_path_and_dynamic_protection() {
+            use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+            let mut c = Client::new(default_opts());
+            let access = c.env.state.access().unwrap().clone();
+            let read_only = access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        scopes: AgentTokenScopes {
+                            write: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap();
+            let original = std::mem::replace(&mut c.key, read_only.secret);
+            c.init("out", 0, json!({}), 403).await;
+            c.key = original;
+            c.init("../outside", 0, json!({}), 400).await;
+            fs::write(c.root.join("out"), "old").unwrap();
+            let url = c.start(0).await;
+            access.apply_cli_write_protection(vec![fs::canonicalize(c.root.join("out")).unwrap()]);
+            c.commit(&url, 403).await;
+            c.init("out", 0, json!({}), 403).await;
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"old");
+            assert_eq!(c.temps(), 0);
+            let link = c.root.join("link");
+            #[cfg(windows)]
+            if let Err(e) = std::os::windows::fs::symlink_dir(&c.env.root, &link) {
+                assert!(
+                    matches!(e.raw_os_error(), Some(5 | 1314))
+                        && std::env::var_os("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").is_none(),
+                    "{e}"
+                );
+                return;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&c.env.root, &link).unwrap();
+            let (code, _, _) = call(
+                &c.env.app,
+                "POST",
+                BASE,
+                Some(&c.key),
+                r#"{"root":"fixture","path":"link/x","total_bytes":0}"#,
+            )
+            .await;
+            assert!(matches!(code, 400 | 403));
+            assert_eq!(fs::read_dir(&c.env.root).unwrap().count(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_09_destination_and_version() {
+            let c = Client::new(default_opts());
+            let target = c.root.join("out");
+            for action in ["create", "replace", "remove"] {
+                let url = c.start(0).await;
+                if action != "create" {
+                    fs::rename(&target, c.root.join(action)).unwrap();
+                }
+                if action != "remove" {
+                    fs::write(&target, action).unwrap();
+                }
+                assert_eq!(c.commit(&url, 409).await["error"], "path changed; retry");
+                if action == "remove" {
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(fs::read_to_string(&target).unwrap(), action);
+                }
+                assert_eq!(c.temps(), 0);
+            }
+            fs::write(&target, "old").unwrap();
+            c.init("out", 0, json!({"if_version":"invalid"}), 400).await;
+            let stale = c
+                .init("out", 0, json!({"if_version":edit_version(b"stale")}), 201)
+                .await;
+            assert_eq!(
+                c.commit(&stale, 412).await["error"],
+                "edit version changed; reread"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            c.request("DELETE", &stale, "", 200).await;
+            let fresh = c
+                .init("out", 0, json!({"if_version":edit_version(b"old")}), 201)
+                .await;
+            c.commit(&fresh, 200).await;
+            assert_eq!(fs::read(&target).unwrap(), b"");
+        }
+
+        #[tokio::test]
+        async fn phase4c_10_busy_cancel_and_empty() {
+            let c = Client::new(default_opts());
+            let url = c.start(3).await;
+            let (socket, server) = c.stalled(&url).await;
+            assert_eq!(
+                c.put(&url, 2, b"c", 409).await["error"],
+                "upload chunk already in progress"
+            );
+            c.request("DELETE", &url, "", 200).await;
+            assert_eq!(c.temps(), 0);
+            c.request("GET", &url, "", 404).await;
+            drop(socket);
+            server.abort();
+            let empty = c.start(0).await;
+            assert_eq!(
+                c.commit(&empty, 200).await["edit_version"],
+                edit_version(b"")
+            );
+            assert_eq!(fs::metadata(c.root.join("out")).unwrap().len(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_11_capabilities_and_abort_all() {
+            let c = Client::new(default_opts());
+            let roots = c.request("GET", "/agent/v1/roots", "", 200).await;
+            assert_eq!(
+                roots["write_capabilities"],
+                json!({"max_inline_write_bytes":10485760,
+                "raw_upload_supported":true,"max_raw_chunk_bytes":16777216,"max_raw_file_bytes":1073741824,
+                "resumable_offset":true,"sha256_verify":true})
+            );
+            let url = c.start(5).await;
+            c.start(10).await;
+            assert_eq!(c.temps(), 2);
+            c.env.state.raw_uploads().abort_all();
+            assert_eq!(c.temps(), 0);
+            c.request("GET", &url, "", 404).await;
+        }
+
+        #[tokio::test]
+        async fn phase4c_12_inline_and_staged_share_destination_checks() {
+            let c = Client::new(default_opts());
+            let url = c.start(0).await;
+            let result = c
+                .request(
+                    "POST",
+                    "/agent/v1/write",
+                    r#"{"root":"fixture","path":"out","content":"inline"}"#,
+                    200,
+                )
+                .await;
+            assert_eq!(result["edit_version"], edit_version(b"inline"));
+            c.commit(&url, 409).await;
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"inline");
+            assert_eq!(c.temps(), 0);
+        }
+    }
+
     #[tokio::test]
     async fn explicit_content_is_required_on_both_write_routes() {
         for agent in [false, true] {
@@ -5915,6 +7745,7 @@ mod tests {
                     },
                     roots: Some(["work".into()].into()),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| e.state.audit().protect_secret(s),
@@ -5928,6 +7759,7 @@ mod tests {
                     scopes: AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| e.state.audit().protect_secret(s),
@@ -6333,6 +8165,7 @@ mod tests {
                     scopes: AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| {
@@ -6356,6 +8189,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| {
@@ -6812,6 +8646,296 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v075_user_review_and_token_scoped_result_ack_http() {
+        use crate::core::agent_tasks::model::{AcceptanceMode, SpacePolicy};
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let b = &e.b.secret;
+        let task = e.submit("review", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let sid = task["space_id"].as_str().unwrap();
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks
+            .set_space_policy(
+                sid,
+                Some(SpacePolicy {
+                    acceptance_mode: Some(AcceptanceMode::User),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let spaces = e.http(a, "/spaces", None, 200).await;
+        assert!(spaces["spaces"].as_array().unwrap().iter().any(|s| s["space_id"]==sid && s["effective_policy"]["acceptance_mode"]=="user"));
+        assert!(
+            !e.http(b, "/spaces", None, 200)
+                .await
+                .to_string()
+                .contains(sid)
+        );
+        let ack = format!("/{id}/result-ack");
+        e.http(a, &ack, Some(Value::Null), 409).await;
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"worker","worker_kind":"codex"}),
+            true,
+        )
+        .await;
+        let submit = json!({"task_id":id,"worker_id":"worker","summary":"checked","self_reported_usage":{"model":"private-model"}});
+        e.rpc("muselink_submit_result", submit.clone(), true).await;
+        let list = e.http(a, "", None, 200).await;
+        assert_eq!(
+            list["tasks"][0]["available_actions"],
+            json!(["request_revision", "comment"])
+        );
+        let reply = format!("/{id}/reply");
+        let blocked = e
+            .http(a, &reply, Some(json!({"action":"accept"})), 409)
+            .await;
+        assert_eq!(
+            blocked["error"],
+            "space policy requires desktop user acceptance"
+        );
+        assert_eq!(
+            e.http(a, &format!("/{id}"), None, 200).await["status"],
+            "awaiting_review"
+        );
+        for action in ["comment", "request_revision"] {
+            e.http(
+                a,
+                &reply,
+                Some(json!({"action":action,"message":"review"})),
+                200,
+            )
+            .await;
+        }
+        e.rpc("muselink_submit_result", submit, true).await;
+        let done = tasks
+            .reply_task(
+                None,
+                "desktop",
+                id,
+                serde_json::from_value(json!({"action":"accept"})).unwrap(),
+            )
+            .unwrap();
+        assert!(done.result_ack_required && done.result_acked_at.is_none());
+        let pending = "/pending-results";
+        let page = e
+            .http(a, &format!("{pending}?limit=200&space_id={sid}"), None, 200)
+            .await;
+        assert_eq!(page["pending_results"][0]["task_id"], id);
+        assert_eq!(page["pending_results"][0]["summary"], "checked");
+        assert_eq!(page["pending_results"][0]["auto_accepted"], false);
+        for private in [
+            "private-model",
+            "effective_cwd",
+            "source_cwd",
+            "external_ref",
+            "full_log_rel_path",
+        ] {
+            assert!(!page.to_string().contains(private));
+        }
+        assert_eq!(e.http(b, pending, None, 200).await["total_pending"], 0);
+        e.http(&e.readonly.secret, pending, None, 403).await;
+        e.http(&e.readonly.secret, &ack, Some(Value::Null), 403)
+            .await;
+        let missing = e.http(b, &ack, Some(Value::Null), 404).await;
+        assert_eq!(
+            missing,
+            e.http(b, "/absent/result-ack", Some(Value::Null), 404)
+                .await
+        );
+        let feed = e.http(a, "/feed", None, 200).await;
+        assert_eq!(feed["items"][0]["result_summary"], "checked");
+        assert_eq!(feed["items"][0]["pending_result_ack"], true);
+        let first = e
+            .http(
+                a,
+                &ack,
+                Some(json!({"note":format!("ok{}{}",char::from(1),"中".repeat(510))})),
+                200,
+            )
+            .await;
+        assert_eq!(first["already_acked"], false);
+        let again = e.http(a, &ack, Some(Value::Null), 200).await;
+        assert_eq!(again["already_acked"], true);
+        assert_eq!(again["result_acked_at"], first["result_acked_at"]);
+        let events = tasks.get_task_detail(id).unwrap().events;
+        let detail = events.last().unwrap().detail.as_deref().unwrap();
+        assert_eq!(detail.chars().count(), 500);
+        assert!(!detail.chars().any(char::is_control));
+        assert_eq!(e.http(a, pending, None, 200).await["total_pending"], 0);
+        tasks.reserve_delete_for_test(id);
+        e.http(a, &ack, Some(Value::Null), 409).await;
+        e.http(b, &ack, Some(Value::Null), 404).await;
+    }
+
+    #[tokio::test]
+    async fn v075_extended_remote_full_requires_configured_and_valid_pin() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::remote_approval::{APPROVAL_COOKIE_NAME, RemoteApprovalMode};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let token = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "extended".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token;
+        let exec = ExecRuntime::new(&e.env.dir, true, access.clone());
+        e.env.state.attach_exec(exec.clone());
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let app = router(e.env.state.clone());
+        let code = remote.create_pairing_code("Phone").unwrap();
+        let (device, secret) = remote
+            .redeem_pairing_code(&code.code, Some("Phone"), None, |_| {})
+            .unwrap();
+        let version = access
+            .agent_token_views(true)
+            .into_iter()
+            .find(|t| t.id == token.id)
+            .unwrap()
+            .grant_version;
+        let request = |duration: u64, pin: Option<&str>, grant_id: Option<&str>| {
+            let payload = json!({
+                "token_id":token.id, "tier":"full", "confirmed":true, "duration_sec":duration, "pin":pin,
+                "expected":{"run_id":exec.run_id,"targets":{(token.id.clone()):{"grant_version":version,"grant_id":grant_id}}}
+            });
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/approval/api/timed-grants")
+                    .header("host", "127.0.0.1:18790")
+                    .header("origin", "http://127.0.0.1:18790")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, format!("{APPROVAL_COOKIE_NAME}={secret}"))
+                    .header("x-muselink-csrf", &device.csrf_token)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+        };
+        let first = request(86400, None, None).await.unwrap();
+        assert_eq!(first.status(), 200);
+        let prior = exec.active_timed_grants()[0].grant_id.clone();
+        for (set, pin, code) in [
+            (false, Some("9527"), "pin_required"),
+            (true, None, "pin_required"),
+            (true, Some("0000"), "pin_invalid"),
+        ] {
+            if set && !remote.has_pin() {
+                remote.set_pin("9527").unwrap();
+            }
+            let response = request(86401, pin, Some(&prior)).await.unwrap();
+            assert_eq!(response.status(), 403);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], code);
+            assert_eq!(exec.active_timed_grants()[0].grant_id, prior);
+        }
+        let extended = request(72 * 3600, Some("9527"), Some(&prior))
+            .await
+            .unwrap();
+        assert_eq!(extended.status(), 200);
+        assert_eq!(exec.active_timed_grants()[0].duration_sec, 72 * 3600);
+    }
+
+    #[tokio::test]
+    async fn v075_paired_remote_repeated_missing_and_deleting_approval_http() {
+        let e = CollaborationEnv::new();
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            crate::core::remote_approval::RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.set_inbox_mode(crate::core::agent_tokens::AgentTaskInboxMode::StrictApproval);
+        let task = e.submit("remote", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let app = router(e.env.state.clone());
+        let issue = remote.create_pairing_code("Phone").unwrap();
+        let post = |path: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", "127.0.0.1:18790")
+                .header("origin", "http://127.0.0.1:18790")
+                .header("content-type", "application/json")
+        };
+        let paired = app
+            .clone()
+            .oneshot(
+                post("/approval/api/pair")
+                    .body(Body::from(
+                        json!({"code":issue.code,"label":"Phone"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), 200);
+        let cookie = paired.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let state: Value =
+            serde_json::from_slice(&to_bytes(paired.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        for (target, status, code) in [
+            (id, 200, ""),
+            (id, 409, "task_not_awaiting_approval"),
+            ("absent", 404, "task_not_found"),
+            (id, 409, "task_being_deleted"),
+        ] {
+            if code == "task_being_deleted" {
+                tasks.reserve_delete_for_test(id);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    post(&format!("/approval/api/task-approvals/{target}/decide"))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-muselink-csrf", state["csrf_token"].as_str().unwrap())
+                        .body(Body::from(json!({"decision":"approve"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let actual = response.status().as_u16();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(actual, status, "{body}");
+            assert_eq!(body["state"]["authenticated"], true);
+            if status != 200 {
+                assert_eq!(body["error"], code);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn p2_capabilities_only_publish_permitted_cached_ids() {
         use crate::core::cli_runner::{CliRunner, LocalCliTool::*};
         let e = CollaborationEnv::new();
@@ -6831,9 +8955,9 @@ mod tests {
         let tokens = e.env.state.access().unwrap().agent_tokens_path();
         let before = std::fs::read(tokens).unwrap();
         let path = "/capabilities";
-        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true},
+        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true,"space_policy":true,"pending_results":true,"result_ack":true},
             "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"],
-            "connected_mcp_workers":[]});
+            "connected_mcp_workers":[],"custom_mcp_workers":[]});
         assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
         runner.set_test_cooldown(
             Claude,
@@ -6847,6 +8971,178 @@ mod tests {
         e.env.state.agent_tasks().unwrap().set_enabled(false);
         e.http(&e.a.secret, path, None, 403).await;
         assert!(std::fs::read(tokens).unwrap() == before);
+    }
+
+    #[tokio::test]
+    async fn phase4_01_queued_timeout_list_feed_and_claim() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let task = e.submit("queue-alert", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        assert_eq!(task["status"], "queued");
+        assert_eq!(task["needs_attention"], false);
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.backdate_queue_for_test(id, chrono::Utc::now().timestamp() - 181);
+        let paths = [
+            ("?needs_attention=1", "tasks"),
+            ("/feed?needs_attention=1", "items"),
+        ];
+        for (path, key) in paths {
+            let result = e.http(a, path, None, 200).await;
+            assert_eq!(result["needs_attention_count"], 1);
+            assert_eq!(result[key][0]["task_id"], id);
+            assert_eq!(result[key][0]["needs_attention"], true);
+            assert_eq!(
+                result[key][0]["attention_reason"],
+                "queued_unclaimed_timeout"
+            );
+        }
+        let status = e.http(a, &format!("/{id}"), None, 200).await;
+        assert_eq!(status["attention_reason"], "queued_unclaimed_timeout");
+        assert_eq!(tasks.snapshot().needs_attention_count, 1);
+        assert_eq!(
+            tasks
+                .get_task_detail(id)
+                .unwrap()
+                .attention_reason
+                .as_deref(),
+            Some("queued_unclaimed_timeout")
+        );
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"w","worker_kind":"codex"}),
+            true,
+        )
+        .await;
+        for (path, key) in paths {
+            let result = e.http(a, path, None, 200).await;
+            assert_eq!(result[key], json!([]));
+        }
+        assert_eq!(tasks.snapshot().needs_attention_count, 0);
+        assert!(
+            tasks
+                .get_task_detail(id)
+                .unwrap()
+                .attention_reason
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn phase4_02_submit_errors_redact_values_and_paths() {
+        let e = CollaborationEnv::new();
+        let secret = r"C:\private\SubmitSecret";
+        for (key, code) in [
+            ("title", "missing_field"),
+            ("extra_key", "unknown_field"),
+            ("workspace_mode", "invalid_value"),
+            ("acceptance_criteria", "invalid_type"),
+            (secret, "unknown_field"),
+        ] {
+            let mut body = p2_target_request("SecretKey", "codex");
+            body["goal"] = json!(secret);
+            if code == "missing_field" {
+                body.as_object_mut().unwrap().remove(key);
+            } else {
+                body[key] = json!(secret);
+            }
+            let res = e.http(&e.a.secret, "", Some(body), 400).await;
+            assert_eq!(res["error"], "invalid agent task request");
+            assert_eq!(
+                res["field_errors"][0]["field"],
+                if key == secret { "<redacted>" } else { key }
+            );
+            assert_eq!(res["field_errors"][0]["code"], code);
+            assert!(res["field_errors"][0]["message"].is_string());
+            assert!(res["hint"].is_string());
+            assert!(!res.to_string().contains("Secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase4_03_reply_action_error_is_redacted() {
+        let e = CollaborationEnv::new();
+        for (data, code) in [
+            (json!({"message":"Secret"}), "missing_field"),
+            (json!({"action":"/home/Secret"}), "invalid_value"),
+            (json!({"action":42}), "invalid_type"),
+        ] {
+            let res = e.http(&e.a.secret, "/example/reply", Some(data), 400).await;
+            assert_eq!(res["error"], "invalid agent task reply");
+            assert_eq!(res["field_errors"][0]["field"], "action");
+            assert_eq!(res["field_errors"][0]["code"], code);
+            assert!(res["field_errors"][0]["message"].is_string());
+            assert!(!res.to_string().contains("Secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase4_04_roots_exec_limits_and_index_stay_read_only() {
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap();
+        let (code, body, _) =
+            call(&e.env.app, "GET", "/agent/v1/roots", Some(&e.a.secret), "").await;
+        assert_eq!(code, 200);
+        let modes = if cfg!(windows) {
+            json!(["direct", "powershell", "cmd"])
+        } else if cfg!(unix) {
+            json!(["direct", "sh", "bash", "zsh"])
+        } else {
+            json!(["direct"])
+        };
+        assert_eq!(
+            body["exec_capabilities"],
+            json!({
+                "enabled":false,"default_timeout_sec":60,"max_timeout_sec":1200,"max_output_bytes":131072,
+                "write_restricted_sandbox":true,"sandbox_scope":"workspace_only","unsandboxed_requires_approval":true,
+                "supported_modes":modes
+            })
+        );
+        assert!(body["search_index_status"].get("bytes").is_none());
+        access.clear_index().unwrap();
+        for _ in 0..2 {
+            let (status, body, _) =
+                call(&e.env.app, "GET", "/agent/v1/roots", Some(&e.a.secret), "").await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                body["search_index_status"],
+                json!({"state":"cleared","searchable":false})
+            );
+        }
+        assert_eq!(json!(access.index_status())["state"], "cleared");
+    }
+
+    #[tokio::test]
+    async fn phase4_08_unknown_initialize_is_local_only() {
+        let e = CollaborationEnv::new();
+        let init = json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize",
+            "params":{
+                "protocolVersion":"2025-03-26", "capabilities":{},
+                "clientInfo":{"name":"Acme Studio","version":"private-version"}
+            }
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:18796")
+            .header(header::AUTHORIZATION, format!("Bearer {}", e.local))
+            .body(Body::from(init.to_string()))
+            .unwrap();
+        let resp = e.mcp.clone().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let snap = tasks.snapshot();
+        assert!(snap.pending_approvals.is_empty());
+        let found = &snap.discovered_mcp_clients[0];
+        assert_eq!(found.slug, "acme-studio");
+        assert!(!found.exposed_to_muse);
+        assert_eq!(found.version.as_deref(), Some("private-version"));
+        let caps = e.http(&e.a.secret, "/capabilities", None, 200).await;
+        assert_eq!(caps["custom_mcp_workers"], json!([]));
+        assert_eq!(caps["connected_mcp_workers"], json!([]));
+        assert!(!caps.to_string().to_ascii_lowercase().contains("acme"));
+        assert!(!caps.to_string().contains("private-version"));
     }
 
     fn p2_target_request(key: &str, target: &str) -> Value {
@@ -7076,6 +9372,79 @@ mod tests {
             json!(["codex", "antigravity", "cursor", "omp"])
         );
         assert!(!caps.to_string().contains("private-internal-secret-client"));
+    }
+
+    #[tokio::test]
+    async fn issue75_workbuddy_codebuddy_dsh_routing_capabilities_and_anti_misclaim() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+
+        for (target_in, expected_id) in [
+            ("workbuddy", "workbuddy"),
+            ("codebuddy", "codebuddy"),
+            ("deepseek-harness", "dsh"),
+        ] {
+            let task = e
+                .http(
+                    a,
+                    "",
+                    Some(json!({
+                        "title": format!("Task for {expected_id}"),
+                        "goal": "Run claim-only task",
+                        "root": "work",
+                        "cwd": "repo",
+                        "acceptance_criteria": ["ok"],
+                        "out_of_scope": ["no extra changes"],
+                        "require_plan_review": false,
+                        "workspace_mode": "inplace",
+                        "idempotency_key": format!("issue75-{expected_id}"),
+                        "target_worker": target_in
+                    })),
+                    202,
+                )
+                .await;
+            let id = task["task_id"].as_str().unwrap();
+            assert_eq!(task["target_worker"], expected_id);
+            assert_eq!(task["effective_target_worker"], expected_id);
+
+            // Wrong worker cannot claim a workbuddy/codebuddy/dsh-targeted task.
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": id, "worker_id": "stealer", "worker_kind": "claude"}),
+                false,
+            )
+            .await;
+
+            // Matching worker claims cleanly.
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": id, "worker_id": format!("w-{expected_id}"), "worker_kind": expected_id}),
+                true,
+            )
+            .await;
+        }
+
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.record_mcp_client_activity(Some("WorkBuddy/1.2.0"), Some("1.2.0"), None);
+        tasks.record_mcp_client_activity(Some("CodeBuddy"), Some("0.8.0"), None);
+        tasks.record_mcp_client_activity(Some("deepseek-harness/0.5.0"), Some("0.5.0"), None);
+        let tasks_ref = tasks.clone();
+        e.env.state.attach_task_capabilities(Arc::new(move || {
+            crate::core::api::AgentTaskCapabilities {
+                enabled: false,
+                default_worker: None,
+                available_workers: Vec::new(),
+                connected_mcp_workers: tasks_ref.connected_mcp_workers(),
+            }
+        }));
+        let caps = e.http(a, "/capabilities", None, 200).await;
+        let connected = caps["connected_mcp_workers"].as_array().unwrap();
+        for expected in ["workbuddy", "codebuddy", "dsh"] {
+            assert!(
+                connected.iter().any(|v| v == expected),
+                "expected {expected} in {connected:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8105,6 +10474,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 || {},
@@ -8215,6 +10585,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 move || {
@@ -8236,6 +10607,652 @@ mod tests {
 
         // Subsequent fresh request from the still-valid token without `agent_tasks` scope returns 403.
         e.http(&a, &format!("/{task_id}"), None, 403).await;
+    }
+
+    #[tokio::test]
+    async fn phase1_assistant_directory_visibility_and_authority() {
+        use crate::core::agent_tasks::model::SpacePolicy;
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap();
+        let rt = e.env.state.agent_tasks().unwrap();
+        let assistant = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "read-only assistant".into(),
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    scopes: AgentTokenScopes {
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                        ..Default::default()
+                    },
+                    roots: Some(["work/repo".to_string()].into()),
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap()
+            .secret;
+        let a = &assistant;
+        std::fs::create_dir(e.env.root.join("repo-other")).unwrap();
+        let mut outside = p2_target_request("p1-out", "codex");
+        outside["cwd"] = json!("repo-other");
+        outside["space"] = json!("Hidden space");
+        let hidden = e.http(&e.a.secret, "", Some(outside), 202).await;
+        let hidden_id = hidden["task_id"].as_str().unwrap();
+        let handoff = e.handoff("p1-reverse").await;
+        let reverse = handoff["task_id"].as_str().unwrap();
+        e.http(&e.a.secret, &format!("/{reverse}"), None, 200).await;
+        for id in [hidden_id, reverse] {
+            for suffix in ["", "/result", "/handoff?path=report.md"] {
+                e.http(a, &format!("/{id}{suffix}"), None, 404).await;
+            }
+            e.http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "advise", "message": "test"})),
+                404,
+            )
+            .await;
+            e.http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "comment", "message": "test"})),
+                403,
+            )
+            .await;
+        }
+        let dependent = e.submit("p1-dep", json!([hidden_id])).await;
+        let dep_id = dependent["task_id"].as_str().unwrap();
+        let task = e.submit("p1-allowed", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let space = task["space_id"].as_str().unwrap();
+        rt.set_space_policy(
+            space,
+            Some(SpacePolicy {
+                disable_auto_cli: Some(true),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(
+            !rt.list_queued_auto_dispatch_candidates()
+                .iter()
+                .any(|t| t.task_id == id)
+        );
+        let spaces = e.http(a, "/spaces", None, 200).await;
+        assert_eq!(spaces["spaces"].as_array().unwrap().len(), 1);
+        assert_eq!(spaces["spaces"][0]["space_id"], space);
+        assert_eq!(
+            spaces["spaces"][0]["effective_policy"]["disable_auto_cli"],
+            true
+        );
+        e.http(&e.b.secret, &format!("/{id}"), None, 404).await;
+        for path in [
+            String::new(),
+            "/feed".into(),
+            "/spaces".into(),
+            format!("/{dep_id}"),
+            format!("/{id}"),
+            format!("/{id}?wait_ms=1&since_event=999"),
+        ] {
+            let view = e.http(a, &path, None, 200).await;
+            let text = view.to_string();
+            assert!(text.contains(space));
+            if path.is_empty() || path == "/feed" {
+                let items = if path.is_empty() {
+                    &view["tasks"]
+                } else {
+                    &view["items"]
+                };
+                let task = items
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["task_id"] == id)
+                    .unwrap();
+                assert_eq!(task["available_actions"], json!(["advise"]));
+                assert!(text.contains(id) && text.contains(dep_id));
+            }
+            for private in [
+                hidden_id,
+                reverse,
+                "Hidden space",
+                "Deliveries",
+                "source_cwd",
+                "effective_cwd",
+                "handoff_dir",
+                e.env.dir.file_name().unwrap().to_str().unwrap(),
+            ] {
+                assert!(!text.contains(private), "{path}: {text}");
+            }
+        }
+        let resp = e
+            .http(
+                a,
+                &format!("/{dep_id}/reply"),
+                Some(json!({"action": "advise", "message": "review"})),
+                200,
+            )
+            .await;
+        assert_eq!(resp["depends_on"], json!([]));
+        e.http(
+            a,
+            &format!("/{dep_id}/reply"),
+            Some(json!({"action": "comment", "message": "review"})),
+            403,
+        )
+        .await;
+        e.http(
+            &e.a.secret,
+            &format!("/{hidden_id}/cancel"),
+            Some(json!({})),
+            200,
+        )
+        .await;
+        let blocked = e.http(a, &format!("/{dep_id}"), None, 200).await;
+        assert!(!blocked.to_string().contains(hidden_id));
+        e.http(a, "/pending-results", None, 403).await;
+        e.http(a, "", Some(p2_target_request("p1-reject", "codex")), 403)
+            .await;
+        for action in [
+            "answer",
+            "requeue",
+            "accept",
+            "approve_plan",
+            "reject_plan",
+            "request_revision",
+            "evaluate_advice",
+        ] {
+            e.http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action":action,"message":"review"})),
+                403,
+            )
+            .await;
+        }
+        for verb in ["result-ack", "cancel"] {
+            e.http(a, &format!("/{id}/{verb}"), Some(json!({})), 403)
+                .await;
+        }
+        let claim = e
+            .rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_kind":"codex","worker_id":"p1"}),
+                true,
+            )
+            .await;
+        std::fs::write(
+            std::path::Path::new(claim["handoff_dir"].as_str().unwrap()).join("check.md"),
+            "checked",
+        )
+        .unwrap();
+        e.rpc(
+            "muselink_submit_result",
+            json!({"task_id":id,"worker_id":"p1","summary":"ok"}),
+            true,
+        )
+        .await;
+        let result = e.http(a, &format!("/{id}/result"), None, 200).await;
+        assert_eq!(result["summary"], "ok");
+        assert!(result.get("worker").is_none() && result.get("full_log_rel_path").is_none());
+        assert_eq!(
+            e.http(a, &format!("/{id}/handoff?path=check.md"), None, 200)
+                .await["content"],
+            "checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase1_availability_codes_match_capabilities_and_submit() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let issue = |role, read| {
+            e.env
+                .state
+                .access()
+                .unwrap()
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "diagnostic".into(),
+                        agent_task_role: role,
+                        scopes: AgentTokenScopes {
+                            read,
+                            write: false,
+                            exec: false,
+                            search: true,
+                            agent_tasks: true,
+                        },
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap()
+                .secret
+        };
+        let no_write = issue(AgentTaskRole::FullCollab, true);
+        let no_read = issue(AgentTaskRole::AssistantOnly, false);
+        for (secret, code, message) in [
+            (
+                &e.readonly.secret,
+                "token_agent_tasks_scope_disabled",
+                "token does not have agent_tasks permission enabled",
+            ),
+            (
+                &no_write,
+                "token_missing_writable_root",
+                "token requires at least one non-network local directory with both read and write permissions to create or manage tasks",
+            ),
+            (
+                &no_read,
+                "token_missing_readable_root",
+                "assistant_only token requires at least one readable non-network local directory",
+            ),
+            (
+                &e.a.secret,
+                "agent_tasks_disabled",
+                "agent tasks are disabled",
+            ),
+        ] {
+            if code == "agent_tasks_disabled" {
+                e.env.state.agent_tasks().unwrap().set_enabled(false);
+            }
+            for (path, body) in [
+                ("/capabilities", None),
+                ("", Some(p2_target_request("p1-code", "codex"))),
+            ] {
+                assert_eq!(
+                    e.http(secret, path, body, 403).await,
+                    json!({"error":code,"message":message})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase1_cloud_decisions_require_human_confirmation() {
+        use crate::core::agent_tasks::{
+            PlanSubmitInput, ResultSubmitInput, model::AgentTaskReplyAction::*,
+        };
+        use crate::core::agent_tokens::AgentTokenDraft;
+        let e = CollaborationEnv::new();
+        let rt = e.env.state.agent_tasks().unwrap();
+        for (role, lock, key) in [
+            (AgentTaskRole::DispatchOnly, true, "p1-dispatch"),
+            (AgentTaskRole::FullCollab, true, "p1-lock"),
+        ] {
+            let secret = e
+                .env
+                .state
+                .access()
+                .unwrap()
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: key.into(),
+                        agent_task_role: role,
+                        require_task_approval: lock,
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap()
+                .secret;
+            let mut body = p2_target_request(key, "codex");
+            body["require_plan_review"] = json!(true);
+            let task = e.http(&secret, "", Some(body), 202).await;
+            let id = task["task_id"].as_str().unwrap();
+            if lock {
+                assert_eq!(task["status"], "awaiting_approval");
+                rt.decide_approval(id, true, "desktop", None).unwrap();
+            }
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_kind":"codex","worker_id":"w-p1"}),
+                true,
+            )
+            .await;
+            for action in [
+                "approve_plan",
+                "reject_plan",
+                "accept",
+                "request_revision",
+                "evaluate_advice",
+            ] {
+                let response = e
+                    .http(
+                        &secret,
+                        &format!("/{id}/reply"),
+                        Some(json!({"action":action,"message":"test"})),
+                        403,
+                    )
+                    .await;
+                assert!(response["error"].as_str().unwrap().contains(
+                    if action == "evaluate_advice" {
+                        "/approval"
+                    } else {
+                        "desktop or remote approval"
+                    }
+                ));
+            }
+            let human = |action| {
+                rt.reply_task(
+                    None,
+                    "human",
+                    id,
+                    AgentTaskReplyRequest {
+                        action,
+                        message: Some("check".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            for action in [RejectPlan, EvaluateAdvice, ApprovePlan] {
+                rt.submit_plan(
+                    id,
+                    "w-p1",
+                    PlanSubmitInput {
+                        summary: "plan".into(),
+                        files_to_touch: vec![],
+                        risks: vec![],
+                    },
+                )
+                .unwrap();
+                human(action);
+            }
+            for action in [EvaluateAdvice, RequestRevision, Accept] {
+                rt.submit_result(
+                    id,
+                    "w-p1",
+                    ResultSubmitInput {
+                        summary: "result".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                human(action);
+            }
+            assert_eq!(
+                e.http(&secret, &format!("/{id}"), None, 200).await["status"],
+                "completed"
+            );
+        }
+        let normal = e.submit("p1-normal", json!([])).await;
+        let id = normal["task_id"].as_str().unwrap();
+        e.http(
+            &e.a.secret,
+            &format!("/{id}/reply"),
+            Some(json!({"action":"evaluate_advice"})),
+            403,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tier3_m7_agent_task_roles_and_per_token_approval_lock() {
+        use crate::core::agent_tasks::{
+            PlanSubmitInput, ResultSubmitInput, model::AgentTaskReplyAction,
+        };
+        use crate::core::agent_tokens::{
+            AgentTaskRole, AgentTokenDraft, AgentTokenRecord, AgentTokenScopes, AgentTokenUpdate,
+        };
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+
+        // 1. AssistantOnly token with ZERO file write permission (read-only) can observe & advise,
+        //    but is hard-blocked (403) from dispatch, answer, approve_plan, accept, requeue, and cancel.
+        let assistant_issued = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Project Assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        assert!(assistant_issued.token.effective_agent_tasks);
+        assert!(!assistant_issued.token.effective_write);
+        let assistant_secret = assistant_issued.secret;
+
+        // /agent/v1/roots exposes agent_task_role = "assistant_only"
+        let roots_resp = e
+            .env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/agent/v1/roots")
+                    .header(header::AUTHORIZATION, format!("Bearer {assistant_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(roots_resp.status(), StatusCode::OK);
+        let roots_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(roots_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(roots_json["agent_tasks"], true);
+        assert_eq!(roots_json["agent_task_role"], "assistant_only");
+
+        // AssistantOnly can read list/spaces/feed, but CANNOT dispatch (403).
+        e.http(&assistant_secret, "/spaces", None, 200).await;
+        e.http(&assistant_secret, "/feed?decisions_only=1", None, 200)
+            .await;
+        e.http(
+            &assistant_secret,
+            "",
+            Some(json!({
+                "title": "Blocked assistant dispatch",
+                "goal": "Should fail with 403",
+                "root": "work",
+                "cwd": "repo",
+                "acceptance_criteria": ["nope"],
+                "out_of_scope": ["none"],
+                "idempotency_key": "m7-assistant-blocked"
+            })),
+            403,
+        )
+        .await;
+
+        // 2. DispatchOnly token with require_task_approval=true:
+        //    - Forces AwaitingApproval even under global NotifyDirect!
+        //    - After desktop approves & worker submits plan, DispatchOnly can advise/comment/answer/cancel,
+        //      but approve_plan / reject_plan / accept / request_revision are 403 Forbidden!
+        let dispatch_issued = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Controlled Dispatcher".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::DispatchOnly,
+                    require_task_approval: true,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let dispatch_secret = dispatch_issued.secret;
+        let created = e
+            .http(
+                &dispatch_secret,
+                "",
+                Some(json!({
+                    "title": "DispatchOnly strict task",
+                    "goal": "Verify decision lock",
+                    "root": "work",
+                    "cwd": "repo",
+                    "acceptance_criteria": ["works"],
+                    "out_of_scope": ["unrelated"],
+                    "require_plan_review": true,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "m7-dispatch-strict"
+                })),
+                202,
+            )
+            .await;
+        assert_eq!(created["status"], "awaiting_approval");
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+
+        // Desktop approves -> Queued -> Worker claims & submits plan -> AwaitingPlanReview.
+        let rt = e.env.state.agent_tasks().unwrap();
+        rt.decide_approval(&task_id, true, "desktop:local", None)
+            .unwrap();
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &task_id, "worker_id": "w-m7-1", "worker_kind": "codex"}),
+            true,
+        )
+        .await;
+        rt.submit_plan(
+            &task_id,
+            "w-m7-1",
+            PlanSubmitInput {
+                summary: "Small safe plan".into(),
+                files_to_touch: vec!["src/main.rs".into()],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+
+        // DispatchOnly CAN post advise (200), but CANNOT approve_plan or reject_plan (403).
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({
+                "action": "advise",
+                "stance": "support",
+                "message": "Looks aligned with guardrails"
+            })),
+            200,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "approve_plan"})),
+            403,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "reject_plan", "message": "nope"})),
+            403,
+        )
+        .await;
+
+        // Desktop approves plan -> worker submits result -> DispatchOnly CANNOT accept or request_revision (403).
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.submit_result(
+            &task_id,
+            "w-m7-1",
+            ResultSubmitInput {
+                summary: "Implemented".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "accept"})),
+            403,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "request_revision", "message": "fix"})),
+            403,
+        )
+        .await;
+
+        // 3. Downgrade existing token to AssistantOnly -> verify reply(advise) still succeeds (200)
+        //    while reply(answer/requeue) and cancel return 403!
+        access
+            .update_agent_token_and_reconcile(
+                &dispatch_issued.token.id,
+                AgentTokenUpdate {
+                    note: "Downgraded Assistant".into(),
+                    enabled: true,
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    require_task_approval: false,
+                    ..Default::default()
+                },
+                false,
+                || {},
+            )
+            .unwrap();
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "advise", "stance": "caution", "message": "Check diff"})),
+            200,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "requeue", "message": "switch"})),
+            403,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/cancel"),
+            Some(json!({"reason": "abort"})),
+            403,
+        )
+        .await;
+
+        // 4. Legacy AgentTokenRecord JSON without agent_task_role / require_task_approval deserializes to FullCollab + false.
+        let legacy: AgentTokenRecord = serde_json::from_str(
+            r#"{"id":"tok_leg","token_hash":"0000000000000000000000000000000000000000000000000000000000000000","token_hint":"mfa_***","enabled":true,"scopes":{"search":true,"read":true,"write":true,"exec":false,"agent_tasks":true},"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.agent_task_role, AgentTaskRole::FullCollab);
+        assert!(!legacy.require_task_approval);
     }
 
     #[tokio::test]
@@ -8437,6 +11454,8 @@ mod tests {
                         agent_tasks: false,
                     },
                     agent_task_inbox_mode: Default::default(),
+                    agent_task_role: Default::default(),
+                    require_task_approval: false,
                     roots: None,
                 },
                 false,
@@ -8458,6 +11477,8 @@ mod tests {
                         agent_tasks: false,
                     },
                     agent_task_inbox_mode: Default::default(),
+                    agent_task_role: Default::default(),
+                    require_task_approval: false,
                     roots: None,
                 },
                 false,
@@ -8633,5 +11654,816 @@ mod tests {
 
         // Non-owner B must still get 404.
         let _ = e.http(b, &format!("/{id}/result"), None, 404).await;
+    }
+
+    #[tokio::test]
+    async fn issue80_agent_task_create_and_reply_400_returns_sanitized_field_errors() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let task = e.submit("issue80-valid", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+
+        // 1. Empty JSON object on create lists all required missing fields.
+        let empty_create = e.http(a, "", Some(json!({})), 400).await;
+        assert_eq!(empty_create["error"], "invalid agent task request");
+        assert!(empty_create["hint"].is_string());
+        let create_errors = empty_create["field_errors"].as_array().unwrap();
+        let missing_fields: Vec<&str> = create_errors
+            .iter()
+            .filter(|item| item["code"] == "missing_field")
+            .map(|item| item["field"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            missing_fields,
+            vec![
+                "title",
+                "goal",
+                "root",
+                "acceptance_criteria",
+                "out_of_scope",
+                "idempotency_key",
+            ]
+        );
+
+        // 2. Create with wrong types, invalid enum, duplicate alias, and sensitive/token-shaped unknown keys.
+        let fake_agent_token = format!("mfa_{}", "A".repeat(43));
+        let fake_session_token = format!("mas_{}", "B".repeat(43));
+        let fake_bare_token = "C".repeat(43);
+        let overlong_ascii_key = "k".repeat(MAX_REPORTED_FIELD_NAME_LEN + 1);
+        let mut bad_create_map = Map::new();
+        bad_create_map.insert("title".into(), json!(123));
+        bad_create_map.insert("goal".into(), json!("secret-goal-value-never-echoed"));
+        bad_create_map.insert("root".into(), json!("work"));
+        bad_create_map.insert("cwd".into(), Value::Null);
+        bad_create_map.insert("acceptance_criteria".into(), json!(["ok", 42]));
+        bad_create_map.insert("out_of_scope".into(), json!("not-an-array"));
+        bad_create_map.insert("idempotency_key".into(), json!("k1"));
+        bad_create_map.insert("target_worker".into(), Value::Null);
+        bad_create_map.insert("target_agent".into(), Value::Null);
+        bad_create_map.insert("require_plan_review".into(), json!("yes"));
+        bad_create_map.insert("workspace_mode".into(), json!("secret-workspace-mode"));
+        bad_create_map.insert("timeout_sec".into(), json!(1.5));
+        bad_create_map.insert("max_revisions".into(), json!(5_000_000_000u64));
+        bad_create_map.insert("extra_field".into(), json!("secret-val"));
+        bad_create_map.insert(
+            "C:\\Users\\Alice\\.ssh\\id_rsa".into(),
+            json!("private-key"),
+        );
+        bad_create_map.insert("/etc/passwd".into(), json!(1));
+        bad_create_map.insert(fake_agent_token.clone(), json!(1));
+        bad_create_map.insert(fake_session_token.clone(), json!(1));
+        bad_create_map.insert(fake_bare_token.clone(), json!(1));
+        bad_create_map.insert("mfa_short".into(), json!(1));
+        bad_create_map.insert(overlong_ascii_key.clone(), json!(1));
+
+        let bad_create = e
+            .http(a, "", Some(Value::Object(bad_create_map)), 400)
+            .await;
+        assert_eq!(bad_create["error"], "invalid agent task request");
+        let bad_create_text = bad_create.to_string();
+        for leaked in [
+            "secret-goal-value-never-echoed",
+            "secret-workspace-mode",
+            "secret-val",
+            "Alice",
+            "id_rsa",
+            "private-key",
+            "/etc/passwd",
+            fake_agent_token.as_str(),
+            fake_session_token.as_str(),
+            fake_bare_token.as_str(),
+            "mfa_short",
+            overlong_ascii_key.as_str(),
+        ] {
+            assert!(
+                !bad_create_text.contains(leaked),
+                "400 response leaked raw input {leaked:?}: {bad_create_text}"
+            );
+        }
+        let items = bad_create["field_errors"].as_array().unwrap();
+        let has = |field: &str, code: &str| {
+            items
+                .iter()
+                .any(|item| item["field"] == field && item["code"] == code)
+        };
+        assert!(has("title", "invalid_type"), "{bad_create}");
+        assert!(has("cwd", "invalid_type"), "{bad_create}");
+        assert!(
+            has("acceptance_criteria[1]", "invalid_type"),
+            "{bad_create}"
+        );
+        assert!(has("out_of_scope", "invalid_type"), "{bad_create}");
+        assert!(has("target_agent", "duplicate_field"), "{bad_create}");
+        assert!(has("require_plan_review", "invalid_type"), "{bad_create}");
+        assert!(has("workspace_mode", "invalid_value"), "{bad_create}");
+        assert!(has("timeout_sec", "invalid_type"), "{bad_create}");
+        assert!(has("max_revisions", "invalid_type"), "{bad_create}");
+        assert!(has("extra_field", "unknown_field"), "{bad_create}");
+        let redacted_count = items
+            .iter()
+            .filter(|item| item["field"] == "<redacted>" && item["code"] == "unknown_field")
+            .count();
+        assert_eq!(redacted_count, 1, "{bad_create}");
+
+        // 3. Empty JSON object on reply reports missing action and lists allowed actions.
+        let empty_reply = e
+            .http(a, &format!("/{id}/reply"), Some(json!({})), 400)
+            .await;
+        assert_eq!(empty_reply["error"], "invalid agent task reply");
+        assert_eq!(empty_reply["field_errors"][0]["field"], "action");
+        assert_eq!(empty_reply["field_errors"][0]["code"], "missing_field");
+        let empty_reply_msg = empty_reply["field_errors"][0]["message"].as_str().unwrap();
+        assert!(empty_reply_msg.contains("request_revision"));
+        assert!(empty_reply_msg.contains("advise"));
+
+        // 4. Reply with unknown `body` field (exact issue #80 failure) names `body` and allowed fields.
+        let body_reply = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "answer", "body": "secret-reply-text"})),
+                400,
+            )
+            .await;
+        assert_eq!(body_reply["error"], "invalid agent task reply");
+        assert!(!body_reply.to_string().contains("secret-reply-text"));
+        assert_eq!(body_reply["field_errors"][0]["field"], "body");
+        assert_eq!(body_reply["field_errors"][0]["code"], "unknown_field");
+        let msg = body_reply["field_errors"][0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("action")
+                && msg.contains("message")
+                && msg.contains("failed_criteria")
+                && msg.contains("stance")
+        );
+
+        // 5. Reply with invalid action, wrong message/stance/selected_option_index/referenced_guardrails, and non-object body.
+        let bad_reply = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({
+                    "action": "secret-unknown-action",
+                    "message": 42,
+                    "failed_criteria": null,
+                    "selected_option_index": -1,
+                    "stance": "secret-stance",
+                    "referenced_guardrails": ["ok", 7]
+                })),
+                400,
+            )
+            .await;
+        assert!(!bad_reply.to_string().contains("secret-unknown-action"));
+        assert!(!bad_reply.to_string().contains("secret-stance"));
+        let r_items = bad_reply["field_errors"].as_array().unwrap();
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "action" && i["code"] == "invalid_value")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "message" && i["code"] == "invalid_type")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "failed_criteria" && i["code"] == "invalid_type")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "selected_option_index" && i["code"] == "invalid_type")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "stance" && i["code"] == "invalid_value")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "referenced_guardrails[1]" && i["code"] == "invalid_type")
+        );
+
+        let non_object = e
+            .http(a, "", Some(json!(["not", "an", "object"])), 400)
+            .await;
+        assert_eq!(non_object["field_errors"][0]["field"], "$");
+        assert_eq!(non_object["field_errors"][0]["code"], "invalid_type");
+
+        let non_object_reply = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!("not-an-object")),
+                400,
+            )
+            .await;
+        assert_eq!(non_object_reply["field_errors"][0]["field"], "$");
+        assert_eq!(non_object_reply["field_errors"][0]["code"], "invalid_type");
+
+        let bad_criteria_elem = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "request_revision", "failed_criteria": ["ok", 42]})),
+                400,
+            )
+            .await;
+        assert_eq!(
+            bad_criteria_elem["field_errors"][0]["field"],
+            "failed_criteria[1]"
+        );
+        assert_eq!(bad_criteria_elem["field_errors"][0]["code"], "invalid_type");
+
+        // 6. Field errors are bounded even with many unknown keys.
+        let mut many_unknown = Map::new();
+        for i in 0..30 {
+            many_unknown.insert(format!("extra_{i:02}"), json!(i));
+        }
+        let bounded = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(Value::Object(many_unknown)),
+                400,
+            )
+            .await;
+        assert_eq!(
+            bounded["field_errors"].as_array().unwrap().len(),
+            MAX_FIELD_ERRORS
+        );
+
+        // Audit records only keep generic error strings and never persist raw payload values or field_errors.
+        let audit_entries = e.env.state.audit().recent(None, 50);
+        let audit_dump = serde_json::to_string(&audit_entries).unwrap();
+        assert!(audit_dump.contains("invalid agent task request"));
+        assert!(audit_dump.contains("invalid agent task reply"));
+        for leaked in [
+            "secret-goal-value-never-echoed",
+            "secret-reply-text",
+            "secret-unknown-action",
+            "secret-stance",
+            "field_errors",
+            fake_agent_token.as_str(),
+        ] {
+            assert!(
+                !audit_dump.contains(leaked),
+                "audit log leaked {leaked:?}: {audit_dump}"
+            );
+        }
+
+        // 7. Tokens without agent_tasks scope or assistant_only tokens get 403 without schema field_errors.
+        let access = e.env.state.access().unwrap().clone();
+        let no_collab = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "No collab".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let denied_create = e.http(&no_collab.secret, "", Some(json!({})), 403).await;
+        assert_eq!(denied_create["error"], "token_agent_tasks_scope_disabled");
+        assert!(denied_create.get("field_errors").is_none());
+        let denied_reply = e
+            .http(
+                &no_collab.secret,
+                &format!("/{id}/reply"),
+                Some(json!({})),
+                403,
+            )
+            .await;
+        assert_eq!(denied_reply["error"], "token_agent_tasks_scope_disabled");
+        assert!(denied_reply.get("field_errors").is_none());
+
+        let assistant_only = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let denied_assistant = e
+            .http(&assistant_only.secret, "", Some(json!({})), 403)
+            .await;
+        assert!(denied_assistant.get("field_errors").is_none());
+    }
+
+    #[test]
+    fn agent_task_validation_schema_stays_in_sync_with_request_types() {
+        use crate::core::agent_tasks::model::{AdviceStance, AgentTaskReplyAction, WorkspaceMode};
+
+        // Compile-time guard: adding a field to either request struct will fail this test
+        // until the field list and diagnostics in api.rs are updated to match.
+        let _guard_submit = |req: AgentTaskSubmitRequest| {
+            let AgentTaskSubmitRequest {
+                target_worker: _,
+                title: _,
+                goal: _,
+                root: _,
+                cwd: _,
+                acceptance_criteria: _,
+                out_of_scope: _,
+                scope_paths: _,
+                context_refs: _,
+                instructions: _,
+                require_plan_review: _,
+                workspace_mode: _,
+                space: _,
+                parent_task_id: _,
+                depends_on: _,
+                timeout_sec: _,
+                max_revisions: _,
+                idempotency_key: _,
+            } = req;
+        };
+        let _guard_reply = |req: AgentTaskReplyRequest| {
+            let AgentTaskReplyRequest {
+                action: _,
+                message: _,
+                failed_criteria: _,
+                selected_option_index: _,
+                stance: _,
+                referenced_guardrails: _,
+                suggested_options: _,
+                expected_review_seq: _,
+            } = req;
+        };
+        for mode in [
+            WorkspaceMode::Inplace,
+            WorkspaceMode::ManagedWorktree,
+            WorkspaceMode::ExternalWorktree,
+        ] {
+            let label = match mode {
+                WorkspaceMode::Inplace => "inplace",
+                WorkspaceMode::ManagedWorktree => "managed_worktree",
+                WorkspaceMode::ExternalWorktree => "external_worktree",
+            };
+            assert!(WORKSPACE_MODE_VALUES.split(", ").any(|v| v == label));
+        }
+        for stance in [
+            AdviceStance::Support,
+            AdviceStance::Caution,
+            AdviceStance::Concern,
+        ] {
+            let label = match stance {
+                AdviceStance::Support => "support",
+                AdviceStance::Caution => "caution",
+                AdviceStance::Concern => "concern",
+            };
+            assert!(ADVICE_STANCE_VALUES.split(", ").any(|v| v == label));
+        }
+        for action in [
+            AgentTaskReplyAction::Requeue,
+            AgentTaskReplyAction::Comment,
+            AgentTaskReplyAction::Advise,
+            AgentTaskReplyAction::EvaluateAdvice,
+            AgentTaskReplyAction::Answer,
+            AgentTaskReplyAction::ApprovePlan,
+            AgentTaskReplyAction::RejectPlan,
+            AgentTaskReplyAction::Accept,
+            AgentTaskReplyAction::RequestRevision,
+        ] {
+            match action {
+                AgentTaskReplyAction::EvaluateAdvice => {
+                    // Desktop/remote human-only; intentionally excluded from cloud REPLY_ACTION_VALUES.
+                    assert!(
+                        !REPLY_ACTION_VALUES
+                            .split(", ")
+                            .any(|v| v == "evaluate_advice")
+                    );
+                }
+                other => {
+                    let label = match other {
+                        AgentTaskReplyAction::Requeue => "requeue",
+                        AgentTaskReplyAction::Comment => "comment",
+                        AgentTaskReplyAction::Advise => "advise",
+                        AgentTaskReplyAction::EvaluateAdvice => unreachable!(),
+                        AgentTaskReplyAction::Answer => "answer",
+                        AgentTaskReplyAction::ApprovePlan => "approve_plan",
+                        AgentTaskReplyAction::RejectPlan => "reject_plan",
+                        AgentTaskReplyAction::Accept => "accept",
+                        AgentTaskReplyAction::RequestRevision => "request_revision",
+                    };
+                    assert!(REPLY_ACTION_VALUES.split(", ").any(|v| v == label));
+                }
+            }
+        }
+        // Exhaustive known-field count check (18 submit fields + 1 target_agent alias = 19; 8 reply fields).
+        assert_eq!(AGENT_TASK_SUBMIT_KNOWN_FIELDS.len(), 19);
+        assert_eq!(AGENT_TASK_REPLY_KNOWN_FIELDS.len(), 8);
+        let unknown_diag =
+            diagnose_agent_task_reply_error(&json!({"action": "comment", "bogus": 1}));
+        let allowed_msg = &unknown_diag[0].message;
+        for field in AGENT_TASK_REPLY_KNOWN_FIELDS {
+            assert!(
+                allowed_msg.contains(field),
+                "reply unknown_field hint missing {field}: {allowed_msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_exec_job_view_checks_auth_before_terminal_fast_return() {
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let exec = Arc::new(ExecRuntime::new(&e.env.dir, true, access.clone()));
+        let token_id = e.a.token.id.clone();
+        let secret = e.a.secret.clone();
+        access
+            .revoke_agent_token_and_reconcile(&token_id, || {})
+            .unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/agent/v1/exec")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _) = req.into_parts();
+        let (_, rx) = tokio::sync::watch::channel(0u64);
+        let terminal_view = crate::core::exec_runtime::ExecJobView {
+            job_id: "job_revoked".into(),
+            status: ExecJobStatus::Denied,
+            sandboxed: true,
+            tier: crate::core::exec_policy::RiskTier::Session,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            duration_ms: None,
+            error: Some("token disabled".into()),
+            sandbox_hint: None,
+            retry_after_ms: None,
+            poll_url: None,
+            next_action: None,
+            approval: None,
+        };
+        let agent_state = e.env.state.as_agent();
+        let res = wait_exec_job_view(
+            &agent_state,
+            &parts,
+            &exec,
+            &token_id,
+            "job_revoked",
+            terminal_view,
+            rx,
+            None,
+            20_000,
+        )
+        .await;
+        match res {
+            Err(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
+            Ok(view) => panic!("expected 401 when token revoked before wait, got {view:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn v080_audit_01_assistant_only_and_dispatch_only_invariants_enforced() {
+        use crate::core::agent_tokens::{
+            AgentTaskRole, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+
+        // AssistantOnly with write=true or exec=true must be rejected on create.
+        for (write, exec) in [(true, false), (false, true), (true, true)] {
+            let err = access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "bad-assistant".into(),
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write,
+                            exec,
+                            agent_tasks: true,
+                        },
+                        agent_task_role: AgentTaskRole::AssistantOnly,
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap_err();
+            assert!(!err.is_empty());
+        }
+
+        // DispatchOnly with require_task_approval=false must be rejected on create.
+        assert!(
+            access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "bad-dispatch".into(),
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write: true,
+                            exec: false,
+                            agent_tasks: true,
+                        },
+                        agent_task_role: AgentTaskRole::DispatchOnly,
+                        require_task_approval: false,
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .is_err()
+        );
+
+        // Valid AssistantOnly cannot be updated to enable write or exec.
+        let ok_assistant = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "good-assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            access
+                .update_agent_token_and_reconcile(
+                    &ok_assistant.token.id,
+                    AgentTokenUpdate {
+                        note: "good-assistant".into(),
+                        enabled: true,
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write: true,
+                            exec: false,
+                            agent_tasks: true,
+                        },
+                        agent_task_role: AgentTaskRole::AssistantOnly,
+                        ..Default::default()
+                    },
+                    false,
+                    || {},
+                )
+                .is_err()
+        );
+
+        // Valid FullCollab cannot be updated to DispatchOnly with require_task_approval=false.
+        assert!(
+            access
+                .update_agent_token_and_reconcile(
+                    &e.a.token.id,
+                    AgentTokenUpdate {
+                        note: "downgraded".into(),
+                        enabled: true,
+                        scopes: e.a.token.scopes,
+                        agent_task_role: AgentTaskRole::DispatchOnly,
+                        require_task_approval: false,
+                        ..Default::default()
+                    },
+                    false,
+                    || {},
+                )
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn v080_audit_02_assistant_comment_forbidden_and_comment_never_extends_timeout() {
+        use crate::core::agent_tokens::{AgentTaskRole, AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let rt = e.env.state.agent_tasks().unwrap();
+
+        let assistant = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Audit Assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+
+        let created = e
+            .http(
+                &e.a.secret,
+                "",
+                Some(p2_target_request("audit-02", "codex")),
+                202,
+            )
+            .await;
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+        if created["status"] == "awaiting_approval" {
+            rt.decide_approval(&task_id, true, "desktop", None).unwrap();
+        }
+
+        // 1. AssistantOnly calling comment must be rejected with 403.
+        e.http(
+            &assistant.secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "comment", "message": "try steer"})),
+            403,
+        )
+        .await;
+
+        // 2. Owner/Muse comment while Queued must NOT advance updated_at (queued unclaimed timer).
+        let queued_before = rt.get_task_detail(&task_id).unwrap().updated_at;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        e.http(
+            &e.a.secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "comment", "message": "queued ping"})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            rt.get_task_detail(&task_id).unwrap().updated_at,
+            queued_before
+        );
+
+        // 3. Owner/Muse comment while Running must NOT extend execution timeout (updated_at unchanged).
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &task_id, "worker_kind": "codex", "worker_id": "w-audit02"}),
+            true,
+        )
+        .await;
+        let running_before = rt.get_task_detail(&task_id).unwrap().updated_at;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        e.http(
+            &e.a.secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "comment", "message": "keepalive attempt"})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            rt.get_task_detail(&task_id).unwrap().updated_at,
+            running_before
+        );
+    }
+
+    #[tokio::test]
+    async fn v080_audit_03_token_downgrade_blocks_inflight_auto_accept_and_subtask_inherits_lock() {
+        use crate::core::agent_tasks::{
+            ResultSubmitInput, SpacePolicy, WorkspaceMode,
+            model::{AcceptanceMode, AgentTaskStatus},
+        };
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTaskRole, AgentTokenUpdate};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let rt = e.env.state.agent_tasks().unwrap();
+
+        let sp = rt.create_space("AutoCleanSpace".into(), None).unwrap();
+        rt.update_space_with_policy(
+            &sp.space_id,
+            None,
+            None,
+            Some(SpacePolicy {
+                acceptance_mode: Some(AcceptanceMode::AutoWhenClean),
+                workspace_mode: Some(WorkspaceMode::Inplace),
+                inbox_mode: Some(AgentTaskInboxMode::NotifyDirect),
+                ..Default::default()
+            }),
+            true,
+        )
+        .unwrap();
+
+        let mut req = p2_target_request("audit-03-parent", "codex");
+        req["space"] = json!(sp.space_id);
+        req["workspace_mode"] = json!("inplace");
+        req["require_plan_review"] = json!(false);
+        let created = e.http(&e.a.secret, "", Some(req), 202).await;
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+        if created["status"] == "awaiting_approval" {
+            rt.decide_approval(&task_id, true, "desktop", None).unwrap();
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &task_id, "worker_kind": "codex", "worker_id": "w-audit03"}),
+            true,
+        )
+        .await;
+
+        // Downgrade token while task is in flight: live check + retroactive tightening must block AutoWhenClean.
+        access
+            .update_agent_token_and_reconcile(
+                &e.a.token.id,
+                AgentTokenUpdate {
+                    note: e.a.token.note.clone(),
+                    enabled: true,
+                    scopes: e.a.token.scopes,
+                    agent_task_inbox_mode: e.a.token.agent_task_inbox_mode,
+                    agent_task_role: AgentTaskRole::DispatchOnly,
+                    require_task_approval: true,
+                    roots: e.a.token.roots.clone().map(|v| v.into_iter().collect()),
+                },
+                false,
+                || {
+                    assert_eq!(
+                        rt.enforce_token_human_confirmation(&e.a.token.id).unwrap(),
+                        1
+                    );
+                },
+            )
+            .unwrap();
+
+        let submitted = rt
+            .submit_result(
+                &task_id,
+                "w-audit03",
+                ResultSubmitInput {
+                    summary: "clean work".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(submitted.status, AgentTaskStatus::AwaitingReview);
+
+        // Subtask under a parent with require_human_confirmation=true must inherit the lock even if token is later upgraded.
+        access
+            .update_agent_token_and_reconcile(
+                &e.a.token.id,
+                AgentTokenUpdate {
+                    note: e.a.token.note.clone(),
+                    enabled: true,
+                    scopes: e.a.token.scopes,
+                    agent_task_inbox_mode: e.a.token.agent_task_inbox_mode,
+                    agent_task_role: AgentTaskRole::FullCollab,
+                    require_task_approval: false,
+                    roots: e.a.token.roots.clone().map(|v| v.into_iter().collect()),
+                },
+                false,
+                || {},
+            )
+            .unwrap();
+        let mut child_req = p2_target_request("audit-03-child", "codex");
+        child_req["space"] = json!(sp.space_id);
+        child_req["parent_task_id"] = json!(task_id);
+        child_req["workspace_mode"] = json!("inplace");
+        child_req["require_plan_review"] = json!(false);
+        let child = e.http(&e.a.secret, "", Some(child_req), 202).await;
+        let child_id = child["task_id"].as_str().unwrap().to_owned();
+        if child["status"] == "awaiting_approval" {
+            rt.decide_approval(&child_id, true, "desktop", None)
+                .unwrap();
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &child_id, "worker_kind": "codex", "worker_id": "w-audit03-child"}),
+            true,
+        )
+        .await;
+        let child_submitted = rt
+            .submit_result(
+                &child_id,
+                "w-audit03-child",
+                ResultSubmitInput {
+                    summary: "clean child work".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(child_submitted.status, AgentTaskStatus::AwaitingReview);
     }
 }

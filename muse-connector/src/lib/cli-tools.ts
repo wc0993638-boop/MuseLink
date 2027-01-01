@@ -46,6 +46,9 @@ const CLI_TOOL_META_MAP: Record<LocalCliTool, CliToolMeta> = {
 
 const EXTERNAL_WORKER_META_MAP: Record<Exclude<TargetWorker, LocalCliTool>, TargetWorkerMeta> = {
   cursor: { worker: "cursor", label: "Cursor", brand: "cursor", managed: false },
+  workbuddy: { worker: "workbuddy", label: "WorkBuddy", brand: "workbuddy", managed: false },
+  codebuddy: { worker: "codebuddy", label: "CodeBuddy", brand: "codebuddy", managed: false },
+  dsh: { worker: "dsh", label: "DeepSeek Harness", brand: "deepseek", managed: false },
   omp: { worker: "omp", label: "omp", brand: "omp", managed: false },
   opencode: { worker: "opencode", label: "OpenCode", brand: "opencode", managed: false },
   windsurf: { worker: "windsurf", label: "Windsurf", brand: "mcp", managed: false },

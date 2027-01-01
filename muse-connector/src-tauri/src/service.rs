@@ -4,8 +4,9 @@ use crate::core::{
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
     agent_tasks::{
         AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskStatusView, AgentTasksSnapshot,
-        PurgeArchivedOutcome, QueuedAutoDispatchCandidate, TaskAuditSink, TaskDeleteOutcome,
-        TaskDetailView, TaskSpace, WorkspaceMode,
+        BatchAcceptOutcome, PurgeArchivedOutcome, QueuedAutoDispatchCandidate,
+        SpaceGovernanceInput, SpacePolicy, TaskAuditSink, TaskDeleteOutcome, TaskDetailView,
+        TaskSpace, WorkspaceMode,
     },
     agent_tokens::{
         AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
@@ -20,6 +21,10 @@ use crate::core::{
         protected_cli_write_paths_with_detected, validate_custom_cli_path,
     },
     config::BridgeConfig,
+    enqueue_hooks::{
+        self, EnqueueHookPayload, EnqueueHookRunView, EnqueueHooksConfig, EnqueueHooksRuntime,
+        EnqueueHooksSnapshot, HookRun, QueuedHookCandidate,
+    },
     exec_runtime::{
         ApprovalActor, ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime,
         RecentExecView, RevokeTimedOutcome, SessionGrantView, TimedGrantTier, TimedGrantView,
@@ -28,6 +33,9 @@ use crate::core::{
     mcp_server::{self, DEFAULT_MCP_PORT, DEV_MCP_PORT, LocalMcpState},
     remote_approval::{
         IssuedPairingCode, RemoteApprovalMode, RemoteApprovalRuntime, RemoteApprovalSnapshot,
+    },
+    scheduled_grants::{
+        ScheduledGrantDraft, ScheduledGrantRuntime, ScheduledGrantView, ScheduledGrantsSnapshot,
     },
     search::{SearchRequest, SearchResponse},
     token,
@@ -53,7 +61,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 
-fn supervisor_interval(failures: u32) -> Duration {
+fn supervisor_interval_with_base(base_sec: u64, failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::from_secs(base_sec.clamp(15, 120));
+    }
     Duration::from_secs(15 << failures.saturating_sub(1).min(3))
 }
 
@@ -159,6 +170,7 @@ pub struct LocalMcpConfigView {
 }
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
+    pub enqueue_hooks: EnqueueHooksSnapshot,
     pub run_id: String,
     pub revision: u64,
     pub server_now_ms: i64,
@@ -186,6 +198,7 @@ pub struct Snapshot {
     pub pending_connection_switch: Option<ConnectionSwitchView>,
     pub exec_sessions: Vec<SessionGrantView>,
     pub timed_grants: Vec<TimedGrantView>,
+    pub scheduled_grants: ScheduledGrantsSnapshot,
     pub recent_execs: Vec<RecentExecView>,
     pub agent_tasks: AgentTasksSnapshot,
     pub cli_runner: CliRunnerSnapshot,
@@ -253,12 +266,16 @@ pub(crate) fn grant_changed_msg() -> String {
 }
 
 pub struct ServiceController {
+    enqueue_hooks: Arc<EnqueueHooksRuntime>,
+    hook_settings_lock: tokio::sync::Mutex<()>,
+    health_poll_changed: Arc<tokio::sync::Notify>,
     pub profile: RuntimeProfile,
     pub api: ApiState,
     pub(crate) history: crate::log_history::History,
     pub logs: Arc<Audit>,
     access: Arc<AccessRuntime>,
     exec: Arc<ExecRuntime>,
+    schedules: std::sync::OnceLock<Arc<ScheduledGrantRuntime>>,
     agent_tasks: Arc<AgentTaskRuntime>,
     cli_runner: Arc<CliRunner>,
     local_mcp: LocalMcpState,
@@ -307,6 +324,10 @@ impl ServiceController {
             Err(error) => (DesktopState::default(), Some(error), false),
         };
         crate::profile::set_current_language(desktop.language);
+        match enqueue_hooks::validate_config(desktop.enqueue_hooks.clone()) {
+            Ok(config) => desktop.enqueue_hooks = config,
+            Err(_) => desktop.enqueue_hooks.enabled = false,
+        }
         let initialization = profile.initialize_development().err();
         let loaded = BridgeConfig::load_from(&profile.config_path()).and_then(|mut config| {
             profile
@@ -441,6 +462,7 @@ impl ServiceController {
             desktop.agent_task_inbox_mode,
             access.clone(),
         );
+        agent_tasks.set_exposed_custom_mcp_workers(desktop.exposed_custom_mcp_workers.clone());
         agent_tasks.set_audit_sink(Arc::new(ApiAuditSink(api.clone())));
         api.attach_agent_tasks(agent_tasks.clone());
         let local_mcp = LocalMcpState::open(&profile.home, agent_tasks.clone());
@@ -492,6 +514,7 @@ impl ServiceController {
         }
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
         access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
+        access.apply_hook_write_protection(desktop.enqueue_hooks.protected_paths());
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -561,12 +584,16 @@ impl ServiceController {
             local_logs.runtime_event(RuntimeLogCategory::Internal, "warning", summary);
         }));
         let controller = Arc::new(Self {
+            enqueue_hooks: Default::default(),
+            hook_settings_lock: Default::default(),
+            health_poll_changed: Default::default(),
             profile,
             api,
             history: Default::default(),
             logs,
             access,
             exec,
+            schedules: Default::default(),
             agent_tasks,
             cli_runner,
             local_mcp,
@@ -608,6 +635,35 @@ impl ServiceController {
             auto_dispatch_running: AtomicBool::new(false),
             auto_dispatch_dirty: AtomicBool::new(false),
         });
+        let weak = Arc::downgrade(&controller);
+        let schedules = ScheduledGrantRuntime::open(
+            &controller.profile.home,
+            controller.desktop_state().scheduled_grants_min_revision,
+            controller.exec.clone(),
+            Box::new(move |revision| {
+                let Some(ctrl) = weak.upgrade() else {
+                    return false;
+                };
+                let saved = ctrl
+                    .update_desktop(|state| {
+                        if state.scheduled_grants_min_revision >= revision {
+                            return Ok(false);
+                        }
+                        state.scheduled_grants_min_revision = revision;
+                        Ok(true)
+                    })
+                    .is_ok();
+                if !saved {
+                    ctrl.logs
+                        .runtime_entry("warning", "schedule_anchor_write_failed");
+                }
+                saved
+            }),
+        );
+        if let Some(alert) = &schedules.snapshot().tampered_alert {
+            controller.logs.runtime_entry("warning", alert);
+        }
+        let _ = controller.schedules.set(schedules);
         controller
             .api
             .attach_device_names(Arc::downgrade(&controller));
@@ -627,6 +683,7 @@ impl ServiceController {
             controller.agent_tasks.set_on_change(Arc::new(move || {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
+                    ctrl.dispatch_queued_hooks();
                     ctrl.reconcile_terminal_cli_runs();
                     ctrl.trigger_auto_cli_dispatch_coalesced();
                 }
@@ -653,14 +710,50 @@ impl ServiceController {
         {
             let weak_check = Arc::downgrade(&controller);
             controller.cli_runner.set_post_exit_check(Arc::new(
-                move |task_id, tool, output_tail| {
+                move |task_id, run_id, tool, output_tail| {
                     let ctrl = weak_check.upgrade()?;
-                    if ctrl.agent_tasks.is_task_still_queued(task_id) {
+                    if ctrl
+                        .agent_tasks
+                        .is_task_still_queued_for_run(task_id, run_id)
+                    {
                         Some(diagnose_unclaimed_zero_exit(tool, output_tail))
-                    } else if ctrl.agent_tasks.is_task_claimed_without_submission(task_id) {
+                    } else if ctrl
+                        .agent_tasks
+                        .is_task_claimed_without_submission_for_run(task_id, run_id)
+                    {
                         diagnose_claimed_stalled_zero_exit(tool, output_tail)
                     } else {
                         None
+                    }
+                },
+            ));
+        }
+        {
+            let weak_abnormal = Arc::downgrade(&controller);
+            controller.cli_runner.set_on_abnormal_exit(Arc::new(
+                move |task_id, tool, run_seq, exit_code, err_msg| {
+                    let Some(ctrl) = weak_abnormal.upgrade() else {
+                        return;
+                    };
+                    let detail = match (exit_code, err_msg) {
+                        (Some(code), Some(err)) => {
+                            format!("{} exited abnormally (code {code}): {err}", tool.label())
+                        }
+                        (Some(code), None) => {
+                            format!("{} exited abnormally (code {code})", tool.label())
+                        }
+                        (None, Some(err)) => format!("{} exited abnormally: {err}", tool.label()),
+                        (None, None) => format!("{} exited abnormally", tool.label()),
+                    };
+                    if let Ok(Some(_)) = ctrl.agent_tasks.release_on_cli_abnormal_exit(
+                        task_id,
+                        &detail,
+                        Some(run_seq),
+                    ) {
+                        ctrl.status.send_modify(|_| {});
+                    } else {
+                        ctrl.agent_tasks
+                            .clear_managed_cli_session(task_id, Some(run_seq));
                     }
                 },
             ));
@@ -714,6 +807,39 @@ impl ServiceController {
                 }));
         }
         controller
+    }
+    pub(crate) fn schedules(&self) -> &ScheduledGrantRuntime {
+        self.schedules.get().expect("schedules initialized")
+    }
+    pub(crate) async fn upsert_scheduled_grant(
+        &self,
+        input: ScheduledGrantDraft,
+    ) -> Result<ScheduledGrantView, String> {
+        self.schedules().upsert(input).await
+    }
+    pub(crate) async fn set_scheduled_grant_status(
+        &self,
+        rule_id: String,
+        enabled: bool,
+    ) -> Result<ScheduledGrantView, String> {
+        self.schedules().status(rule_id, enabled).await
+    }
+    pub(crate) async fn skip_next_scheduled_grant(
+        &self,
+        rule_id: String,
+        expected_start_at_ms: Option<i64>,
+    ) -> Result<ScheduledGrantView, String> {
+        self.schedules()
+            .skip_next(rule_id, expected_start_at_ms)
+            .await
+    }
+    pub(crate) async fn delete_scheduled_grant(&self, rule_id: String) -> Result<bool, String> {
+        self.schedules().delete(rule_id).await
+    }
+    pub(crate) async fn reset_tampered_scheduled_grants(
+        &self,
+    ) -> Result<ScheduledGrantsSnapshot, String> {
+        self.schedules().reset().await
     }
     pub fn snapshot(&self) -> Snapshot {
         // Gather slow/external diagnostics (SCM, disk stats, PATH tool checks)
@@ -859,6 +985,7 @@ impl ServiceController {
                 }));
 
         Snapshot {
+            enqueue_hooks: self.enqueue_hooks.snapshot(desktop.enqueue_hooks.clone()),
             revision,
             server_now_ms: views.server_now_ms,
             run_id: self.exec.run_id.clone(),
@@ -887,6 +1014,7 @@ impl ServiceController {
             pending_connection_switch,
             exec_sessions: views.sessions,
             timed_grants: views.timed_grants,
+            scheduled_grants: self.schedules().snapshot(),
             recent_execs: views.recent_execs,
             agent_tasks: self.agent_tasks.snapshot(),
             cli_runner: CliRunnerSnapshot {
@@ -983,6 +1111,7 @@ impl ServiceController {
             return Err(error);
         }
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
@@ -1021,11 +1150,14 @@ impl ServiceController {
             let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
                 Arc::new(std::sync::Mutex::new(None));
             let revoke_err_cb = revoke_err.clone();
+            let requires_human_confirm = update.require_task_approval
+                || !update.agent_task_role.allows_decisions();
             let view = access.update_agent_token_and_reconcile(
                 &token_id,
                 update,
                 global_exec,
                 move || {
+                    uploads_api.reconcile_uploads();
                     let result = if !enabled {
                         exec.abort_token(
                             &tid,
@@ -1042,6 +1174,8 @@ impl ServiceController {
                             agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled")
                         } else if !allows_agent_tasks {
                             agent_tasks.revoke_token_tasks(&tid, "agent_tasks scope disabled")
+                        } else if requires_human_confirm {
+                            agent_tasks.enforce_token_human_confirmation(&tid)
                         } else {
                             Ok(0)
                         };
@@ -1111,6 +1245,7 @@ impl ServiceController {
             return Err(error);
         }
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let api = self.api.clone();
@@ -1130,6 +1265,7 @@ impl ServiceController {
                     logs.protect_secret(secret);
                 },
                 move |new_rotation_epoch| {
+                    uploads_api.raw_uploads().abort_token(&tid);
                     exec.abort_token(
                         &tid,
                         &msg(
@@ -1191,6 +1327,7 @@ impl ServiceController {
     pub async fn revoke_agent_token(&self, id: &str) -> Result<(), String> {
         let _update = self.access_update.lock().await;
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
@@ -1202,6 +1339,7 @@ impl ServiceController {
             let revoke_err_cb = revoke_err.clone();
             let agent_tasks_cb = agent_tasks.clone();
             let removed = access.revoke_agent_token_and_reconcile(&token_id, move || {
+                uploads_api.raw_uploads().abort_token(&tid);
                 exec.abort_token(
                     &tid,
                     &msg(
@@ -1290,6 +1428,7 @@ impl ServiceController {
     pub async fn revoke_all_agent_tokens(&self) -> Result<(), String> {
         let _update = self.access_update.lock().await;
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
@@ -1298,6 +1437,7 @@ impl ServiceController {
                 Arc::new(std::sync::Mutex::new(None));
             let revoke_err_cb = revoke_err.clone();
             access.revoke_all_agent_tokens_and_reconcile(move || {
+                uploads_api.raw_uploads().abort_all();
                 exec.abort_all(&msg(
                     "Muse 专用令牌已全部撤销",
                     "All Muse tokens were revoked",
@@ -1389,6 +1529,7 @@ impl ServiceController {
                     scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 })
                 .await?;
             Ok(())
@@ -1652,9 +1793,13 @@ impl ServiceController {
         let next_disks = policy.disks.clone();
 
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         tokio::task::spawn_blocking(move || {
-            access.save_and_reconcile(policy, legacy_read_only, || exec.reconcile_access())
+            access.save_and_reconcile(policy, legacy_read_only, || {
+                uploads_api.reconcile_uploads();
+                exec.reconcile_access();
+            })
         })
         .await
         .map_err(|_| {
@@ -2221,6 +2366,13 @@ impl ServiceController {
             effective_https_port: observation.effective_https_port,
             relocated_from: observation.relocated_from,
         };
+        self.schedules().connection(
+            next.enabled
+                && api_up
+                && matches!(next.health, Health::Up | Health::Degraded)
+                && !self.maintenance.load(Ordering::Acquire)
+                && !self.exiting.load(Ordering::Acquire),
+        );
         let mut log_note = None;
         let mut sync_warn = None;
         self.status.send_modify(|previous| {
@@ -2286,6 +2438,78 @@ impl ServiceController {
                 .runtime_event(RuntimeLogCategory::Tunnel, "warning", &warning);
         }
     }
+    pub fn set_health_poll_interval(&self, interval_sec: Option<u64>) -> Result<u64, String> {
+        if interval_sec
+            .is_some_and(|sec| !crate::profile::ALLOWED_HEALTH_POLL_INTERVALS.contains(&sec))
+        {
+            return Err(msg(
+                "请选择 15、30、60 或 120 秒。",
+                "Choose 15, 30, 60 or 120 seconds.",
+                "15、30、60、120 秒のいずれかを選択してください。",
+                "15초, 30초, 60초 또는 120초를 선택하세요.",
+            ));
+        }
+        let effective = interval_sec.unwrap_or(crate::profile::DEFAULT_HEALTH_POLL_INTERVAL_SEC);
+        if self.update_desktop(|state| {
+            let changed = state.health_poll_interval_sec != interval_sec;
+            state.health_poll_interval_sec = interval_sec;
+            Ok(changed)
+        })? {
+            self.health_poll_changed.notify_one();
+            self.logs.runtime_entry(
+                "info",
+                &msgf(
+                    "稳态健康检查间隔已设为 {} 秒",
+                    "Steady health checks now run every {} seconds",
+                    "通常時のヘルスチェック間隔を {} 秒に設定しました",
+                    "정상 상태 점검 간격을 {}초로 설정했습니다",
+                    &[&effective],
+                ),
+            );
+        }
+        Ok(effective)
+    }
+
+    pub fn set_custom_mcp_worker_exposed(
+        &self,
+        slug: String,
+        exposed: bool,
+    ) -> Result<Vec<String>, String> {
+        use crate::core::agent_tasks::runtime::{
+            MAX_EXPOSED_CUSTOM_MCP_WORKERS, normalize_custom_mcp_slug,
+        };
+        let slug = normalize_custom_mcp_slug(&slug).ok_or_else(|| {
+            msg(
+                "客户端标识无效或已被保留",
+                "Invalid or reserved client identifier",
+                "クライアント識別子が無効または予約済みです",
+                "유효하지 않거나 예약된 클라이언트 ID입니다",
+            )
+        })?;
+        let mut result = Vec::new();
+        if self.update_desktop(|state| {
+            let set = &mut state.exposed_custom_mcp_workers;
+            let changed = if exposed {
+                if !set.contains(&slug) && set.len() >= MAX_EXPOSED_CUSTOM_MCP_WORKERS {
+                    return Err(msg(
+                        "最多可公开 16 个自定义客户端",
+                        "You can share up to 16 custom clients",
+                        "公開できるカスタムクライアントは最大 16 件です",
+                        "사용자 지정 클라이언트는 최대 16개까지 공개할 수 있습니다",
+                    ));
+                }
+                set.insert(slug)
+            } else {
+                set.remove(&slug)
+            };
+            result = set.iter().cloned().collect();
+            Ok(changed)
+        })? {
+            self.status.send_modify(|_| {});
+        }
+        Ok(result)
+    }
+
     pub fn spawn_supervisor(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
@@ -2299,10 +2523,20 @@ impl ServiceController {
                 if controller.exiting.load(Ordering::Relaxed) {
                     break;
                 }
+                controller.api.gc_uploads().await;
                 controller.supervise().await;
                 let retry = controller.runtime.lock().await.retries;
+                let base = controller
+                    .desktop
+                    .read()
+                    .unwrap()
+                    .effective_health_poll_interval_sec();
+                let changed = controller.health_poll_changed.clone();
                 drop(controller);
-                tokio::time::sleep(supervisor_interval(retry)).await;
+                tokio::select! {
+                    _=tokio::time::sleep(supervisor_interval_with_base(base,retry))=>{},
+                    _=changed.notified()=>{},
+                }
             }
         });
     }
@@ -2618,6 +2852,7 @@ impl ServiceController {
             runtime.actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let (tx, rx) = watch::channel(false);
             let api = self.api.clone();
+            api.raw_uploads().resume();
             runtime.api_task = Some(tokio::spawn(async move {
                 api::serve_listener(api, listener, rx).await
             }));
@@ -2749,6 +2984,8 @@ impl ServiceController {
         }
     }
     async fn stop_api(&self, runtime: &mut Runtime) {
+        self.api.pause_uploads().await;
+        self.schedules().connection(false);
         if let Some(tx) = runtime.shutdown.take() {
             let _ = tx.send(true);
         }
@@ -2763,6 +3000,8 @@ impl ServiceController {
         }
     }
     async fn stop_locked(&self, runtime: &mut Runtime) -> Result<(), String> {
+        self.api.pause_uploads().await;
+        self.schedules().connection(false);
         self.access.cancel_search();
         self.exec.abort_all(&msg(
             "连接已暂停",
@@ -2825,6 +3064,13 @@ impl ServiceController {
             return Ok(false);
         }
         self.persist_desktop(&next)?;
+        // Publish the allowlist in the same serialized order as successful saves.
+        if self.desktop.read().unwrap().exposed_custom_mcp_workers
+            != next.exposed_custom_mcp_workers
+        {
+            self.agent_tasks
+                .set_exposed_custom_mcp_workers(next.exposed_custom_mcp_workers.clone());
+        }
         *self.desktop.write().unwrap() = next;
         Ok(true)
     }
@@ -2853,6 +3099,7 @@ impl ServiceController {
             self.start_locked(&mut runtime).await?;
         } else {
             // 即便磁盘失败也先停止服务，界面明确提示暂停偏好未保存。
+            self.schedules().connection(false);
             let save = {
                 let _writer = self.desktop_save_lock.lock().unwrap();
                 let mut next = self.desktop_state();
@@ -3397,11 +3644,216 @@ impl ServiceController {
         self.status.send_modify(|_| {});
     }
 
+    fn hook_config(&self) -> Option<(EnqueueHooksConfig, watch::Receiver<bool>)> {
+        let desktop = self.desktop.read().unwrap();
+        if !desktop.agent_tasks_enabled || !desktop.enqueue_hooks.enabled {
+            return None;
+        }
+        // Subscribe before checking the lifecycle flags so shutdown cannot miss this run.
+        let stop = self.enqueue_hooks.subscribe();
+        if self.maintenance.load(Ordering::Acquire) || self.exiting.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((desktop.enqueue_hooks.clone(), stop))
+    }
+
+    fn persist_enqueue_hooks(&self, config: EnqueueHooksConfig) -> Result<(), String> {
+        let _writer = self.desktop_save_lock.lock().unwrap();
+        let mut next = self.desktop_state();
+        let previous = &next.enqueue_hooks;
+        let config = if !config.enabled && previous.rules == config.rules {
+            // The emergency off switch still works if a configured program disappeared.
+            config
+        } else {
+            let validated = enqueue_hooks::validate_config(config)?;
+            for rule in &validated.rules {
+                if let enqueue_hooks::EnqueueHookAction::LocalCommand { program, args } =
+                    &rule.action
+                    && enqueue_hooks::referenced_paths(program, args)
+                        .iter()
+                        .any(|p| self.access.is_inside_writable_root(p))
+                {
+                    return Err(msg(
+                        "入队通知程序及引用的本地脚本不能位于已授权的可写目录内，请将其放在可写工作区之外。",
+                        "The enqueue hook program and any referenced local script cannot reside inside an authorized writable folder; place them outside writable workspaces.",
+                        "キュー通知プログラムおよび参照されるローカルスクリプトは書き込み許可フォルダー内に配置できません。書き込み可能な作業領域外に置いてください。",
+                        "대기열 알림 프로그램과 참조되는 로컬 스크립트는 쓰기 허용 폴더 안에 둘 수 없습니다. 쓰기 가능한 작업 공간 밖에 배치하세요.",
+                    ));
+                }
+            }
+            validated
+        };
+        let old = previous.protected_paths();
+        let new = config.protected_paths();
+        self.access
+            .apply_hook_write_protection([old.clone(), new.clone()].concat());
+        next.enqueue_hooks = config;
+        if let Err(error) = self.persist_desktop(&next) {
+            self.access.apply_hook_write_protection(old);
+            return Err(error);
+        }
+        {
+            let mut desktop = self.desktop.write().unwrap();
+            self.enqueue_hooks.cancel();
+            *desktop = next;
+        }
+        self.access.apply_hook_write_protection(new);
+        Ok(())
+    }
+
+    pub async fn save_enqueue_hooks_config(
+        self: &Arc<Self>,
+        config: EnqueueHooksConfig,
+    ) -> Result<EnqueueHooksSnapshot, String> {
+        // Serialize publication through drain so a quick re-enable cannot
+        // run against the previous configuration's barrier.
+        let _settings = self.hook_settings_lock.lock().await;
+        let ctrl = self.clone();
+        let off = !config.enabled;
+        tauri::async_runtime::spawn_blocking(move || ctrl.persist_enqueue_hooks(config))
+            .await
+            .map_err(|_| enqueue_hooks::unavailable())??;
+        if off {
+            self.enqueue_hooks.drain().await;
+        }
+        self.status.send_modify(|_| {});
+        Ok(self
+            .enqueue_hooks
+            .snapshot(self.desktop.read().unwrap().enqueue_hooks.clone()))
+    }
+
+    pub async fn test_enqueue_hook(
+        self: &Arc<Self>,
+        rule_id: String,
+    ) -> Result<EnqueueHookRunView, String> {
+        let (config, stop) = self.hook_config().ok_or_else(enqueue_hooks::unavailable)?;
+        let rule = config
+            .rules
+            .iter()
+            .find(|r| r.enabled && r.id == rule_id)
+            .ok_or_else(enqueue_hooks::unavailable)?;
+        let run = self
+            .enqueue_hooks
+            .reserve(rule, EnqueueHookPayload::sample(), &stop)
+            .ok_or_else(enqueue_hooks::unavailable)?;
+        let ctrl = self.clone();
+        tauri::async_runtime::spawn(async move { ctrl.run_hook(run, None).await })
+            .await
+            .map_err(|_| enqueue_hooks::unavailable())
+    }
+
+    fn dispatch_queued_hooks(self: &Arc<Self>) {
+        let Some((config, stop)) = self.hook_config() else {
+            return;
+        };
+        let ctrl = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if *stop.borrow() || !ctrl.agent_tasks.is_enabled() {
+                return;
+            }
+            let mut skipped = Vec::new();
+            for candidate in ctrl.agent_tasks.queued_hook_candidates() {
+                for rule in config.rules.iter().filter(|r| r.matches(&candidate)) {
+                    let Some(mut run) =
+                        ctrl.enqueue_hooks.reserve(rule, candidate.payload(), &stop)
+                    else {
+                        continue;
+                    };
+                    if run.busy() {
+                        let view = run.execute(|| false, None).await;
+                        ctrl.enqueue_hooks.remember(&view);
+                        skipped.push(view.audit());
+                        if !run.is_command() {
+                            continue;
+                        }
+                    }
+                    let owner = ctrl.clone();
+                    let expected = candidate.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if run.busy()
+                            && !owner
+                                .enqueue_hooks
+                                .wait_for_command(&mut run, owner.hook_monitor(&expected))
+                                .await
+                        {
+                            return;
+                        }
+                        owner.run_hook(run, Some(expected)).await;
+                    });
+                }
+            }
+            if !skipped.is_empty() {
+                ctrl.status.send_modify(|_| {});
+                tauri::async_runtime::spawn_blocking(move || {
+                    for entry in skipped {
+                        ctrl.api.audit().record(&entry);
+                    }
+                });
+            }
+        });
+    }
+
+    fn hook_monitor(&self, candidate: &QueuedHookCandidate) -> enqueue_hooks::HookTaskMonitor {
+        let events = self.agent_tasks.subscribe();
+        let tasks = Arc::clone(&self.agent_tasks);
+        let task_id = candidate.task_id.clone();
+        let expected_seq = candidate.queued_seq;
+        enqueue_hooks::HookTaskMonitor {
+            events,
+            query: Box::new(move || tasks.hook_task_lifecycle(&task_id, expected_seq)),
+        }
+    }
+
+    async fn run_hook(
+        self: &Arc<Self>,
+        mut run: HookRun,
+        expected: Option<QueuedHookCandidate>,
+    ) -> EnqueueHookRunView {
+        let monitor = expected
+            .as_ref()
+            .filter(|_| run.is_command())
+            .map(|candidate| self.hook_monitor(candidate));
+        let hook_in_writable_root = run
+            .local_command_paths()
+            .iter()
+            .any(|p| self.access.is_inside_writable_root(p));
+        let view = if hook_in_writable_root {
+            run.blocked_in_writable_root()
+        } else {
+            run.execute(
+                || {
+                    !self.maintenance.load(Ordering::Acquire)
+                        && !self.exiting.load(Ordering::Acquire)
+                        && self.agent_tasks.is_enabled()
+                        && expected.as_ref().is_none_or(|candidate| {
+                            self.agent_tasks
+                                .queued_hook_candidates()
+                                .contains(candidate)
+                        })
+                },
+                monitor,
+            )
+            .await
+        };
+        self.enqueue_hooks.remember(&view);
+        let entry = view.audit();
+        let api = self.api.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || api.audit().record(&entry)).await;
+        self.status.send_modify(|_| {});
+        drop(run);
+        view
+    }
+
     pub async fn set_agent_tasks_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _settings = self.hook_settings_lock.lock().await;
         self.update_desktop(|next| {
             next.agent_tasks_enabled = enabled;
             Ok(true)
         })?;
+        if !enabled {
+            self.enqueue_hooks.cancel();
+            self.enqueue_hooks.drain().await;
+        }
         self.agent_tasks.set_enabled(enabled);
         if enabled {
             self.start_local_mcp().await?;
@@ -3664,6 +4116,7 @@ impl ServiceController {
         title: &str,
         cwd: &str,
         is_resume: bool,
+        effective_require_plan_review: bool,
     ) -> String {
         let mut lines = vec![
             format!(
@@ -3671,29 +4124,35 @@ impl ServiceController {
             ),
             format!("- Working directory: {cwd}"),
         ];
+        if effective_require_plan_review {
+            lines.push(
+                "- PLAN-FIRST: effective_require_plan_review is true; call `muselink_submit_plan` and wait for approval before editing files.".into(),
+            );
+        }
         if tool == LocalCliTool::Antigravity {
             lines.push(
                 "- This is a non-interactive agy run. Your first tool call must be muselink_claim_task. Prefer built-in directory listing, file reading, and file editing tools over shell commands so headless permission prompts do not interrupt routine work.".into(),
             );
             if is_resume {
                 lines.push(
-                    "- Continue in the provided working directory. Inspect previous_attempt, failed_attempts, side_effects, existing_handoff_files, plan, and existing git changes before editing, and preserve prior progress.".into(),
+                    "- Continue in the provided working directory. Inspect previous_attempt, failed_attempts, side_effects, clarifications, latest_revision_feedback, existing_handoff_files, plan, and existing git changes before editing, and preserve prior progress.".into(),
                 );
             }
             lines.push(
-                "- Respect require_plan_review and out_of_scope. Run verification commands only if allowed in your agy permissions; if a required command is blocked by headless policy, use muselink_ask_clarification or record any skipped checks in unverified when calling muselink_submit_result.".into(),
+                "- Respect effective_require_plan_review and out_of_scope. Run verification commands only if allowed in your agy permissions; if a required command is blocked by headless policy, use muselink_ask_clarification or record any skipped checks in unverified when calling muselink_submit_result.".into(),
             );
         } else if is_resume {
             lines.push(
-                "- This task was handed off from a previous attempt. Preserve prior progress. Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `existing_handoff_files`, `plan`, and existing git changes before continuing."
+                "- This task is resuming with its workspace and prior context preserved (after handoff or user approval/clarification/revision feedback). Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `plan`, `clarifications`, `latest_revision_feedback`, `existing_handoff_files`, and existing git changes before continuing."
                     .into(),
             );
         } else {
             lines.push(
-                "- Call `muselink_claim_task` directly with this `task_id`, respect `require_plan_review` and `out_of_scope` boundaries, and finish via `muselink_submit_result`."
+                "- Call `muselink_claim_task` directly with this `task_id`, respect `effective_require_plan_review` and `out_of_scope` boundaries, and finish via `muselink_submit_result`."
                     .into(),
             );
         }
+        lines.push("- If a managed worktree blocks git commit (index.lock), keep verified edits and call muselink_submit_result without releasing the task. MuseLink independently checks Git evidence and commits locally on the task branch if safe, without merge or push.".into());
         lines.join("\n")
     }
 
@@ -3726,7 +4185,11 @@ impl ServiceController {
             &task.task_id,
             &task.spec.title,
             &cwd_display,
-            task.previous_attempt.is_some(),
+            task.previous_attempt.is_some()
+                || task.auto_continue_pending
+                || task.auto_continue_count > 0,
+            task.effective_require_plan_review
+                && task.plan.as_ref().is_none_or(|p| p.approved != Some(true)),
         );
         let run_timeout = Duration::from_secs(task.spec.timeout_sec.clamp(60, 7200));
         let view = self.cli_runner.start_selected(
@@ -3942,6 +4405,7 @@ impl ServiceController {
 
     pub fn stop_agent_task_cli_run(&self, task_id: &str) -> bool {
         let stopped = self.cli_runner.stop_run(task_id);
+        self.agent_tasks.clear_managed_cli_session(task_id, None);
         if stopped {
             self.status.send_modify(|_| {});
         }
@@ -3951,7 +4415,7 @@ impl ServiceController {
     fn reconcile_terminal_cli_runs(&self) {
         for task_id in self.cli_runner.active_task_ids() {
             if self.agent_tasks.is_task_terminal(&task_id) {
-                self.cli_runner.stop_run(&task_id);
+                self.cli_runner.stop_terminal_run(&task_id);
             }
         }
     }
@@ -3974,6 +4438,7 @@ impl ServiceController {
             &candidate.title,
             &cwd_display,
             candidate.is_resume,
+            candidate.effective_require_plan_review,
         );
         let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
         let desktop_snap = self.desktop_state();
@@ -3997,7 +4462,7 @@ impl ServiceController {
             selection,
             Arc::downgrade(&self.agent_tasks),
             reservation,
-            prepared.last_change_seq,
+            candidate.queued_seq,
             || {
                 // Lock order for the short promotion: access, task, desktop, runner.
                 let access = self.access.legacy_requests.read().unwrap();
@@ -4011,6 +4476,7 @@ impl ServiceController {
                 let latest = self.desktop.read().unwrap();
                 let expected_tool = match candidate.target_worker {
                     Some(target) => target.as_managed_cli(),
+                    None if candidate.is_resume => Some(tool),
                     None => latest.agent_task_auto_run_tool,
                 };
                 if self.exiting.load(Ordering::Acquire)
@@ -4127,11 +4593,53 @@ impl ServiceController {
             return;
         }
         let detected = self.cli_runner.cached_detected_tools();
+        let active_now = self.cli_runner.active_count();
+        let mut remaining_slots = MAX_CONCURRENT_AUTO_RUNS.saturating_sub(active_now);
+        let mut resume_tools: std::collections::HashMap<String, LocalCliTool> =
+            std::collections::HashMap::new();
+        for (resume_id, persisted_tool, persisted_clean_exit) in
+            self.agent_tasks.list_managed_auto_continue_candidates()
+        {
+            if remaining_slots == 0 {
+                break;
+            }
+            let Some(mem_tool) = self.cli_runner.can_auto_continue(&resume_id) else {
+                continue;
+            };
+            // After restart (no in-memory run record), require persisted clean-exit evidence for this generation.
+            if mem_tool.is_none() && !persisted_clean_exit {
+                continue;
+            }
+            let Some(preferred) = mem_tool
+                .or_else(|| persisted_tool.as_deref().and_then(LocalCliTool::from_key))
+                .or(desktop.agent_task_auto_run_tool)
+            else {
+                continue;
+            };
+            if !allowed.contains(&preferred)
+                || !detected.iter().any(|d| d.tool == preferred && d.available)
+            {
+                continue;
+            }
+            if matches!(
+                self.agent_tasks
+                    .prepare_auto_continue_if_eligible(&resume_id),
+                Ok(true)
+            ) {
+                resume_tools.insert(resume_id, preferred);
+                remaining_slots = remaining_slots.saturating_sub(1);
+            }
+        }
         let mut earliest: Option<Instant> = None;
         let mut retry_route = false;
         for candidate in self.agent_tasks.list_queued_auto_dispatch_candidates() {
             let Some(tool) = (match candidate.target_worker {
                 Some(target) => target.as_managed_cli(),
+                None if candidate.is_resume => resume_tools
+                    .get(&candidate.task_id)
+                    .copied()
+                    .or_else(|| self.cli_runner.clean_exited_tool(&candidate.task_id))
+                    .or(desktop.agent_task_auto_run_tool),
                 None => desktop.agent_task_auto_run_tool,
             }) else {
                 continue;
@@ -4146,7 +4654,7 @@ impl ServiceController {
                     &candidate.task_id,
                     tool,
                     candidate.routing_generation,
-                    candidate.last_change_seq,
+                    candidate.queued_seq,
                     MAX_CONCURRENT_AUTO_RUNS,
                 )
                 .and_then(|slot| self.launch_auto_cli_for_candidate(&candidate, tool, slot));
@@ -4314,6 +4822,18 @@ impl ServiceController {
         task_id: &str,
         req: AgentTaskReplyRequest,
     ) -> Result<AgentTaskStatusView, String> {
+        let is_review_action = matches!(
+            req.action,
+            crate::core::agent_tasks::model::AgentTaskReplyAction::ApprovePlan
+                | crate::core::agent_tasks::model::AgentTaskReplyAction::RejectPlan
+                | crate::core::agent_tasks::model::AgentTaskReplyAction::Accept
+                | crate::core::agent_tasks::model::AgentTaskReplyAction::RequestRevision
+        );
+        if is_review_action && req.expected_review_seq.is_none() {
+            return Err(
+                "review version is required; refresh to inspect the latest submission".to_owned(),
+            );
+        }
         let view = self
             .agent_tasks
             .reply_task(None, "desktop:local", task_id, req)
@@ -4332,7 +4852,7 @@ impl ServiceController {
             AgentTaskReplyRequest {
                 action: crate::core::agent_tasks::model::AgentTaskReplyAction::Comment,
                 message: Some(message.into()),
-                failed_criteria: Vec::new(),
+                ..Default::default()
             },
         )?;
         self.get_agent_task(task_id)
@@ -4393,13 +4913,42 @@ impl ServiceController {
         &self,
         name: &str,
         description: Option<&str>,
+        governance: Option<SpaceGovernanceInput>,
     ) -> Result<TaskSpace, String> {
         let space = self
             .agent_tasks
-            .create_space(name, description)
+            .create_space_with_governance(name, description, governance)
             .map_err(|e| e.message().to_owned())?;
         self.status.send_modify(|_| {});
         Ok(space)
+    }
+
+    pub fn set_task_space_policy(
+        &self,
+        space_id: &str,
+        policy: Option<SpacePolicy>,
+    ) -> Result<TaskSpace, String> {
+        let space = self
+            .agent_tasks
+            .set_space_policy(space_id, policy)
+            .map_err(|e| e.to_string())?;
+        self.status.send_modify(|_| {});
+        Ok(space)
+    }
+
+    pub fn batch_accept_agent_tasks(
+        &self,
+        items: &[crate::core::agent_tasks::BatchAcceptItem],
+        note: Option<&str>,
+    ) -> Result<BatchAcceptOutcome, String> {
+        let outcome = self
+            .agent_tasks
+            .batch_accept_tasks(items, "desktop:local", note)
+            .map_err(|e| e.to_string())?;
+        if !outcome.accepted_ids.is_empty() {
+            self.status.send_modify(|_| {});
+        }
+        Ok(outcome)
     }
 
     pub fn rename_task_space(
@@ -4421,10 +4970,20 @@ impl ServiceController {
         space_id: &str,
         name: Option<&str>,
         description: Option<&str>,
+        governance: Option<SpaceGovernanceInput>,
+        policy: Option<SpacePolicy>,
+        update_policy: bool,
     ) -> Result<TaskSpace, String> {
         let space = self
             .agent_tasks
-            .update_space(space_id, name, description)
+            .update_space_with_governance_and_policy(
+                space_id,
+                name,
+                description,
+                governance,
+                policy,
+                update_policy,
+            )
             .map_err(|e| e.message().to_owned())?;
         self.status.send_modify(|_| {});
         Ok(space)
@@ -4837,6 +5396,9 @@ impl ServiceController {
             }
             Ok(true)
         })?;
+        if should_pause {
+            self.schedules().connection(false);
+        }
         self.api.set_legacy_api_enabled(false);
         self.logs.runtime_entry(
             "info",
@@ -4908,11 +5470,29 @@ impl ServiceController {
         self.desktop.read().unwrap().language.code()
     }
 
-    pub(crate) fn exposure_mode(&self) -> &'static str {
+    pub async fn run_tailscale_mesh_audit(&self) -> crate::tunnel::MeshAuditReport {
+        let status = self.status();
+        let mode = if !status.enabled || !status.funnel_up || self.profile.is_development() {
+            "none"
+        } else {
+            match self.desktop.read().unwrap().provider.kind {
+                ProviderKind::Tailscale => "funnel",
+                ProviderKind::TailscaleServe => "serve",
+                ProviderKind::CloudflareNamed => "cloudflare",
+            }
+        };
+        crate::tunnel::run_tailscale_mesh_audit(mode).await
+    }
+
+    pub(crate) fn exposure_info(&self) -> (&'static str, &'static str) {
+        if self.profile.is_development() {
+            return ("local", "local");
+        }
         let provider = self.desktop.read().unwrap().provider.kind.clone();
         match provider {
-            ProviderKind::TailscaleServe => "tailnet",
-            ProviderKind::Tailscale | ProviderKind::CloudflareNamed => "public",
+            ProviderKind::TailscaleServe => ("tailnet", "tailscale_serve"),
+            ProviderKind::Tailscale => ("public", "tailscale_funnel"),
+            ProviderKind::CloudflareNamed => ("public", "cloudflare_named"),
         }
     }
 
@@ -5059,7 +5639,10 @@ impl ServiceController {
     }
 
     pub fn set_remote_approval_pin(&self, pin: &str) -> Result<(), String> {
-        self.remote_approval.set_pin(pin)?;
+        {
+            let _gate = self.exec.remote_pin_gate.lock().unwrap();
+            self.remote_approval.set_pin(pin)?;
+        }
         self.logs.runtime_entry(
             "info",
             &msg(
@@ -5073,7 +5656,10 @@ impl ServiceController {
     }
 
     pub fn clear_remote_approval_pin(&self) -> Result<(), String> {
-        self.remote_approval.clear_pin()?;
+        {
+            let _gate = self.exec.remote_pin_gate.lock().unwrap();
+            self.remote_approval.clear_pin()?;
+        }
         self.logs.runtime_entry(
             "info",
             &msg(
@@ -5268,6 +5854,7 @@ impl ServiceController {
         token_id: &str,
         actor: &str,
     ) -> Result<bool, String> {
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let tid = token_id.to_owned();
@@ -5278,6 +5865,7 @@ impl ServiceController {
         let changed = self
             .access
             .disable_agent_token_and_reconcile(token_id, move || {
+                uploads_api.raw_uploads().abort_token(&tid);
                 exec.abort_token(
                     &tid,
                     &msg(
@@ -5334,6 +5922,11 @@ impl ServiceController {
     }
 
     pub async fn shutdown(&self) {
+        self.exiting.store(true, Ordering::Release);
+        self.api.pause_uploads().await;
+        self.schedules().set_lifecycle_offline(true);
+        self.enqueue_hooks.cancel();
+        self.enqueue_hooks.drain().await;
         self.connection_switch
             .abort_pending("service shutting down");
         self.stop_local_mcp().await;
@@ -5369,13 +5962,26 @@ impl ServiceController {
         tauri::async_runtime::spawn_blocking(move || access.prewarm_search());
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
+        self.maintenance.store(true, Ordering::Release);
+        self.api.pause_uploads().await;
+        self.schedules().set_lifecycle_offline(true);
+        self.exec.revoke_timed_grants(
+            TimedRevokeTarget::All,
+            false,
+            false,
+            ApprovalActor::LocalDesktop,
+        );
+        self.enqueue_hooks.cancel();
+        self.enqueue_hooks.drain().await;
         self.connection_switch.abort_pending("suspended for update");
         self.stop_local_mcp().await;
         {
             let mut runtime = self.runtime.lock().await;
-            self.maintenance.store(true, Ordering::Relaxed);
             if let Err(error) = self.stop_locked(&mut runtime).await {
-                self.maintenance.store(false, Ordering::Relaxed);
+                self.maintenance.store(false, Ordering::Release);
+                if !self.exiting.load(Ordering::Acquire) {
+                    self.schedules().set_lifecycle_offline(false);
+                }
                 return Err(error);
             }
         }
@@ -5403,7 +6009,10 @@ impl ServiceController {
     pub async fn resume_after_update_failure(&self) {
         {
             let mut runtime = self.runtime.lock().await;
-            self.maintenance.store(false, Ordering::Relaxed);
+            self.maintenance.store(false, Ordering::Release);
+            if !self.exiting.load(Ordering::Acquire) {
+                self.schedules().set_lifecycle_offline(false);
+            }
             if self.desktop.read().unwrap().desired_enabled {
                 let _ = self.start_locked(&mut runtime).await;
             }
@@ -5810,7 +6419,7 @@ mod tests {
         for resume in [false, true] {
             let prompt = |tool| {
                 ServiceController::build_cli_pickup_prompt_parts(
-                    tool, "test-id", "sample", "test-dir", resume,
+                    tool, "test-id", "sample", "test-dir", resume, false,
                 )
             };
             let agy = prompt(LocalCliTool::Antigravity);
@@ -5828,6 +6437,9 @@ mod tests {
                 let other = prompt(tool);
                 assert!(!other.contains("non-interactive agy run"));
                 assert!(other.contains("muselink_claim_task"));
+                assert!(
+                    other.contains("index.lock") && other.contains("without releasing the task")
+                );
             }
         }
     }
@@ -5839,6 +6451,1520 @@ mod tests {
             onboarding_qa: false,
         }
     }
+
+    #[tokio::test]
+    async fn phase4c_07_11_controller_reclaims_staged_files() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        async fn send(
+            ctrl: &ServiceController,
+            key: &str,
+            method: &str,
+            url: &str,
+            data: &str,
+            code: u16,
+        ) -> Value {
+            let req = Request::builder()
+                .method(method)
+                .uri(url)
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(data.to_owned()))
+                .unwrap();
+            let resp = api::router(ctrl.api.clone()).oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap();
+            assert_eq!(status, code, "{method} {url} {body}");
+            body
+        }
+
+        let mut p = profile();
+        p.onboarding_qa = true;
+        let root = p.home.join("files/work");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), root.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            search: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base = "/agent/v1/write/uploads";
+        for action in [
+            "rotate",
+            "disable",
+            "narrow_roots",
+            "policy_read_only",
+            "emergency",
+            "revoke",
+            "all",
+            "pause",
+            "update",
+            "exit",
+        ] {
+            if action == "policy_read_only" || action == "emergency" {
+                ctrl.save_file_access(AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [
+                        ("work".into(), root.clone()),
+                        ("other".into(), p.home.join("files/other")),
+                    ]
+                    .into_iter()
+                    .inspect(|(_, dir)| {
+                        let _ = std::fs::create_dir_all(dir);
+                    })
+                    .collect(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
+            let issued = ctrl
+                .create_agent_token(AgentTokenDraft::default())
+                .await
+                .unwrap();
+            let key = &issued.secret;
+            let id = &issued.token.id;
+            if matches!(action, "pause" | "update" | "exit") {
+                ctrl.toggle(true).await.unwrap();
+            }
+            if action == "narrow_roots" {
+                let other = p.home.join("files/other");
+                std::fs::create_dir_all(&other).unwrap();
+                ctrl.save_file_access(AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), root.clone()), ("other".into(), other)].into(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
+            let data = send(
+                &ctrl,
+                key,
+                "POST",
+                base,
+                r#"{"root":"work","path":"out","total_bytes":1}"#,
+                201,
+            )
+            .await;
+            let url = format!("{base}/{}", data["upload_id"].as_str().unwrap());
+            send(&ctrl, key, "PUT", &format!("{url}?offset=0"), "a", 200).await;
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            match action {
+                "rotate" => {
+                    let next = ctrl.rotate_agent_token(id).await.unwrap();
+                    send(&ctrl, &next.secret, "GET", &url, "", 404).await;
+                }
+                "disable" => {
+                    ctrl.update_agent_token(
+                        id,
+                        AgentTokenUpdate {
+                            enabled: false,
+                            scopes: Default::default(),
+                            note: String::new(),
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                            agent_task_role: Default::default(),
+                            require_task_approval: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                "narrow_roots" => {
+                    ctrl.update_agent_token(
+                        id,
+                        AgentTokenUpdate {
+                            enabled: true,
+                            scopes: Default::default(),
+                            note: String::new(),
+                            roots: Some(["other".into()].into()),
+                            agent_task_inbox_mode: Default::default(),
+                            agent_task_role: Default::default(),
+                            require_task_approval: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                "policy_read_only" => {
+                    ctrl.save_file_access(AccessPolicy {
+                        mode: ScopeMode::Folders,
+                        roots: [("work".into(), root.clone())].into(),
+                        read: GrantScope::Folders,
+                        write: GrantScope::Off,
+                        search: GrantScope::Folders,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                }
+                "emergency" => {
+                    assert!(ctrl.disable_agent_token_emergency(id, "test").unwrap());
+                }
+                "revoke" => ctrl.revoke_agent_token(id).await.unwrap(),
+                "all" => ctrl.revoke_all_agent_tokens().await.unwrap(),
+                "pause" => {
+                    ctrl.toggle(false).await.unwrap();
+                }
+                "update" => {
+                    ctrl.suspend_for_update().await.unwrap();
+                    ctrl.resume_after_update_failure().await;
+                }
+                _ => ctrl.shutdown().await,
+            }
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{action}");
+            let code = if matches!(
+                action,
+                "pause" | "update" | "exit" | "narrow_roots" | "policy_read_only"
+            ) {
+                404
+            } else {
+                401
+            };
+            send(&ctrl, key, "PUT", &format!("{url}?offset=1"), "", code).await;
+            send(&ctrl, key, "POST", &format!("{url}/commit"), "", code).await;
+        }
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(p.home);
+    }
+
+    mod phase4b {
+        use super::*;
+        use crate::core::agent_tasks::{
+            AgentTaskStatus, PlanSubmitInput, ResultSubmitInput, WorkerIdentity,
+        };
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTokenScopes};
+        use crate::core::enqueue_hooks::{EnqueueHookAction, EnqueueHookRule, validate_config};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn setup() -> (Arc<ServiceController>, AgentPrincipal) {
+            let mut p = profile();
+            p.onboarding_qa = true;
+            let root = p.home.join("files/work");
+            std::fs::create_dir_all(&root).unwrap();
+            let ctrl = ServiceController::open_inner(p, Some(0));
+            ctrl.save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), root)].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.update_desktop(|d| {
+                d.agent_tasks_enabled = true;
+                Ok(true)
+            })
+            .unwrap();
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+            ctrl.agent_tasks.set_mcp_status(true, Some(18796), None);
+            let token = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "hook-fixture".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let principal = ctrl
+                .access
+                .authenticate_agent(Some(&format!("Bearer {}", token.secret)))
+                .unwrap();
+            (ctrl, principal)
+        }
+
+        async fn cleanup(ctrl: Arc<ServiceController>) {
+            ctrl.shutdown().await;
+            let home = ctrl.profile.home.clone();
+            drop(ctrl);
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&home).is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        fn config(action: EnqueueHookAction) -> EnqueueHooksConfig {
+            EnqueueHooksConfig {
+                enabled: true,
+                rules: vec![EnqueueHookRule {
+                    id: "ehk_queue".into(),
+                    label: "Local queue".into(),
+                    enabled: true,
+                    space_ids: vec![],
+                    target_workers: vec![],
+                    cooldown_sec: 30,
+                    action,
+                }],
+            }
+        }
+        fn web(url: impl Into<String>) -> EnqueueHooksConfig {
+            config(EnqueueHookAction::LoopbackWebhook { url: url.into() })
+        }
+        fn local(path: &std::path::Path, args: Vec<String>) -> EnqueueHooksConfig {
+            config(EnqueueHookAction::LocalCommand {
+                program: path.display().to_string(),
+                args,
+            })
+        }
+        async fn server() -> (TcpListener, EnqueueHooksConfig) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = web(format!("http://{}/hook", listener.local_addr().unwrap()));
+            (listener, cfg)
+        }
+        async fn request(listener: &TcpListener) -> (TcpStream, Value) {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                loop {
+                    assert!(data.len() < 8192);
+                    data.push(stream.read_u8().await.unwrap());
+                    if data.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let headers = String::from_utf8(data).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with("post /hook http/1.1\r\n"));
+                assert!(headers.contains("content-type: application/json\r\n"));
+                assert!(!headers.contains("authorization:"));
+                let size: usize = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(size <= 2048);
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).await.unwrap();
+                (stream, serde_json::from_slice(&body).unwrap())
+            })
+            .await
+            .unwrap()
+        }
+        async fn accept(listener: &TcpListener) -> Value {
+            let (mut stream, body) = request(listener).await;
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            body
+        }
+        async fn silent(listener: &TcpListener) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(160), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        fn recent(ctrl: &ServiceController) -> Vec<EnqueueHookRunView> {
+            ctrl.enqueue_hooks.snapshot(Default::default()).recent_runs
+        }
+        fn claim(ctrl: &ServiceController, id: &str) {
+            claim_as(ctrl, id, "external");
+        }
+        fn claim_as(ctrl: &ServiceController, id: &str, worker: &str) {
+            ctrl.agent_tasks
+                .claim_task(
+                    id,
+                    WorkerIdentity {
+                        worker_kind: "codex".into(),
+                        worker_id: worker.into(),
+                        worker_name: None,
+                        worker_session_id: None,
+                        external_ref: None,
+                        identity_verified: false,
+                        identity_source: "self_reported".into(),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn phase4b_01_disabled_by_default() {
+            let state: DesktopState = serde_json::from_str("{}").unwrap();
+            assert!(!state.enqueue_hooks.enabled && state.enqueue_hooks.rules.is_empty());
+            let (ctrl, p) = setup().await;
+            let (listener, mut cfg) = server().await;
+            cfg.enabled = false;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            p2_queue(&ctrl, &p, None, false);
+            assert_eq!(ctrl.agent_tasks.queued_hook_candidates().len(), 1);
+            silent(&listener).await;
+            assert!(recent(&ctrl).is_empty());
+            assert!(ctrl.test_enqueue_hook("ehk_queue".into()).await.is_err());
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_02_loopback_literals_and_no_redirect() {
+            for addr in [
+                "http://127.0.0.1:8080/hook",
+                "http://[::1]:8080/hook",
+                "http://127.0.0.1:80/hook",
+            ] {
+                assert!(validate_config(web(addr)).is_ok(), "{addr}");
+            }
+            for addr in [
+                "https://127.0.0.1:80/",
+                "http://localhost:80",
+                "http://example.com:80",
+                "http://192.0.2.1:80",
+                "http://[::2]:80",
+                "http://u:p@127.0.0.1:80",
+                "http://@127.0.0.1:80",
+                "http://127.0.0.1",
+                "http://[::1]:0",
+                "http://127.1:80",
+                "http://2130706433:80",
+                "http://127.0.0.1:65536",
+                "http://0177.0.0.1:80",
+            ] {
+                assert!(validate_config(web(addr)).is_err(), "{addr}");
+            }
+            let (ctrl, _) = setup().await;
+            let (listener, cfg) = server().await;
+            let (target, _) = server().await;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let respond = async {
+                let (mut stream, _) = request(&listener).await;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{}/hook\r\nContent-Length: 0\r\n\r\n",
+                    target.local_addr().unwrap()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let (result, _) = tokio::join!(ctrl.test_enqueue_hook("ehk_queue".into()), respond);
+            assert_eq!(result.unwrap().status, "failed");
+            silent(&target).await;
+            // Accept the request but hold the connection without responding.
+            let (result, _socket) = tokio::join!(
+                ctrl.test_enqueue_hook("ehk_queue".into()),
+                request(&listener)
+            );
+            let timed = result.unwrap();
+            assert_eq!(timed.status, "timed_out");
+            assert!((4900..9000).contains(&timed.duration_ms));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_03_program_validation_and_protection() {
+            let (ctrl, _) = setup().await;
+            let writable_dir = ctrl.profile.home.join("files/work");
+            let writable_exe = writable_dir.join("in_workspace.exe");
+            std::fs::write(&writable_exe, b"validation only").unwrap();
+            let dir = ctrl.profile.home.join("hook_bin");
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("fixed.exe");
+            std::fs::write(&exe, b"validation only").unwrap();
+            // v0.8.0 Audit #5: Hook program or referenced script arg inside an authorized writable root must be rejected on save.
+            assert!(
+                ctrl.save_enqueue_hooks_config(local(&writable_exe, vec![]))
+                    .await
+                    .is_err()
+            );
+            let writable_script = writable_dir.join("hook.py");
+            std::fs::write(&writable_script, b"print('hi')").unwrap();
+            assert!(
+                ctrl.save_enqueue_hooks_config(local(
+                    &exe,
+                    vec![writable_script.display().to_string()],
+                ))
+                .await
+                .is_err()
+            );
+            assert!(
+                ctrl.save_enqueue_hooks_config(local(
+                    &exe,
+                    vec![format!("--script={}", writable_script.display())],
+                ))
+                .await
+                .is_err()
+            );
+            for bad in ["fixed.exe", r"\\host\share\a.exe", "//host/share/a.exe", ""] {
+                assert!(validate_config(local(bad.as_ref(), vec![])).is_err());
+            }
+            for bad in ["script.BaT", "script.CMD"] {
+                let path = dir.join(bad);
+                std::fs::write(&path, b"").unwrap();
+                assert!(validate_config(local(&path, vec![])).is_err());
+            }
+            assert!(validate_config(local(&dir.join("../hook_bin/fixed.exe"), vec![])).is_err());
+            let link = ctrl.profile.home.join("alias");
+            #[cfg(windows)]
+            let symlink = std::os::windows::fs::symlink_dir(&dir, &link);
+            #[cfg(unix)]
+            let symlink = std::os::unix::fs::symlink(&dir, &link);
+            if symlink.is_ok() {
+                assert!(validate_config(local(&link.join("fixed.exe"), vec![])).is_err());
+            } else {
+                assert!(
+                    cfg!(windows)
+                        && std::env::var_os("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").is_none()
+                );
+            }
+            for args in [
+                vec!["a".into(); 33],
+                vec!["a".repeat(513)],
+                vec!["a\0b".into()],
+            ] {
+                assert!(validate_config(local(&exe, args)).is_err());
+            }
+            let mut cfg = local(&exe, vec!["a".repeat(512); 32]);
+            cfg.enabled = false;
+            assert!(!ctrl.access.is_write_protected_path(&exe));
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            ctrl.apply_current_cli_protection();
+            assert!(ctrl.access.is_write_protected_path(&exe));
+            assert!(
+                ctrl.access
+                    .is_write_protected_path(&exe.canonicalize().unwrap())
+            );
+            let p = ctrl.profile.clone();
+            ctrl.shutdown().await;
+            drop(ctrl);
+            let ctrl = ServiceController::open_inner(p, Some(0));
+            assert!(ctrl.access.is_write_protected_path(&exe));
+            ctrl.save_enqueue_hooks_config(Default::default())
+                .await
+                .unwrap();
+            assert!(!ctrl.access.is_write_protected_path(&exe));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_04_queue_post_contains_only_metadata() {
+            let (ctrl, mut p) = setup().await;
+            std::fs::create_dir_all(ctrl.profile.home.join("files/work/PrivateSubdir")).unwrap();
+            p.roots = Some(["work/PrivateSubdir".to_owned()].into());
+            let (listener, cfg) = server().await;
+            ctrl.set_task_space_policy(
+                "default",
+                Some(SpacePolicy {
+                    disable_auto_cli: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let req = serde_json::from_value(json!({
+                "title":"PrivateTitle", "goal":"PrivateGoal", "instructions":"PrivateInstructions",
+                "root":"work/PrivateSubdir", "target_worker":"codex",
+                "acceptance_criteria":["ok"], "out_of_scope":["no network"],
+                "workspace_mode":"inplace", "require_plan_review":false, "idempotency_key":token::generate()
+            })).unwrap();
+            let (_, task) = ctrl.agent_tasks.submit_task(&p, req, "127.0.0.1").unwrap();
+            assert!(
+                ctrl.agent_tasks
+                    .list_queued_auto_dispatch_candidates()
+                    .is_empty()
+            );
+            let body = accept(&listener).await;
+            chrono::DateTime::parse_from_rfc3339(body["timestamp"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "event":"task_queued","schema_version":1,"task_id":task.task_id,"space_id":"default",
+                    "root":"work","target_worker":"codex","workspace_mode":"inplace",
+                    "queued_seq":task.last_change_seq,"timestamp":body["timestamp"]
+                })
+            );
+            assert!(
+                !body.to_string().contains("Private") && !body.to_string().contains(&p.token_id)
+            );
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert_eq!(recent(&ctrl)[0].status, "ok");
+            cleanup(ctrl).await;
+        }
+
+        const FIXTURE: &str = "service::tests::phase4b::hook_fixture";
+        const LITERAL: &str = "literal \"arg\" & | $HOME $(noop) {task_id} %PATH%";
+
+        fn publish_fixture(path: std::path::PathBuf, contents: &str) {
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            std::fs::write(&tmp, contents).unwrap();
+            std::fs::rename(tmp, path).unwrap();
+        }
+
+        // Re-enter just this test in a private copy of the native test executable.
+        #[test]
+        fn hook_fixture() {
+            let exe = std::env::current_exe().unwrap();
+            if exe.file_name().unwrap() != "queue-fixture.exe" {
+                return;
+            }
+            let dir = exe.parent().unwrap();
+            let args: Vec<_> = std::env::args().skip(1).collect();
+            if args.last().is_some_and(|s| s == "ignore-stdin") {
+                return;
+            }
+            if args.iter().any(|s| s == "descendant") {
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap().to_string();
+                let tag = args.last().unwrap();
+                assert!(tag.starts_with("tsk_"));
+                publish_fixture(dir.join(format!("child-{tag}.port")), &addr);
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            let body: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+            let tag = body["task_id"].as_str().unwrap().to_owned();
+            assert!(tag.starts_with("tsk_"));
+            publish_fixture(
+                dir.join(format!("received-{tag}.json")),
+                &json!({"args":args,"body":body}).to_string(),
+            );
+            if args.last().is_some_and(|s| s == "hold") {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !dir.join(format!("release-{tag}")).exists() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if args.last().is_some_and(|s| s == "slow") {
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap().to_string();
+                publish_fixture(dir.join(format!("parent-{tag}.port")), &addr);
+                let mut child = std::process::Command::new(&exe)
+                    .args(["--exact", FIXTURE, "descendant", &tag])
+                    .spawn()
+                    .unwrap();
+                child.wait().unwrap();
+            }
+        }
+
+        fn fixture(ctrl: &ServiceController) -> std::path::PathBuf {
+            let exe = ctrl.profile.home.join("queue-fixture.exe");
+            let src = std::env::current_exe().unwrap();
+            if std::fs::hard_link(&src, &exe).is_err() {
+                std::fs::copy(&src, &exe).unwrap();
+            }
+            exe
+        }
+
+        async fn verify_tagged_tree_gone(ctrl: &ServiceController, task_id: &str) {
+            for prefix in ["parent", "child"] {
+                let path = ctrl.profile.home.join(format!("{prefix}-{task_id}.port"));
+                p2_wait(ctrl, || path.is_file()).await;
+                let addr = std::fs::read_to_string(&path).unwrap();
+                p2_wait(ctrl, || std::net::TcpListener::bind(&addr).is_ok()).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase4b_05_native_argv_stdin_and_timeout_tree() {
+            let (ctrl, p) = setup().await;
+            let exe = fixture(&ctrl);
+            let args = vec!["--exact".into(), FIXTURE.into(), LITERAL.into()];
+            ctrl.save_enqueue_hooks_config(local(&exe, args.clone()))
+                .await
+                .unwrap();
+            let id = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert_eq!(recent(&ctrl)[0].status, "ok");
+            let data: Value = serde_json::from_slice(
+                &std::fs::read(ctrl.profile.home.join(format!("received-{id}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(data["args"], json!(args));
+            assert_eq!(data["body"]["task_id"], id);
+            assert_eq!(data["body"]["event"], "task_queued");
+            assert!(data["body"].get("title").is_none());
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "slow".into()],
+            ))
+            .await
+            .unwrap();
+            let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
+            assert_eq!(run.status, "timed_out");
+            assert!((9900..15000).contains(&run.duration_ms));
+            assert_eq!(recent(&ctrl)[0], run);
+            verify_tagged_tree_gone(&ctrl, "tsk_test").await;
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_06_only_approved_queue_not_review_nodes() {
+            let (ctrl, p) = setup().await;
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+            let (listener, cfg) = server().await;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let id = p2_queue(&ctrl, &p, None, false);
+            let tasks = &ctrl.agent_tasks;
+            assert_eq!(
+                tasks.get_task_detail(&id).unwrap().status,
+                AgentTaskStatus::AwaitingApproval
+            );
+            assert!(tasks.queued_hook_candidates().is_empty());
+            silent(&listener).await;
+            assert_eq!(
+                ctrl.decide_agent_task_approval(&id, true, None)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::Queued
+            );
+            assert_eq!(accept(&listener).await["task_id"], id);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            claim(&ctrl, &id);
+            assert!(tasks.queued_hook_candidates().is_empty());
+            let plan = tasks
+                .submit_plan(
+                    &id,
+                    "external",
+                    PlanSubmitInput {
+                        summary: "plan".into(),
+                        files_to_touch: vec![],
+                        risks: vec![],
+                    },
+                )
+                .unwrap();
+            assert_eq!(plan.status, AgentTaskStatus::AwaitingPlanReview);
+            assert!(tasks.queued_hook_candidates().is_empty());
+            silent(&listener).await;
+            tasks
+                .reply_task(
+                    None,
+                    "desktop:local",
+                    &id,
+                    serde_json::from_value(json!({"action":"approve_plan"})).unwrap(),
+                )
+                .unwrap();
+            let result = tasks
+                .submit_result(
+                    &id,
+                    "external",
+                    ResultSubmitInput {
+                        summary: "done".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.status, AgentTaskStatus::AwaitingReview);
+            assert!(tasks.queued_hook_candidates().is_empty());
+            silent(&listener).await;
+            assert_eq!(recent(&ctrl).len(), 1);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_07_filters_dedup_and_requeue_cooldown() {
+            let (ctrl, p) = setup().await;
+            let (listener, mut cfg) = server().await;
+            let rule = &mut cfg.rules[0];
+            rule.target_workers = vec![" Codex ".into(), "codex".into()];
+            rule.space_ids = vec!["default".into(), " default ".into()];
+            let mut other = rule.clone();
+            other.id = "ehk_other".into();
+            other.space_ids = vec!["elsewhere".into()];
+            cfg.rules.push(other);
+            let saved = ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            assert_eq!(saved.config.rules[0].target_workers, ["codex"]);
+            assert_eq!(saved.config.rules[0].space_ids, ["default"]);
+            p2_queue(&ctrl, &p, Some(LocalCliTool::Claude), false);
+            p2_queue(&ctrl, &p, None, false);
+            silent(&listener).await;
+            let id = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let body = accept(&listener).await;
+            assert_eq!(body["task_id"], id);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            ctrl.dispatch_queued_hooks();
+            silent(&listener).await;
+            claim(&ctrl, &id);
+            ctrl.agent_tasks
+                .release_claim(&id, "external", "handoff", None)
+                .unwrap();
+            let next = ctrl
+                .agent_tasks
+                .queued_hook_candidates()
+                .into_iter()
+                .find(|c| c.task_id == id)
+                .unwrap();
+            assert!(next.queued_seq > body["queued_seq"].as_u64().unwrap());
+            assert!(saved.config.rules[0].matches(&next));
+            silent(&listener).await;
+            assert_eq!(recent(&ctrl).len(), 1);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_08_busy_is_immediate_history_bounded_and_audited() {
+            let (ctrl, p) = setup().await;
+            let (listener, cfg) = server().await;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            p2_queue(&ctrl, &p, None, false);
+            let first = request(&listener).await;
+            p2_queue(&ctrl, &p, None, false);
+            let second = request(&listener).await;
+            let started = Instant::now();
+            let third = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(recent(&ctrl)[0].task_id, third);
+            for _ in 0..21 {
+                assert_eq!(
+                    ctrl.test_enqueue_hook("ehk_queue".into())
+                        .await
+                        .unwrap()
+                        .status,
+                    "skipped_busy"
+                );
+            }
+            let runs = recent(&ctrl);
+            assert_eq!(runs.len(), 20);
+            assert!(
+                runs.iter()
+                    .all(|r| r.status == "skipped_busy" && r.detail.is_none())
+            );
+            p2_wait(&ctrl, || {
+                ctrl.api.audit().recent(None, 100).entries.iter().any(|e| {
+                    e.text.contains("enqueue_hook")
+                        && e.text.contains("skipped_busy")
+                        && e.text.contains(&third)
+                })
+            })
+            .await;
+            silent(&listener).await;
+            drop((first, second));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_09_suspend_shutdown_and_disable_cancel_inflight() {
+            for mode in 0..4 {
+                let (ctrl, p) = setup().await;
+                let (listener, mut cfg) = server().await;
+                if mode == 2 {
+                    cfg = local(
+                        &fixture(&ctrl),
+                        vec!["--exact".into(), FIXTURE.into(), "slow".into()],
+                    );
+                }
+                ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
+                let queued = p2_queue(&ctrl, &p, None, false);
+                let stream = if mode == 2 {
+                    p2_wait(&ctrl, || {
+                        ctrl.profile
+                            .home
+                            .join(format!("child-{queued}.port"))
+                            .is_file()
+                    })
+                    .await;
+                    None
+                } else {
+                    Some(request(&listener).await.0)
+                };
+                match mode {
+                    0 => ctrl.suspend_for_update().await.unwrap(),
+                    1 => ctrl.shutdown().await,
+                    2 => {
+                        cfg.enabled = false;
+                        ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
+                    }
+                    _ => ctrl.set_agent_tasks_enabled(false).await.unwrap(),
+                }
+                assert_eq!(recent(&ctrl)[0].status, "cancelled");
+                if let Some(mut stream) = stream {
+                    let mut one = [0];
+                    assert!(!matches!(
+                        tokio::time::timeout(Duration::from_secs(1), stream.read(&mut one))
+                            .await
+                            .unwrap(),
+                        Ok(1)
+                    ));
+                } else {
+                    verify_tagged_tree_gone(&ctrl, &queued).await;
+                }
+                assert_eq!(ctrl.profile.load_desktop().unwrap().enqueue_hooks, cfg);
+                assert!(ctrl.test_enqueue_hook("ehk_queue".into()).await.is_err());
+                ctrl.dispatch_queued_hooks();
+                silent(&listener).await;
+                assert_eq!(recent(&ctrl).len(), 1);
+                cleanup(ctrl).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase4b_10_manual_probe_and_rule_bounds() {
+            let (ctrl, _) = setup().await;
+            let (listener, mut cfg) = server().await;
+            let rule = &cfg.rules[0];
+            let mut raw = json!(rule);
+            for key in ["id", "enabled", "cooldown_sec"] {
+                raw.as_object_mut().unwrap().remove(key);
+            }
+            let default_rule: EnqueueHookRule = serde_json::from_value(raw).unwrap();
+            assert!(!default_rule.enabled);
+            assert_eq!(default_rule.cooldown_sec, 30);
+            let mut duplicated = cfg.clone();
+            duplicated.rules.push(rule.clone());
+            assert!(validate_config(duplicated).is_err());
+            for cooldown in [9, 10, 3600, 3601] {
+                let mut next = cfg.clone();
+                next.rules[0].cooldown_sec = cooldown;
+                assert_eq!(
+                    validate_config(next).is_ok(),
+                    (10..=3600).contains(&cooldown)
+                );
+            }
+            for label in ["   ".to_owned(), "a".repeat(49)] {
+                let mut next = cfg.clone();
+                next.rules[0].label = label;
+                assert!(validate_config(next).is_err());
+            }
+            cfg.rules[0].id.clear();
+            let mut too_many = cfg.clone();
+            too_many.rules = vec![cfg.rules[0].clone(); 17];
+            assert!(validate_config(too_many).is_err());
+            let saved = ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let id = saved.config.rules[0].id.clone();
+            assert!(id.starts_with("ehk_"));
+            let (run, body) = tokio::join!(ctrl.test_enqueue_hook(id), accept(&listener));
+            let run = run.unwrap();
+            assert_eq!(run.status, "ok");
+            assert_eq!(body["event"], "hook_test");
+            assert_eq!(body["task_id"], "tsk_test");
+            assert_eq!(body["schema_version"], 1);
+            assert_eq!(ctrl.snapshot().enqueue_hooks.recent_runs, [run]);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_11_command_auto_extends_on_claim_isolates_webhooks_and_wakes_queued() {
+            let (ctrl, p) = setup().await;
+            // Generous startup margin for slower CI runners while staying fast.
+            ctrl.enqueue_hooks
+                .set_test_timings(Duration::from_millis(1800), Duration::from_millis(800));
+            let exe = fixture(&ctrl);
+            let (listener, mut cfg) = server().await;
+            cfg.rules[0].id = "ehk_wh".into();
+            cfg.rules[0].target_workers = vec!["claude".into()];
+            let mut cmd_rule = local(&exe, vec!["--exact".into(), FIXTURE.into(), "slow".into()])
+                .rules
+                .pop()
+                .unwrap();
+            cmd_rule.id = "ehk_cmd".into();
+            cmd_rule.target_workers = vec!["codex".into()];
+            cfg.rules.push(cmd_rule);
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+
+            // 1) Unclaimed slow command waits until tree is up, times out after claim_grace, and reaps tree.
+            let t_unclaimed = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let unclaimed_child = ctrl.profile.home.join(format!("child-{t_unclaimed}.port"));
+            p2_wait(&ctrl, || unclaimed_child.is_file()).await;
+            p2_wait(&ctrl, || {
+                recent(&ctrl).iter().any(|r| r.task_id == t_unclaimed)
+            })
+            .await;
+            let unclaimed_run = recent(&ctrl)
+                .into_iter()
+                .find(|r| r.task_id == t_unclaimed)
+                .unwrap();
+            assert_eq!(unclaimed_run.status, "timed_out");
+            verify_tagged_tree_gone(&ctrl, &t_unclaimed).await;
+
+            // 2) Fill BOTH command slots with 2 claimed slow commands past claim_grace.
+            let t1 = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let t1_child = ctrl.profile.home.join(format!("child-{t1}.port"));
+            p2_wait(&ctrl, || t1_child.is_file()).await;
+            claim(&ctrl, &t1);
+
+            let t2 = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let t2_child = ctrl.profile.home.join(format!("child-{t2}.port"));
+            p2_wait(&ctrl, || t2_child.is_file()).await;
+            claim(&ctrl, &t2);
+
+            // Wait past claim_grace to prove BOTH claimed commands auto-extended.
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            assert!(
+                recent(&ctrl)
+                    .iter()
+                    .all(|r| r.task_id != t1 && r.task_id != t2),
+                "both claimed commands must stay alive past 1800ms claim_grace"
+            );
+
+            // 3) While BOTH command slots are full:
+            //    (a) a 3rd command task records skipped_busy (without permanently burning seen),
+            //    (b) a webhook task STILL fires promptly through the isolated webhook pool!
+            let t3 = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == t3 && r.status == "skipped_busy")
+            })
+            .await;
+
+            let t_wh = p2_queue(&ctrl, &p, Some(LocalCliTool::Claude), false);
+            let body = accept(&listener).await;
+            assert_eq!(body["task_id"], t_wh);
+
+            // 4) Cancel t1 -> t1's tree is immediately reaped AND releasing its command slot
+            //    automatically wakes t3!
+            ctrl.agent_tasks
+                .cancel_task(None, "desktop:local", &t1, Some("stop hook"))
+                .unwrap();
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == t1 && r.status == "cancelled")
+            })
+            .await;
+            verify_tagged_tree_gone(&ctrl, &t1).await;
+
+            let t3_child = ctrl.profile.home.join(format!("child-{t3}.port"));
+            p2_wait(&ctrl, || t3_child.is_file()).await;
+            ctrl.agent_tasks
+                .cancel_task(None, "desktop:local", &t2, Some("cleanup"))
+                .unwrap();
+            ctrl.agent_tasks
+                .cancel_task(None, "desktop:local", &t3, Some("cleanup"))
+                .unwrap();
+            verify_tagged_tree_gone(&ctrl, &t2).await;
+            verify_tagged_tree_gone(&ctrl, &t3).await;
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_12_command_graceful_finish_and_superseded_reclaim_isolation() {
+            let (ctrl, p) = setup().await;
+            ctrl.enqueue_hooks
+                .set_test_timings(Duration::from_millis(1800), Duration::from_millis(800));
+            let exe = fixture(&ctrl);
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "slow".into()],
+            ))
+            .await
+            .unwrap();
+
+            // 1) GracefulFinish after submit_result: survives initial portion of 800ms grace,
+            //    then gets reaped when hung past 800ms.
+            let id = p2_queue(&ctrl, &p, None, false);
+            let id_child = ctrl.profile.home.join(format!("child-{id}.port"));
+            p2_wait(&ctrl, || id_child.is_file()).await;
+            claim(&ctrl, &id);
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            assert!(
+                recent(&ctrl).iter().all(|r| r.task_id != id),
+                "claimed command must auto-extend past claim_grace"
+            );
+            let submitted = Instant::now();
+            ctrl.agent_tasks
+                .submit_result(
+                    &id,
+                    "external",
+                    ResultSubmitInput {
+                        summary: "done".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            p2_wait(&ctrl, || recent(&ctrl).iter().any(|r| r.task_id == id)).await;
+            let run = recent(&ctrl).into_iter().find(|r| r.task_id == id).unwrap();
+            assert_eq!(run.status, "timed_out");
+            assert!(submitted.elapsed() >= Duration::from_millis(800));
+            verify_tagged_tree_gone(&ctrl, &id).await;
+
+            // 2) Superseded round: release_claim + immediate re-claim by another worker MUST lock
+            //    the old hook's exit grace so it cannot piggyback on the new round!
+            let id2 = p2_queue(&ctrl, &p, None, false);
+            let id2_child = ctrl.profile.home.join(format!("child-{id2}.port"));
+            p2_wait(&ctrl, || id2_child.is_file()).await;
+            claim(&ctrl, &id2);
+            let released = Instant::now();
+            ctrl.agent_tasks
+                .release_claim(&id2, "external", "handoff", None)
+                .unwrap();
+            // Immediately re-claim with a distinct worker.
+            claim_as(&ctrl, &id2, "next-worker");
+            p2_wait(&ctrl, || recent(&ctrl).iter().any(|r| r.task_id == id2)).await;
+            let run2 = recent(&ctrl)
+                .into_iter()
+                .find(|r| r.task_id == id2)
+                .unwrap();
+            assert_eq!(run2.status, "timed_out");
+            assert!(released.elapsed() >= Duration::from_millis(800));
+            verify_tagged_tree_gone(&ctrl, &id2).await;
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_13_proxy_sanitization_and_broken_pipe_exit_ok() {
+            for valid in [
+                "http://127.0.0.1:7890",
+                "https://proxy.local:8443/",
+                "socks5h://127.0.0.1:1080",
+                "http://[::1]:8080",
+            ] {
+                assert!(enqueue_hooks::safe_proxy_url(valid).is_some(), "{valid}");
+            }
+            for invalid in [
+                "http://user:secret@127.0.0.1:7890",
+                "http://token@127.0.0.1:7890",
+                "http://127.0.0.1:7890/path?auth=1",
+                "http://proxy.invalid/demo-token/../",
+                "https://proxy.invalid/secret/%2e%2e",
+                "http://proxy.invalid/?auth=1",
+                "http://proxy.invalid/#secret",
+                "http://proxy.invalid/path",
+                r"http://proxy.invalid\secret\..",
+                "not-a-url",
+            ] {
+                assert_eq!(enqueue_hooks::safe_proxy_url(invalid), None, "{invalid}");
+            }
+
+            // A command that exits 0 immediately without reading stdin must still report "ok".
+            let (ctrl, _) = setup().await;
+            let exe = fixture(&ctrl);
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "ignore-stdin".into()],
+            ))
+            .await
+            .unwrap();
+            let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
+            assert_eq!(run.status, "ok", "{run:?}");
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_14_probe_and_config_change_never_dispatch_unrelated_hooks() {
+            let (ctrl, p) = setup().await;
+            let id = p2_queue(&ctrl, &p, None, false);
+            let exe = fixture(&ctrl);
+            let (listener, mut cfg) = server().await;
+            cfg.rules[0].id = "ehk_unrelated".into();
+            let mut probe = local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "ignore-stdin".into()],
+            );
+            cfg.rules.push(probe.rules.pop().unwrap());
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
+            assert_eq!(run.status, "ok", "{run:?}");
+            silent(&listener).await;
+            assert_eq!(recent(&ctrl), [run]);
+
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "hold".into()],
+            ))
+            .await
+            .unwrap();
+            let owner = ctrl.clone();
+            let task = tauri::async_runtime::spawn(async move {
+                owner.test_enqueue_hook("ehk_queue".into()).await.unwrap()
+            });
+            p2_wait(&ctrl, || {
+                ctrl.profile.home.join("received-tsk_test.json").is_file()
+            })
+            .await;
+            let (new_listener, replacement) = server().await;
+            let mut replacement = replacement;
+            replacement.rules[0].id = "ehk_new".into();
+            ctrl.save_enqueue_hooks_config(replacement).await.unwrap();
+            assert_eq!(task.await.unwrap().status, "cancelled");
+            silent(&new_listener).await;
+            assert!(recent(&ctrl).iter().all(|run| run.task_id != id));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_15_natural_release_wakes_only_waiters_once() {
+            let (ctrl, p) = setup().await;
+            let exe = fixture(&ctrl);
+            let cfg = local(&exe, vec!["--exact".into(), FIXTURE.into(), "hold".into()]);
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let ready = |id: &str| {
+                ctrl.profile
+                    .home
+                    .join(format!("received-{id}.json"))
+                    .is_file()
+            };
+            let release = |id: &str| {
+                std::fs::write(ctrl.profile.home.join(format!("release-{id}")), []).unwrap()
+            };
+            let mut ids = Vec::new();
+            for _ in 0..4 {
+                let id = p2_queue(&ctrl, &p, None, false);
+                if ids.len() < 2 {
+                    p2_wait(&ctrl, || ready(&id)).await;
+                } else {
+                    p2_wait(&ctrl, || {
+                        recent(&ctrl)
+                            .iter()
+                            .any(|r| r.task_id == id && r.status == "skipped_busy")
+                    })
+                    .await;
+                }
+                ids.push(id);
+            }
+            // No task transition or explicit dispatch after this point.
+            release(&ids[0]);
+            p2_wait(&ctrl, || ready(&ids[2]) || ready(&ids[3])).await;
+            assert_ne!(ready(&ids[2]), ready(&ids[3]));
+            release(&ids[1]);
+            p2_wait(&ctrl, || ready(&ids[2]) && ready(&ids[3])).await;
+            for id in &ids[2..] {
+                release(id);
+            }
+            p2_wait(&ctrl, || {
+                recent(&ctrl).iter().filter(|r| r.status == "ok").count() == 4
+            })
+            .await;
+            let runs = recent(&ctrl);
+            assert_eq!(runs.len(), 6);
+            for id in &ids[2..] {
+                let busy = runs
+                    .iter()
+                    .find(|r| r.task_id == *id && r.status == "skipped_busy")
+                    .unwrap();
+                let ok = runs
+                    .iter()
+                    .find(|r| r.task_id == *id && r.status == "ok")
+                    .unwrap();
+                assert_ne!(busy.queued_seq, 0);
+                assert_eq!(busy.queued_seq, ok.queued_seq);
+                assert!(
+                    ok.audit()
+                        .path
+                        .unwrap()
+                        .contains(&format!("queued_seq={}", ok.queued_seq))
+                );
+            }
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_16_disable_drains_before_reenable_and_discards_stale_waiters() {
+            let (ctrl, p) = setup().await;
+            let exe = fixture(&ctrl);
+            let cfg = local(&exe, vec!["--exact".into(), FIXTURE.into(), "hold".into()]);
+            ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
+            let mut stop = ctrl.enqueue_hooks.subscribe();
+            let reserve = || {
+                ctrl.enqueue_hooks
+                    .reserve(&cfg.rules[0], EnqueueHookPayload::sample(), &stop)
+                    .unwrap()
+            };
+            let permits = [reserve(), reserve()];
+            assert!(permits.iter().all(|run| !run.busy()));
+            let waiting = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == waiting && r.status == "skipped_busy")
+            })
+            .await;
+            let mut off = cfg.clone();
+            off.enabled = false;
+            let owner = ctrl.clone();
+            let disabling = tauri::async_runtime::spawn(async move {
+                owner.save_enqueue_hooks_config(off).await.unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(5), stop.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(*stop.borrow());
+            let enable_owner = ctrl.clone();
+            let enabling = enable_owner.save_enqueue_hooks_config(cfg);
+            tokio::pin!(enabling);
+            tokio::select! {
+                biased;
+                _ = &mut enabling => panic!("re-enable passed the active drain"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(permits);
+            assert!(!disabling.await.unwrap().config.enabled);
+            assert!(enabling.await.unwrap().config.enabled);
+            // A fresh dispatch of the same key must survive old waiter cancellation.
+            ctrl.dispatch_queued_hooks();
+            p2_wait(&ctrl, || {
+                ctrl.profile
+                    .home
+                    .join(format!("received-{waiting}.json"))
+                    .is_file()
+            })
+            .await;
+            std::fs::write(ctrl.profile.home.join(format!("release-{waiting}")), []).unwrap();
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == waiting && r.status == "ok")
+            })
+            .await;
+            assert_eq!(recent(&ctrl).len(), 2);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_17_legacy_v075_queued_task_claim_extends_instead_of_superseding() {
+            let (ctrl, p) = setup().await;
+            let id = p2_queue(&ctrl, &p, None, false);
+            let saved_profile = ctrl.profile.clone();
+            ctrl.shutdown().await;
+            drop(ctrl);
+
+            // Simulate a v0.7.5 persisted Queued task whose meta.json has no queued_seq field.
+            let meta_path = saved_profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&id)
+                .join("meta.json");
+            let mut meta: Value =
+                serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+            meta.as_object_mut().unwrap().remove("queued_seq");
+            std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+            let ctrl = ServiceController::open_inner(saved_profile, Some(0));
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks.set_mcp_status(true, Some(18796), None);
+            let candidate = ctrl
+                .agent_tasks
+                .queued_hook_candidates()
+                .into_iter()
+                .find(|c| c.task_id == id)
+                .expect("legacy queued task must remain dispatchable after upgrade");
+            assert!(candidate.queued_seq > 0);
+
+            ctrl.enqueue_hooks
+                .set_test_timings(Duration::from_millis(400), Duration::from_millis(300));
+            let exe = fixture(&ctrl);
+            let cfg = local(&exe, vec!["--exact".into(), FIXTURE.into(), "hold".into()]);
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            ctrl.dispatch_queued_hooks();
+            let received = ctrl.profile.home.join(format!("received-{id}.json"));
+            p2_wait(&ctrl, || received.is_file()).await;
+
+            claim(&ctrl, &id);
+            assert!(
+                matches!(
+                    ctrl.agent_tasks
+                        .hook_task_lifecycle(&id, candidate.queued_seq),
+                    enqueue_hooks::HookTaskLifecycle::Active { .. }
+                ),
+                "claiming a legacy v0.7.5 queued task must enter Active, not Superseded"
+            );
+
+            // Wait past claim_grace + finish_grace to prove the hook was extended, not killed.
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            assert!(
+                recent(&ctrl).iter().all(|r| r.task_id != id),
+                "legacy queued task hook must stay alive after claim"
+            );
+
+            std::fs::write(ctrl.profile.home.join(format!("release-{id}")), []).unwrap();
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == id && r.status == "ok")
+            })
+            .await;
+            let run = recent(&ctrl).into_iter().find(|r| r.task_id == id).unwrap();
+            assert_eq!(run.queued_seq, candidate.queued_seq);
+            cleanup(ctrl).await;
+        }
+    }
+    #[tokio::test]
+    async fn phase4_05_health_base_and_recovery_backoff() {
+        let old: DesktopState = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.health_poll_interval_sec, None);
+        assert_eq!(old.effective_health_poll_interval_sec(), 15);
+        for base in [15, 30, 60, 120] {
+            for (failures, expected) in [base, 15, 30, 60, 120, 120].into_iter().enumerate() {
+                assert_eq!(
+                    supervisor_interval_with_base(base, failures as u32).as_secs(),
+                    expected
+                );
+            }
+        }
+        let p = profile();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        for (value, expected) in [(5, 15), (999, 120)] {
+            let state = DesktopState {
+                health_poll_interval_sec: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(state.effective_health_poll_interval_sec(), expected);
+            assert!(ctrl.set_health_poll_interval(Some(value)).is_err());
+        }
+        assert!(ctrl.desktop_state().health_poll_interval_sec.is_none());
+        drop(ctrl);
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase4_06_health_save_and_wake() {
+        let p = profile();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        let wake = ctrl.health_poll_changed.notified();
+        assert_eq!(ctrl.set_health_poll_interval(Some(60)).unwrap(), 60);
+        tokio::time::timeout(Duration::from_secs(1), wake)
+            .await
+            .unwrap();
+        assert_eq!(p.load_desktop().unwrap().health_poll_interval_sec, Some(60));
+        assert_eq!(ctrl.set_health_poll_interval(None).unwrap(), 15);
+        assert_eq!(p.load_desktop().unwrap().health_poll_interval_sec, None);
+        drop(ctrl);
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase4_09_desktop_exposure_persist_ttl_and_revoke() {
+        use crate::core::agent_tokens::AgentTokenScopes;
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let p = profile();
+        p.initialize_development().unwrap();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), p.home.join("files"))].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            search: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.agent_tasks.set_enabled(true);
+        let auth = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "phase4".into(),
+                scopes: AgentTokenScopes {
+                    read: true,
+                    write: true,
+                    search: true,
+                    exec: false,
+                    agent_tasks: true,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let caps = || async {
+            let response = api::router(ctrl.api.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/agent/v1/agent-tasks/capabilities")
+                        .header("authorization", format!("Bearer {}", auth.secret))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            body["custom_mcp_workers"].clone()
+        };
+        let slug = "local-editor";
+        let announce = || {
+            ctrl.agent_tasks
+                .record_mcp_client_activity(Some("Local Editor"), Some("1.0"), None)
+        };
+        announce();
+        assert_eq!(caps().await, json!([]));
+        assert!(
+            ctrl.set_custom_mcp_worker_exposed("codex".into(), true)
+                .is_err()
+        );
+        assert_eq!(
+            ctrl.set_custom_mcp_worker_exposed(slug.into(), true)
+                .unwrap(),
+            vec![slug]
+        );
+        assert!(
+            p.load_desktop()
+                .unwrap()
+                .exposed_custom_mcp_workers
+                .contains(slug)
+        );
+        assert!(ctrl.snapshot().agent_tasks.discovered_mcp_clients[0].exposed_to_muse);
+        assert_eq!(caps().await, json!([slug]));
+        ctrl.agent_tasks
+            .backdate_mcp_client_for_test("Local Editor", "2020-01-01T00:00:00Z");
+        ctrl.agent_tasks
+            .record_mcp_client_activity_with_eligibility(
+                Some("Local Editor"),
+                None,
+                None,
+                false,
+                false,
+            );
+        assert_eq!(caps().await, json!([]));
+        announce();
+        assert_eq!(caps().await, json!([slug]));
+        ctrl.set_custom_mcp_worker_exposed(slug.into(), false)
+            .unwrap();
+        assert_eq!(caps().await, json!([]));
+        assert!(
+            p.load_desktop()
+                .unwrap()
+                .exposed_custom_mcp_workers
+                .is_empty()
+        );
+        for i in 0..16 {
+            ctrl.set_custom_mcp_worker_exposed(format!("client-{i}"), true)
+                .unwrap();
+        }
+        assert!(
+            ctrl.set_custom_mcp_worker_exposed("overflow".into(), true)
+                .is_err()
+        );
+        drop(ctrl);
+        let reopened = ServiceController::open_inner(p.clone(), Some(0));
+        assert!(
+            reopened
+                .agent_tasks
+                .exposed_active_custom_mcp_workers()
+                .is_empty()
+        );
+        reopened
+            .agent_tasks
+            .record_mcp_client_activity(Some("client-1"), None, None);
+        assert_eq!(
+            reopened.agent_tasks.exposed_active_custom_mcp_workers(),
+            vec!["client-1"]
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
     #[tokio::test]
     async fn desktop_saves_serialize_without_blocking_readers() {
         use std::sync::mpsc;
@@ -6863,6 +8989,7 @@ mod tests {
                     },
                     agent_task_inbox_mode: Default::default(),
                     roots: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -6987,7 +9114,7 @@ mod tests {
             controller.supervise().await;
             assert_eq!(controller.runtime.lock().await.retries, failures);
             assert_eq!(
-                supervisor_interval(failures).as_secs(),
+                supervisor_interval_with_base(15, failures).as_secs(),
                 [15, 30, 60, 120, 120, 120][(failures - 1) as usize]
             );
         }
@@ -7424,6 +9551,106 @@ mod tests {
         std::fs::remove_dir_all(clean_home).unwrap();
     }
     #[tokio::test]
+    async fn phase2_10_stop_maintenance_exec_off_revoke_and_preserve_rules() {
+        use crate::core::{agent_tokens::AgentTokenScopes, scheduled_grants::SchedulePattern};
+        let profile = profile();
+        profile.initialize_development().unwrap();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                search: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        let id = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "scheduled".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: true,
+                    agent_tasks: false,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .token
+            .id;
+        let v = controller
+            .upsert_scheduled_grant(ScheduledGrantDraft {
+                id: None,
+                label: None,
+                token_id: id.clone(),
+                tier: TimedGrantTier::Sandbox,
+                pattern: SchedulePattern::Once {
+                    start_at_ms: chrono::Utc::now().timestamp_millis() + 600000,
+                    duration_sec: 600,
+                },
+                mute_pre_alert: false,
+                expected_revision: None,
+                expected_updated_at_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            profile
+                .load_desktop()
+                .unwrap()
+                .scheduled_grants_min_revision,
+            1
+        );
+        let activate = || {
+            controller.exec.activate_scheduled_grant(
+                &v.id,
+                &id,
+                v.tier,
+                600,
+                &controller.exec.schedule_scope(&id).unwrap(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+        };
+        assert!(activate().is_err());
+        controller.toggle(true).await.unwrap();
+        for step in 0..3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            activate().unwrap();
+            assert_eq!(controller.exec.active_timed_grants().len(), 1);
+            match step {
+                0 => {
+                    controller.toggle(false).await.unwrap();
+                }
+                1 => controller.suspend_for_update().await.unwrap(),
+                _ => controller.set_exec_enabled(false).await.unwrap(),
+            }
+            assert!(controller.exec.active_timed_grants().is_empty());
+            assert!(activate().is_err());
+            assert_eq!(
+                controller.snapshot().scheduled_grants.rules,
+                vec![v.clone()]
+            );
+            match step {
+                0 => {
+                    controller.toggle(true).await.unwrap();
+                }
+                1 => controller.resume_after_update_failure().await,
+                _ => {}
+            }
+        }
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
     async fn failed_installer_can_restore_the_persisted_connection_intent() {
         let profile = profile();
         let home = profile.home.clone();
@@ -7823,7 +10050,205 @@ mod tests {
         let submit: Value = resp.json().await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(submit["status"], "awaiting_approval");
+        assert_eq!(
+            submit["poll_url"].as_str(),
+            Some(
+                format!(
+                    "/agent/v1/exec/{}?wait_ms=20000",
+                    submit["job_id"].as_str().unwrap()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(submit["next_action"], "poll_until_terminal");
         assert_eq!(controller.snapshot().pending_approvals.len(), 1);
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn agent_exec_submit_wait_for_approval_and_dedup_end_to_end() {
+        let (shell_mode, ok_cmd, deny_cmd, revoke_cmd) = if cfg!(windows) {
+            (
+                "cmd",
+                "echo approve-wait-ok",
+                "echo approve-wait-deny",
+                "echo approve-wait-revoke",
+            )
+        } else {
+            (
+                "sh",
+                "echo approve-wait-ok",
+                "echo approve-wait-deny",
+                "echo approve-wait-revoke",
+            )
+        };
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let project = home.join("files/demo-wait-approval");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let controller = Arc::new(ServiceController::open_inner(profile.clone(), Some(0)));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        let issued = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let agent_key = issued.secret.clone();
+        let token_id = issued.token.id.clone();
+        controller.set_exec_enabled(true).await.unwrap();
+        let port = controller.toggle(true).await.unwrap().api_port;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // 1. Short wait_for_approval timeout returns 202 with poll_url/next_action, and identical retry deduplicates.
+        let r1 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": ok_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 150
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 202);
+        let j1: Value = r1.json().await.unwrap();
+        assert_eq!(j1["status"], "awaiting_approval");
+        let job_id = j1["job_id"].as_str().unwrap().to_owned();
+        let approval_id = j1["approval"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            j1["poll_url"].as_str(),
+            Some(format!("/agent/v1/exec/{job_id}?wait_ms=20000").as_str())
+        );
+        assert_eq!(j1["next_action"], "poll_until_terminal");
+
+        // 2. Resubmitting the identical command with wait_for_approval reuses the same approval and completes inline once approved.
+        let ctrl_approve = controller.clone();
+        let approval_to_allow = approval_id.clone();
+        let approver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                ctrl_approve
+                    .exec
+                    .resolve_approval(&approval_to_allow, ApprovalDecision::AllowOnce)
+                    .unwrap()
+            );
+        });
+        let r2 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": ok_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 15000
+            }))
+            .send()
+            .await
+            .unwrap();
+        approver.await.unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        let j2: Value = r2.json().await.unwrap();
+        assert_eq!(j2["job_id"], job_id);
+        assert_eq!(j2["status"], "completed");
+        assert!(
+            j2["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("approve-wait-ok")
+        );
+        assert!(j2.get("poll_url").is_none());
+        assert!(j2.get("next_action").is_none());
+        assert!(controller.snapshot().pending_approvals.is_empty());
+
+        // 3. Denying during wait_for_approval returns 200 terminal denied promptly.
+        let ctrl_deny = controller.clone();
+        let denier = tokio::spawn(async move {
+            for _ in 0..40 {
+                if let Some(p) = ctrl_deny.snapshot().pending_approvals.into_iter().next() {
+                    let _ = ctrl_deny
+                        .exec
+                        .resolve_approval(&p.id, ApprovalDecision::Deny);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let r3 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": deny_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 10000
+            }))
+            .send()
+            .await
+            .unwrap();
+        denier.await.unwrap();
+        assert_eq!(r3.status().as_u16(), 200);
+        let j3: Value = r3.json().await.unwrap();
+        assert_eq!(j3["status"], "denied");
+        assert!(j3.get("poll_url").is_none());
+
+        // 4. Disabling the token while waiting for approval rejects with 401.
+        let ctrl_revoke = controller.clone();
+        let tid = token_id.clone();
+        let revoker = tokio::spawn(async move {
+            for _ in 0..40 {
+                if !ctrl_revoke.snapshot().pending_approvals.is_empty() {
+                    let _ = ctrl_revoke.disable_agent_token_emergency(&tid, "test");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let r4 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": revoke_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 10000
+            }))
+            .send()
+            .await
+            .unwrap();
+        revoker.await.unwrap();
+        assert_eq!(r4.status().as_u16(), 401);
+
+        controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -7860,7 +10285,7 @@ mod tests {
             .unwrap();
         let principal = controller.access.principal_by_id(&issued.token.id).unwrap();
         controller.set_exec_enabled(true).await.unwrap();
-        let submit = |alias: &str| {
+        let submit = |alias: &str, cmd: &str| {
             controller
                 .exec
                 .submit(
@@ -7868,7 +10293,7 @@ mod tests {
                     ExecRequest {
                         root: alias.into(),
                         mode: shell_mode,
-                        command: Some(sleep_cmd.into()),
+                        command: Some(cmd.into()),
                         ..Default::default()
                     },
                     controller.access.legacy_requests.read().unwrap(),
@@ -7877,9 +10302,14 @@ mod tests {
                 .unwrap()
                 .1
         };
-        let pending = submit("a");
-        let running = submit("a");
-        let other = submit("b");
+        let sleep_cmd_2 = if cfg!(windows) {
+            "ping -n 31 127.0.0.1"
+        } else {
+            "sleep 31"
+        };
+        let pending = submit("a", sleep_cmd);
+        let running = submit("a", sleep_cmd_2);
+        let other = submit("b", sleep_cmd);
         let approval = pending.approval.unwrap().id;
         controller
             .resolve_exec_approval(
@@ -8633,6 +11063,7 @@ mod tests {
                 scopes: AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -8642,6 +11073,7 @@ mod tests {
                 scopes: AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -8657,6 +11089,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -8959,6 +11392,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9344,6 +11778,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9357,10 +11792,10 @@ mod tests {
             .unwrap();
         let origin = format!("http://127.0.0.1:{port}");
 
-        // Reject duration > 24h
+        // Reject duration > 72h
         assert!(
             controller
-                .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Full, 24 * 3600 + 1)
+                .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Full, 72 * 3600 + 1)
                 .is_err()
         );
 
@@ -9545,6 +11980,7 @@ mod tests {
             },
             roots: None,
             agent_task_inbox_mode: Default::default(),
+            ..Default::default()
         };
         let tok_a = controller
             .create_agent_token(make_token("muse-a"))
@@ -9583,7 +12019,7 @@ mod tests {
                 .grant_timed_auto_approve_batch(
                     &[tok_a.token.id.clone()],
                     TimedGrantTier::Full,
-                    24 * 3600 + 1,
+                    72 * 3600 + 1,
                 )
                 .is_err()
         );
@@ -9973,6 +12409,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9988,6 +12425,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -10308,6 +12746,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -10469,6 +12908,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -10478,6 +12918,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -10950,6 +13391,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -11192,6 +13634,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -11347,6 +13790,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -11688,6 +14132,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
             )
             .await
@@ -11897,6 +14342,7 @@ mod tests {
                         scopes: no_tasks,
                         roots: None,
                         agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -11913,6 +14359,7 @@ mod tests {
                         scopes: full_scopes,
                         roots: None,
                         agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -12062,6 +14509,7 @@ mod tests {
                         scopes: full_scopes,
                         roots: None,
                         agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -12105,6 +14553,7 @@ mod tests {
                         scopes: full_scopes,
                         roots: None,
                         agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -12120,6 +14569,7 @@ mod tests {
                     scopes: full_scopes,
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
             )
             .await
@@ -12138,6 +14588,7 @@ mod tests {
                     scopes: full_scopes,
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
             )
             .await
@@ -12293,6 +14744,7 @@ mod tests {
                             scopes: full_scopes,
                             roots: None,
                             agent_task_inbox_mode: Default::default(),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -12325,6 +14777,7 @@ mod tests {
                                 scopes: full_scopes,
                                 roots: None,
                                 agent_task_inbox_mode: Default::default(),
+                                ..Default::default()
                             },
                         )
                         .await
@@ -12348,6 +14801,7 @@ mod tests {
                                 scopes: full_scopes,
                                 roots: None,
                                 agent_task_inbox_mode: Default::default(),
+                                ..Default::default()
                             },
                         )
                         .await
@@ -12364,6 +14818,7 @@ mod tests {
                             scopes: full_scopes,
                             roots: None,
                             agent_task_inbox_mode: Default::default(),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -12479,6 +14934,7 @@ mod tests {
                             scopes: full_scopes,
                             roots: None,
                             agent_task_inbox_mode: Default::default(),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -12535,6 +14991,7 @@ mod tests {
                             scopes: full_scopes,
                             roots: None,
                             agent_task_inbox_mode: Default::default(),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -12833,6 +15290,7 @@ mod tests {
                                 scopes: next_scopes,
                                 roots: None,
                                 agent_task_inbox_mode: Default::default(),
+                                ..Default::default()
                             },
                         )
                         .await
@@ -12848,6 +15306,7 @@ mod tests {
                             scopes: next_scopes,
                             roots: None,
                             agent_task_inbox_mode: Default::default(),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -12872,6 +15331,7 @@ mod tests {
                             scopes: full_scopes,
                             roots: None,
                             agent_task_inbox_mode: Default::default(),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -12890,6 +15350,7 @@ mod tests {
                         scopes: full_scopes,
                         roots: None,
                         agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -13032,6 +15493,8 @@ mod tests {
                 scopes: full_scopes,
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                agent_task_role: Default::default(),
+                require_task_approval: false,
             },
         )
         .await
@@ -13059,6 +15522,8 @@ mod tests {
                 scopes: full_scopes,
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                agent_task_role: Default::default(),
+                require_task_approval: false,
             },
         )
         .await
@@ -13129,30 +15594,42 @@ mod tests {
             )
             .unwrap();
         let task_id2 = created2.1.task_id;
-        ctrl.agent_tasks
-            .claim_task(
-                &task_id2,
-                WorkerIdentity {
-                    worker_kind: "antigravity".into(),
-                    worker_id: "agy-test-1".into(),
-                    worker_name: Some("Antigravity".into()),
-                    worker_session_id: None,
-                    external_ref: None,
-                    identity_verified: false,
-                    identity_source: "self_reported".into(),
-                },
-                None,
-            )
-            .unwrap();
-        assert!(
-            ctrl.agent_tasks
-                .is_task_claimed_without_submission(&task_id2)
-        );
-
+        let tasks_for_claim = ctrl.agent_tasks.clone();
+        let claim_task_id2 = task_id2.clone();
         ctrl.cli_runner
-            .start_run_with_timeout(
-                task_id2.clone(),
-                LocalCliTool::Antigravity,
+            .set_before_spawn_hook_for_test(Arc::new(move || {
+                let run_id = tasks_for_claim.executions(&claim_task_id2)[0]
+                    .run_id
+                    .clone();
+                tasks_for_claim
+                    .claim_with_run(
+                        &claim_task_id2,
+                        WorkerIdentity {
+                            worker_kind: "antigravity".into(),
+                            worker_id: "agy-test-1".into(),
+                            worker_name: Some("Antigravity".into()),
+                            worker_session_id: None,
+                            external_ref: None,
+                            identity_verified: false,
+                            identity_source: "self_reported".into(),
+                        },
+                        None,
+                        Some(&run_id),
+                    )
+                    .unwrap();
+            }));
+        ctrl.cli_runner
+            .set_verifying_timeout_for_test(Duration::from_millis(200));
+        let res2 = ctrl
+            .cli_runner
+            .reserve_manual(&task_id2, LocalCliTool::Antigravity, 0)
+            .unwrap();
+        ctrl.cli_runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res2,
+                || Ok(()),
                 work_dir.clone(),
                 "continue".into(),
                 CliPermissionMode::WorkspaceAuto,
@@ -13368,8 +15845,9 @@ mod tests {
         p2_wait(&ctrl, || ctrl.agent_tasks.executions(&id).len() == 2).await;
         assert_eq!(ctrl.agent_tasks.executions(&id)[1].tool, Claude);
         for tool in [Codex, Antigravity] {
-            let prompt =
-                ServiceController::build_cli_pickup_prompt_parts(tool, &id, "test", "work", true);
+            let prompt = ServiceController::build_cli_pickup_prompt_parts(
+                tool, &id, "test", "work", true, false,
+            );
             assert!(prompt.contains("previous_attempt") && prompt.contains("existing git changes"));
         }
         p2_finish(&ctrl).await;
@@ -13410,6 +15888,530 @@ mod tests {
         assert!(Instant::now() >= until);
         assert_eq!(ctrl.agent_tasks.executions(&agy)[0].tool, Antigravity);
         assert_eq!(ctrl.cli_runner.active_task_ids(), [agy]);
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn v075_space_target_respects_global_dispatch_allow_list() {
+        use crate::core::cli_runner::TargetWorker;
+        let (ctrl, p) = p2_controller().await;
+        let policy = |target| {
+            Some(SpacePolicy {
+                default_worker: Some(target),
+                ..Default::default()
+            })
+        };
+        ctrl.set_task_space_policy("default", policy(TargetWorker::Claude))
+            .unwrap();
+        let blocked = p2_queue(&ctrl, &p, None, false);
+        ctrl.set_task_space_policy("default", policy(TargetWorker::Codex))
+            .unwrap();
+        let allowed = p2_queue(&ctrl, &p, None, false);
+        ctrl.set_task_space_policy("default", None).unwrap();
+        let fallback = p2_queue(&ctrl, &p, None, false);
+        ctrl.set_agent_task_allowed_auto_tools(vec![LocalCliTool::Codex])
+            .unwrap();
+        ctrl.schedule_auto_cli_dispatch();
+        assert_eq!(ctrl.cli_runner.active_and_reserved_count(), 0);
+        ctrl.set_agent_task_cli_settings(
+            true,
+            Some(LocalCliTool::Codex),
+            CliPermissionMode::WorkspaceAuto,
+        )
+        .await
+        .unwrap();
+        p2_wait(&ctrl, || {
+            !ctrl.agent_tasks.executions(&allowed).is_empty()
+                && !ctrl.agent_tasks.executions(&fallback).is_empty()
+        })
+        .await;
+        for id in [&allowed, &fallback] {
+            assert_eq!(ctrl.agent_tasks.executions(id)[0].tool, LocalCliTool::Codex);
+        }
+        assert!(ctrl.agent_tasks.is_task_still_queued(&blocked));
+        assert!(ctrl.agent_tasks.executions(&blocked).is_empty());
+        assert_eq!(
+            ctrl.agent_tasks
+                .get_task_detail(&blocked)
+                .unwrap()
+                .effective_target_worker,
+            Some(TargetWorker::Claude)
+        );
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn v075_real_zero_exit_verifies_delivery_timeout_and_cancel() {
+        use crate::core::agent_tasks::{ResultSubmitInput, WorkerIdentity};
+        let (ctrl, p) = p2_controller().await;
+        let runner = &ctrl.cli_runner;
+        let tool = LocalCliTool::Codex;
+        let cwd = ctrl.profile.home.join("files/work");
+        let script = ctrl.profile.home.join(if cfg!(windows) {
+            "deliver.cmd"
+        } else {
+            "deliver.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(&script, "@echo off\r\nexit /b 0\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runner.set_custom_paths([(tool, script.display().to_string())].into());
+        for (scenario, expected) in [
+            ("deliver", "completed"),
+            ("early", "completed"),
+            ("timeout", "exited"),
+            ("cancel", "stopped"),
+        ] {
+            let id = p2_queue(&ctrl, &p, None, false);
+            let tasks = ctrl.agent_tasks.clone();
+            let claim_id = id.clone();
+            let result = || ResultSubmitInput {
+                summary: "done".into(),
+                ..Default::default()
+            };
+            runner.set_verifying_timeout_for_test(if scenario == "timeout" {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(3)
+            });
+            runner.set_before_spawn_hook_for_test(Arc::new(move || {
+                let run_id = tasks.executions(&claim_id)[0].run_id.clone();
+                let worker = WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "delivery".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                };
+                tasks
+                    .claim_with_run(&claim_id, worker, None, Some(&run_id))
+                    .unwrap();
+                if scenario == "early" {
+                    tasks
+                        .submit_result(&claim_id, "delivery", result())
+                        .unwrap();
+                }
+            }));
+            let reservation = runner.reserve_manual(&id, tool, 0).unwrap();
+            runner
+                .start_selected(
+                    Default::default(),
+                    Arc::downgrade(&ctrl.agent_tasks),
+                    reservation,
+                    || Ok(()),
+                    cwd.clone(),
+                    "deliver".into(),
+                    CliPermissionMode::WorkspaceAuto,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let view = || {
+                runner
+                    .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                    .runs
+                    .into_iter()
+                    .find(|v| v.task_id == id)
+                    .unwrap()
+            };
+            let desktop = || ctrl.desktop_task(ctrl.agent_tasks.get_task_detail(&id).unwrap());
+            if scenario != "early" {
+                p2_wait(&ctrl, || view().state == "verifying").await;
+                assert_eq!(runner.active_count(), 1);
+                assert!(!desktop().cli_interrupted);
+                if scenario == "deliver" {
+                    ctrl.agent_tasks
+                        .submit_result(&id, "delivery", result())
+                        .unwrap();
+                }
+                if scenario == "cancel" {
+                    assert!(ctrl.stop_agent_task_cli_run(&id));
+                }
+            }
+            p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+            let finished = view();
+            assert_eq!(finished.state, expected, "{scenario}: {finished:?}");
+            assert_eq!(finished.exit_code, Some(0));
+            let task = desktop();
+            assert!(task.cli_executions[0].claimed);
+            assert_eq!(task.cli_executions[0].outcome, expected);
+            assert_eq!(
+                task.cli_interrupted,
+                matches!(expected, "exited" | "stopped")
+            );
+        }
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn v075_zero_exit_verifying_cancel_requeue_and_soft_deny_race() {
+        use crate::core::agent_tasks::{ResultSubmitInput, WorkerIdentity};
+        let (ctrl, p) = p2_controller().await;
+        let runner = &ctrl.cli_runner;
+        let tool = LocalCliTool::Codex;
+        let cwd = ctrl.profile.home.join("files/work");
+        let script = ctrl.profile.home.join(if cfg!(windows) {
+            "soft-deny-race.cmd"
+        } else {
+            "soft-deny-race.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(
+            &script,
+            "@echo off\r\necho permission denied\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\necho permission denied\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runner.set_custom_paths([(tool, script.display().to_string())].into());
+        runner.set_verifying_timeout_for_test(Duration::from_secs(3));
+        for (scenario, expected) in [
+            ("task_cancelled", "exited"),
+            ("task_requeued", "exited"),
+            ("deliver_beats_soft_deny", "completed"),
+        ] {
+            let id = p2_queue(&ctrl, &p, None, false);
+            let tasks = ctrl.agent_tasks.clone();
+            let claim_id = id.clone();
+            runner.set_before_spawn_hook_for_test(Arc::new(move || {
+                let run_id = tasks.executions(&claim_id)[0].run_id.clone();
+                let worker = WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "race-worker".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                };
+                tasks
+                    .claim_with_run(&claim_id, worker, None, Some(&run_id))
+                    .unwrap();
+            }));
+            let reservation = runner.reserve_manual(&id, tool, 0).unwrap();
+            runner
+                .start_selected(
+                    Default::default(),
+                    Arc::downgrade(&ctrl.agent_tasks),
+                    reservation,
+                    || Ok(()),
+                    cwd.clone(),
+                    "race".into(),
+                    CliPermissionMode::WorkspaceAuto,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let view = || {
+                runner
+                    .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                    .runs
+                    .into_iter()
+                    .find(|v| v.task_id == id)
+                    .unwrap()
+            };
+            p2_wait(&ctrl, || view().state == "verifying").await;
+            match scenario {
+                "task_cancelled" => {
+                    ctrl.agent_tasks
+                        .cancel_task(None, "desktop:local", &id, Some("stop"))
+                        .unwrap();
+                }
+                "task_requeued" => {
+                    ctrl.agent_tasks
+                        .reply_task(
+                            None,
+                            "desktop:local",
+                            &id,
+                            serde_json::from_value(serde_json::json!({
+                                "action": "requeue",
+                                "message": "requeue"
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    ctrl.agent_tasks
+                        .submit_result(
+                            &id,
+                            "race-worker",
+                            ResultSubmitInput {
+                                summary: "delivered in verifying".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+            let finished = view();
+            assert_eq!(finished.state, expected, "{scenario}: {finished:?}");
+            assert_eq!(ctrl.agent_tasks.executions(&id)[0].outcome, expected);
+        }
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p3_agy_stderr_soft_deny_and_run_scoped_handshake() {
+        use crate::core::agent_tasks::{PlanSubmitInput, ResultSubmitInput, WorkerIdentity};
+        let (ctrl, p) = p2_controller().await;
+        let runner = &ctrl.cli_runner;
+        let tool = LocalCliTool::Antigravity;
+        let cwd = ctrl.profile.home.join("files/work");
+        let script = ctrl.profile.home.join(if cfg!(windows) {
+            "agy-soft-deny.cmd"
+        } else {
+            "agy-soft-deny.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(
+            &script,
+            "@echo off\r\necho headless mode cannot prompt for mcp(muselink/submit_result) so it was auto-denied 1>&2\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &script,
+                "#!/bin/sh\necho \"headless mode cannot prompt for mcp(muselink/submit_result) so it was auto-denied\" >&2\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runner.set_custom_paths([(tool, script.display().to_string())].into());
+        runner.set_verifying_timeout_for_test(Duration::from_millis(300));
+        let worker_for = |id: &str| WorkerIdentity {
+            worker_kind: "antigravity".into(),
+            worker_id: id.into(),
+            worker_name: None,
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".into(),
+        };
+
+        // 1. Unsubmitted Antigravity stderr soft-deny MUST fail on timeout with slot freed.
+        let id_fail = p2_queue(&ctrl, &p, None, false);
+        let tasks = ctrl.agent_tasks.clone();
+        let claim_fail = id_fail.clone();
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let run_id = tasks.executions(&claim_fail)[0].run_id.clone();
+            tasks
+                .claim_with_run(&claim_fail, worker_for("agy-fail"), None, Some(&run_id))
+                .unwrap();
+        }));
+        let res = runner.reserve_manual(&id_fail, tool, 0).unwrap();
+        runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res,
+                || Ok(()),
+                cwd.clone(),
+                "agy-fail".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+        let failed_view = runner
+            .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+            .runs
+            .into_iter()
+            .find(|v| v.task_id == id_fail)
+            .unwrap();
+        assert_eq!(failed_view.state, "failed", "{failed_view:?}");
+        assert!(failed_view.error.is_some());
+
+        // 2. Plan submitted & approved immediately back to Running BEFORE verifying reads -> still completed!
+        let id_plan = p2_queue(&ctrl, &p, None, true);
+        let tasks = ctrl.agent_tasks.clone();
+        let claim_plan = id_plan.clone();
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let run_id = tasks.executions(&claim_plan)[0].run_id.clone();
+            tasks
+                .claim_with_run(&claim_plan, worker_for("agy-plan"), None, Some(&run_id))
+                .unwrap();
+            tasks
+                .submit_plan(
+                    &claim_plan,
+                    "agy-plan",
+                    PlanSubmitInput {
+                        summary: "plan ok".into(),
+                        files_to_touch: vec!["a.txt".into()],
+                        risks: vec![],
+                    },
+                )
+                .unwrap();
+            tasks
+                .reply_task(
+                    None,
+                    "desktop:local",
+                    &claim_plan,
+                    serde_json::from_value(serde_json::json!({
+                        "action": "approve_plan",
+                        "message": "go"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }));
+        let res = runner.reserve_manual(&id_plan, tool, 0).unwrap();
+        runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res,
+                || Ok(()),
+                cwd.clone(),
+                "agy-plan".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+        let plan_view = runner
+            .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+            .runs
+            .into_iter()
+            .find(|v| v.task_id == id_plan)
+            .unwrap();
+        assert_eq!(plan_view.state, "completed", "{plan_view:?}");
+
+        // 3. Cross-round credit theft prevention: run1 exits without submitting; run2 submits; run1 state MUST stay NotDelivered.
+        let id_x = p2_queue(&ctrl, &p, None, false);
+        let run1 = crate::core::cli_model::Execution::new(tool, Default::default(), &cwd, &[], &[]);
+        let run1_id = run1.run_id.clone();
+        ctrl.agent_tasks
+            .record_execution(&id_x, run1, None)
+            .unwrap();
+        ctrl.agent_tasks
+            .claim_with_run(&id_x, worker_for("w1"), None, Some(&run1_id))
+            .unwrap();
+        ctrl.agent_tasks
+            .reply_task(
+                None,
+                "desktop:local",
+                &id_x,
+                serde_json::from_value(serde_json::json!({
+                    "action": "requeue",
+                    "message": "next worker"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let run2 = crate::core::cli_model::Execution::new(tool, Default::default(), &cwd, &[], &[]);
+        let run2_id = run2.run_id.clone();
+        assert_eq!(
+            ctrl.agent_tasks.get_task_detail(&id_x).unwrap().status,
+            crate::core::agent_tasks::AgentTaskStatus::Queued,
+            "task must be Queued right after requeue"
+        );
+        assert!(
+            !ctrl
+                .agent_tasks
+                .is_task_still_queued_for_run(&id_x, &run1_id),
+            "old run must never diagnose as unclaimed queued right after requeue while task is Queued"
+        );
+        ctrl.agent_tasks
+            .record_execution(&id_x, run2, None)
+            .unwrap();
+        ctrl.agent_tasks
+            .claim_with_run(&id_x, worker_for("w2"), None, Some(&run2_id))
+            .unwrap();
+        ctrl.agent_tasks
+            .submit_result(
+                &id_x,
+                "w2",
+                ResultSubmitInput {
+                    summary: "done by w2".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run1_id),
+            crate::core::agent_tasks::runtime::ZeroExitDeliveryState::NotDelivered
+        );
+        assert!(
+            !ctrl
+                .agent_tasks
+                .is_task_still_queued_for_run(&id_x, &run1_id),
+            "old run must never diagnose as unclaimed queued after requeue"
+        );
+        assert_eq!(
+            ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run2_id),
+            crate::core::agent_tasks::runtime::ZeroExitDeliveryState::Delivered
+        );
+
+        // 4. P2-02: Real in-window delivery AFTER entering `verifying` with Antigravity stderr soft-deny -> completed.
+        let id_win = p2_queue(&ctrl, &p, None, false);
+        let tasks = ctrl.agent_tasks.clone();
+        let claim_win = id_win.clone();
+        runner.set_verifying_timeout_for_test(Duration::from_secs(3));
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let run_id = tasks.executions(&claim_win)[0].run_id.clone();
+            tasks
+                .claim_with_run(&claim_win, worker_for("agy-win"), None, Some(&run_id))
+                .unwrap();
+        }));
+        let res = runner.reserve_manual(&id_win, tool, 0).unwrap();
+        runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res,
+                || Ok(()),
+                cwd.clone(),
+                "agy-win".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let win_view = || {
+            runner
+                .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                .runs
+                .into_iter()
+                .find(|v| v.task_id == id_win)
+                .unwrap()
+        };
+        p2_wait(&ctrl, || win_view().state == "verifying").await;
+        ctrl.agent_tasks
+            .submit_result(
+                &id_win,
+                "agy-win",
+                ResultSubmitInput {
+                    summary: "delivered during verifying".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+        let done_view = win_view();
+        assert_eq!(done_view.state, "completed", "{done_view:?}");
+        assert!(done_view.error.is_none(), "{done_view:?}");
+        assert_eq!(ctrl.agent_tasks.executions(&id_win)[0].outcome, "completed");
+
+        // 5. P1-06: Delivered run that is later cancelled or requeued resolves NotDelivered.
+        ctrl.agent_tasks
+            .cancel_task(None, "desktop:local", &id_x, Some("cancel after delivery"))
+            .unwrap();
+        assert_eq!(
+            ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run2_id),
+            crate::core::agent_tasks::runtime::ZeroExitDeliveryState::NotDelivered
+        );
         p2_finish(&ctrl).await;
     }
 

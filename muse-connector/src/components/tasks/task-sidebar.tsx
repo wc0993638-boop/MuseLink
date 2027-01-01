@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -160,9 +161,6 @@ function TaskTreeItem({
                 <>
                   <ArrowRight className="size-3 shrink-0 opacity-55" />
                   <AgentBrandLogo brand={targetMeta.brand} className="size-3.5 text-foreground/85" />
-                  <span className="truncate text-[10px] text-foreground/85">
-                    {targetMeta.label}
-                  </span>
                 </>
               ) : showWaitingPickup ? (
                 <>
@@ -185,6 +183,17 @@ function TaskTreeItem({
               </span>
             </TooltipTrigger>
             <TooltipContent side="right">{t("应用或电脑曾重启，原 Agent 会话可能已断开")}</TooltipContent>
+          </Tooltip>
+        ) : task.attention_reason === "queued_unclaimed_timeout" ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="ml-auto inline-flex items-center text-status-warning">
+                <AlertTriangle className="size-3.5" />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="right">
+              {t("排队超过 3 分钟仍未被认领，请检查目标 Agent 或空间配置")}
+            </TooltipContent>
           </Tooltip>
         ) : pendingMerge ? (
           <Tooltip>
@@ -572,6 +581,13 @@ export function TaskSidebar({
                     <FolderOpen className="size-3.5 shrink-0 opacity-90" />
                   )}
                   <span className="truncate">{spaceLabel}</span>
+                  {space.policy && Object.values(space.policy).some((v) => v !== null && v !== undefined) ? (
+                    <AppTooltip content={t("已配置空间协作策略")} side="right">
+                      <span className="inline-flex shrink-0 items-center text-muted-foreground/75">
+                        <SlidersHorizontal className="size-3" />
+                      </span>
+                    </AppTooltip>
+                  ) : null}
                   <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-1">
                     {collapsed && attentionCount > 0 ? (
                       <span

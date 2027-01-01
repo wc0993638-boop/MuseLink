@@ -15,6 +15,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Settings,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
@@ -32,13 +33,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { publicAddress } from "@/lib/setup-progress";
-import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities } from "@/lib/agent-setup";
+import { agentTrial, connectorBrief, defaultTokenScopes, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities, tokenTaskPermissions } from "@/lib/agent-setup";
 import type {
   AgentTokenScopes,
   AgentTokenView,
@@ -56,6 +57,7 @@ type EditorState = {
   note: string;
   enabled: boolean;
   scopes: AgentTokenScopes;
+  desktopDecisionOnly: boolean;
   rootMode: "global" | "selected";
   selectedRoots: string[];
 };
@@ -92,19 +94,6 @@ function formatDiskAlias(alias: string) {
   if (alias === "root") return "/";
   if (alias.startsWith("drive-")) return alias.slice("drive-".length).toUpperCase() + ":";
   return alias;
-}
-
-function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
-  const policy = snapshot.file_access;
-  const canRead = !!policy && policy.read !== "off";
-  const canWrite = !!policy && policy.write !== "off";
-  return {
-    search: !!policy && policy.search !== "off",
-    read: canRead,
-    write: canWrite,
-    exec: snapshot.exec_enabled,
-    agent_tasks: Boolean(snapshot.agent_tasks?.enabled && canRead && canWrite),
-  };
 }
 
 function fallbackRootNodes(snapshot: Snapshot): AuthorizedFolderNode[] {
@@ -405,7 +394,12 @@ export default function AgentConnection({
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: execSupported && execEnabled,
-    agent_tasks: Boolean(
+    agent_tasks_read: Boolean(
+      snapshot.agent_tasks?.enabled &&
+      policy &&
+      policy.read !== "off",
+    ),
+    agent_tasks_write: Boolean(
       snapshot.agent_tasks?.enabled &&
       policy &&
       policy.read !== "off" &&
@@ -415,16 +409,13 @@ export default function AgentConnection({
 
   const openCreateDialog = () => {
     setEditorError(null);
-    const defaults = defaultScopesFromPolicy(snapshot);
-    const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
-      ? defaults
-      : { search: true, read: true, write: false, exec: false, agent_tasks: false };
     setEditor({
       mode: "create",
       token: null,
       note: "",
       enabled: true,
-      scopes: ensured,
+      scopes: defaultTokenScopes(snapshot),
+      desktopDecisionOnly: true,
       rootMode: "global",
       selectedRoots: [],
     });
@@ -438,6 +429,9 @@ export default function AgentConnection({
       note: token.note,
       enabled: token.enabled,
       scopes: { ...token.scopes, agent_tasks: Boolean(token.scopes.agent_tasks) },
+      desktopDecisionOnly:
+        !token.scopes.agent_tasks || !token.scopes.read || !token.scopes.write ||
+        (token.agent_task_role ?? "full_collab") !== "full_collab" || Boolean(token.require_task_approval),
       rootMode: token.roots ? "selected" : "global",
       selectedRoots: token.roots ? [...token.roots] : [],
     });
@@ -507,16 +501,19 @@ export default function AgentConnection({
 
   const submitEditor = async () => {
     if (!editor || busy) return;
+    const requestedWrite = globalAllows.write ? editor.scopes.write : false;
+    const requestedRead = globalAllows.read ? editor.scopes.read : false;
     const effectiveSubmittedScopes: AgentTokenScopes = {
       search: globalAllows.search ? editor.scopes.search : false,
-      read: globalAllows.read ? editor.scopes.read : false,
-      write: globalAllows.write ? editor.scopes.write : false,
+      read: requestedRead,
+      write: requestedWrite,
       exec: globalAllows.exec ? editor.scopes.exec
         : snapshot.sandbox_backend === "unsupported" && !!editor.token?.scopes.exec,
-      agent_tasks: globalAllows.agent_tasks
-        ? Boolean(editor.scopes.agent_tasks)
+      agent_tasks: globalAllows.agent_tasks_read
+        ? Boolean(editor.scopes.agent_tasks && requestedRead)
         : Boolean(editor.token?.scopes.agent_tasks),
     };
+    const taskPermissions = tokenTaskPermissions(effectiveSubmittedScopes, !editor.desktopDecisionOnly);
     if (
       !effectiveSubmittedScopes.search &&
       !effectiveSubmittedScopes.read &&
@@ -541,6 +538,7 @@ export default function AgentConnection({
             note: editor.note.trim(),
             scopes: effectiveSubmittedScopes,
             agent_task_inbox_mode: "strict_approval",
+            ...taskPermissions,
             roots,
           },
         },
@@ -567,6 +565,7 @@ export default function AgentConnection({
           enabled: editor.enabled,
           scopes: effectiveSubmittedScopes,
           agent_task_inbox_mode: editor.token.agent_task_inbox_mode ?? "strict_approval",
+          ...taskPermissions,
           roots,
         },
       },
@@ -591,6 +590,8 @@ export default function AgentConnection({
           enabled: nextEnabled,
           scopes: token.scopes,
           agent_task_inbox_mode: token.agent_task_inbox_mode ?? "strict_approval",
+          agent_task_role: token.agent_task_role ?? "full_collab",
+          require_task_approval: Boolean(token.require_task_approval),
           roots: token.roots,
         },
       },
@@ -799,7 +800,19 @@ export default function AgentConnection({
                   if (token.effective_read) caps.push(t("读取"));
                   if (token.effective_write) caps.push(t("写入"));
                   if (token.effective_exec) caps.push(t("命令"));
-                  if (token.effective_agent_tasks && snapshot.agent_tasks?.enabled) caps.push(t("协作"));
+                  if (token.effective_agent_tasks && snapshot.agent_tasks?.enabled) {
+                    if (token.agent_task_role === "assistant_only") {
+                      caps.push(t("只读协作"));
+                    } else if (
+                      token.agent_task_role === "dispatch_only" ||
+                      token.require_task_approval
+                    ) {
+                      caps.push(t("协作"));
+                    } else {
+                      caps.push(t("协作"));
+                      caps.push(t("审批与验收"));
+                    }
+                  }
 
                   const copyInstrButton = (
                     <Button
@@ -839,7 +852,7 @@ export default function AgentConnection({
                                     className="inline-flex cursor-help items-center text-muted-foreground hover:text-foreground"
                                     aria-label={t("名称同步说明")}
                                   >
-                                    <Info className="size-3.5" />
+                                    <Info className="size-3.5 translate-y-[0.5px]" />
                                   </span>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-64">
@@ -919,23 +932,45 @@ export default function AgentConnection({
                             />
                           </Button>
                         ) : null}
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => openEditDialog(token)}>
-                          {t("编辑")}
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => requestRotate(token)}>
-                          <RefreshCw data-icon="inline-start" />
-                          {t("轮换")}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-status-error hover:text-status-error"
-                          disabled={busy}
-                          onClick={() => requestRevoke(token)}
-                        >
-                          <Trash2 data-icon="inline-start" />
-                          {t("撤销")}
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <AppTooltip content={t("编辑令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("编辑令牌")}
+                              onClick={() => openEditDialog(token)}
+                            >
+                              <Settings />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("轮换令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("轮换令牌")}
+                              onClick={() => requestRotate(token)}
+                            >
+                              <RefreshCw />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("撤销令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              className="text-status-error hover:text-status-error"
+                              disabled={busy}
+                              aria-label={t("撤销令牌")}
+                              onClick={() => requestRevoke(token)}
+                            >
+                              <Trash2 />
+                            </Button>
+                          </AppTooltip>
+                        </div>
                       </div>
 
                       {rowCopy && !rowCopy.copied ? (
@@ -978,24 +1013,11 @@ export default function AgentConnection({
           {editor ? (
             <FieldGroup className="gap-4">
               {editor.mode === "edit" && editor.token ? (
-                <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="shrink-0 text-caption text-muted-foreground">{t("Muse 名称")}</span>
-                    <span className="truncate text-sm font-medium text-foreground">
-                      {editor.token.muse_name ?? (editor.token.last_used_at ? t("未同步（已接入）") : t("等待 Muse 首次接入同步"))}
-                    </span>
-                  </div>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="inline-flex shrink-0 cursor-help items-center gap-1 text-caption text-muted-foreground">
-                        <span>{t("随 Muse 同步")}</span>
-                        <Info className="size-3.5" />
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-64">
-                      {t("由对应 Muse 首次接入或经你同意改名后自动同步，本机不可手动修改。")}
-                    </TooltipContent>
-                  </Tooltip>
+                <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/40 px-3 py-2.5">
+                  <span className="shrink-0 text-sm text-muted-foreground">{t("Muse 名称")}</span>
+                  <span className="truncate text-sm font-medium text-foreground">
+                    {editor.token.muse_name ?? (editor.token.last_used_at ? t("未同步（已接入）") : t("等待 Muse 首次接入同步"))}
+                  </span>
                 </div>
               ) : null}
 
@@ -1009,9 +1031,6 @@ export default function AgentConnection({
                   placeholder={t("例如：后端开发、只读审阅")}
                   onChange={(event) => setEditor(prev => prev ? { ...prev, note: event.target.value } : null)}
                 />
-                <FieldDescription>
-                  {t("仅保存在本机且 AI 无法修改，用于列表、日志和审批弹窗中快速辨认。")}
-                </FieldDescription>
               </Field>
 
               <div className="flex flex-col gap-2">
@@ -1022,7 +1041,7 @@ export default function AgentConnection({
                     ["read", t("读取与列目录"), globalAllows.read],
                     ["write", t("写入与建目录"), globalAllows.write],
                     ...(execSupported ? [["exec", t("执行本机命令"), globalAllows.exec] as const] : []),
-                    ["agent_tasks", t("派发协作任务"), globalAllows.agent_tasks],
+                    ["agent_tasks", t("Agent 任务协作"), globalAllows.agent_tasks_read],
                   ] as const).map(([key, label, globalOn]) => {
                     const checkedValue = Boolean(editor.scopes[key]);
                     const rowContent = (
@@ -1041,7 +1060,25 @@ export default function AgentConnection({
                           disabled={!globalOn}
                           onCheckedChange={(checked) => {
                             if (!globalOn) return;
-                            setEditor(prev => prev ? { ...prev, scopes: { ...prev.scopes, [key]: checked } } : null);
+                            setEditor((prev) => {
+                              if (!prev) return null;
+                              const nextScopes = { ...prev.scopes, [key]: checked };
+                              if (key === "agent_tasks" && checked && globalAllows.read) {
+                                nextScopes.read = true;
+                              }
+                              if (key === "read" && !checked && nextScopes.agent_tasks) {
+                                nextScopes.agent_tasks = false;
+                              }
+                              const disablesDecisions =
+                                (key === "agent_tasks" && !checked) ||
+                                (key === "write" && !checked) ||
+                                (key === "read" && !checked);
+                              return {
+                                ...prev,
+                                scopes: nextScopes,
+                                desktopDecisionOnly: disablesDecisions ? true : prev.desktopDecisionOnly,
+                              };
+                            });
                           }}
                         />
                       </label>
@@ -1053,7 +1090,7 @@ export default function AgentConnection({
                           <TooltipTrigger asChild>{rowContent}</TooltipTrigger>
                           <TooltipContent>
                             {key === "agent_tasks"
-                              ? t("需先开启本地读写权限，并保持本机 Agent 协作处于开启状态")
+                              ? t("需先开启本地读取权限，并保持本机 Agent 协作处于开启状态")
                               : t("需先在「权限」开启总开关")}
                           </TooltipContent>
                         </Tooltip>
@@ -1061,7 +1098,79 @@ export default function AgentConnection({
                     }
                     return rowContent;
                   })}
+
+                  {(() => {
+                    const decisionsAvailable =
+                      globalAllows.agent_tasks_write &&
+                      Boolean(editor.scopes.agent_tasks) &&
+                      editor.scopes.read && editor.scopes.write;
+                    const allowTaskDecisions = decisionsAvailable && !editor.desktopDecisionOnly;
+                    const decisionRow = (
+                      <label
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm",
+                          decisionsAvailable ? "cursor-pointer" : "cursor-not-allowed",
+                        )}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "truncate",
+                              decisionsAvailable ? "text-foreground" : "text-muted-foreground/70",
+                            )}
+                          >
+                            {t("审批与验收任务")}
+                          </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span
+                                tabIndex={0}
+                                onClick={(event) => event.preventDefault()}
+                                className="inline-flex shrink-0 cursor-help items-center text-muted-foreground hover:text-foreground"
+                                aria-label={t("审批与验收任务")}
+                              >
+                                <Info className="size-3.5 translate-y-[0.5px]" />
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent className="max-w-72 leading-5">
+                              {t("允许 Muse 直接批准协作空间内的方案及验收结果（受任务空间规则约束）。关闭时，这些决定只能由人工在本机或远程审批设备手动确认。")}
+                            </TooltipContent>
+                          </Tooltip>
+                        </span>
+                        <Switch
+                          checked={allowTaskDecisions}
+                          disabled={!decisionsAvailable}
+                          onCheckedChange={(checked) => {
+                            if (!decisionsAvailable) return;
+                            setEditor((prev) =>
+                              prev ? { ...prev, desktopDecisionOnly: !checked } : null,
+                            );
+                          }}
+                        />
+                      </label>
+                    );
+
+                    if (!decisionsAvailable) {
+                      return (
+                        <Tooltip>
+                          <TooltipTrigger asChild>{decisionRow}</TooltipTrigger>
+                          <TooltipContent>
+                            {t("需同时开启「写入与建目录」和「Agent 任务协作」")}
+                          </TooltipContent>
+                        </Tooltip>
+                      );
+                    }
+                    return decisionRow;
+                  })()}
                 </div>
+
+                {globalAllows.agent_tasks_read &&
+                editor.scopes.agent_tasks &&
+                (!editor.scopes.write || !globalAllows.agent_tasks_write) ? (
+                  <p className="text-caption text-muted-foreground">
+                    {t("未开启写入权限：此令牌仅可查看任务进度与提供建议，无法派单或审批。")}
+                  </p>
+                ) : null}
               </div>
 
               <Field className="gap-2">

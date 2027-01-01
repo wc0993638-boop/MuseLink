@@ -500,6 +500,7 @@ async fn drain_cli_pipe(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     buf: Arc<Mutex<Vec<u8>>>,
     max_bytes: usize,
+    truncated: Arc<std::sync::atomic::AtomicBool>,
     approval_tx: Option<tokio::sync::mpsc::Sender<String>>,
 ) {
     use tokio::io::AsyncReadExt;
@@ -535,6 +536,11 @@ async fn drain_cli_pipe(
             if remaining > 0 {
                 let take = remaining.min(n);
                 guard.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    truncated.store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                truncated.store(true, std::sync::atomic::Ordering::Release);
             }
             if !notified && approval_tx.is_some() {
                 let text = String::from_utf8_lossy(&guard);
@@ -579,6 +585,17 @@ async fn run_cli_with_options(
     timeout: Duration,
     watch_approval: bool,
 ) -> Result<String, String> {
+    run_cli_with_truncation(exe, args, timeout, watch_approval)
+        .await
+        .map(|(stdout, _)| stdout)
+}
+
+async fn run_cli_with_truncation(
+    exe: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+    watch_approval: bool,
+) -> Result<(String, bool), String> {
     let mut cmd = command(exe);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -597,12 +614,15 @@ async fn run_cli_with_options(
     let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel::<String>(2);
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdout_truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stderr_truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let stdout_task = child.stdout.take().map(|pipe| {
         tokio::spawn(drain_cli_pipe(
             pipe,
             stdout_buf.clone(),
             CLI_MAX_STDOUT_BYTES,
+            stdout_truncated.clone(),
             watch_approval.then(|| approval_tx.clone()),
         ))
     });
@@ -611,6 +631,7 @@ async fn run_cli_with_options(
             pipe,
             stderr_buf.clone(),
             CLI_MAX_STDERR_BYTES,
+            stderr_truncated.clone(),
             watch_approval.then(|| approval_tx.clone()),
         ))
     });
@@ -700,7 +721,10 @@ async fn run_cli_with_options(
                     ],
                 ));
             }
-            Ok(stdout.into_owned())
+            Ok((
+                stdout.into_owned(),
+                stdout_truncated.load(std::sync::atomic::Ordering::Acquire),
+            ))
         }
     }
 }
@@ -1102,9 +1126,12 @@ impl TunnelManager {
             ),
         )
     }
-    async fn verify_tailscale_https_ready(&self) -> Result<(), String> {
+    async fn verify_tailscale_https_ready(&self) -> Result<(), TailscaleHttpsReadyError> {
         let exe = self.tailscale_exe_for_diagnostics().await;
-        let raw = self.tailscale_cli(&["status", "--json"]).await?;
+        let raw = self
+            .tailscale_cli(&["status", "--json"])
+            .await
+            .map_err(TailscaleHttpsReadyError::Transient)?;
         let node = parse_tailscale_json(
             exe.as_deref(),
             &raw,
@@ -1114,8 +1141,9 @@ impl TunnelManager {
                 "ノード状態の解析に失敗しました",
                 "노드 상태를 구문 분석하지 못했습니다",
             ),
-        )?;
-        check_tailscale_https_ready(&node)
+        )
+        .map_err(TailscaleHttpsReadyError::Transient)?;
+        check_tailscale_https_ready_kind(&node)
     }
     fn forget_owner(&self) -> Result<(), String> {
         match std::fs::remove_file(self.owner_path()) {
@@ -1192,9 +1220,12 @@ impl TunnelManager {
                         self.usage = TunnelUse::Borrowed;
                     }
                 } else {
-                    self.verify_tailscale_https_ready()
-                        .await
-                        .inspect_err(|_| self.configuration_conflict = true)?;
+                    if let Err(err) = self.verify_tailscale_https_ready().await {
+                        if err.is_configuration_conflict() {
+                            self.configuration_conflict = true;
+                        }
+                        return Err(err.into_message());
+                    }
                     self.usage = TunnelUse::Idle;
                     self.remember(&effective_settings, port, None)?;
                     let flag = format!("--https={https_port}");
@@ -1639,6 +1670,367 @@ fn is_tailscale_coordination_health_warning(warning: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshAuditSeverity {
+    Ok,
+    Info,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshAuditPortFinding {
+    pub port: u16,
+    pub service: String,
+    pub exposed_non_loopback: bool,
+    pub bind_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshAuditCommandHint {
+    pub title: String,
+    pub description: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PortScanCoverage {
+    Complete,
+    Partial,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshAuditReport {
+    pub platform: String,
+    pub checked_at: String,
+    pub severity: MeshAuditSeverity,
+    pub tailscale_installed: bool,
+    pub tailscale_running: bool,
+    pub exposure_mode: String,
+    pub peer_count: usize,
+    pub port_scan_coverage: PortScanCoverage,
+    pub health_warnings: Vec<String>,
+    pub risky_ports: Vec<MeshAuditPortFinding>,
+    pub hints: Vec<MeshAuditCommandHint>,
+}
+
+fn mesh_service(port: u16) -> Option<&'static str> {
+    match port {
+        445 => Some("SMB"),
+        3389 => Some("RDP"),
+        5900 => Some("VNC"),
+        22 => Some("SSH"),
+        _ => None,
+    }
+}
+
+fn mesh_listener(ip: std::net::IpAddr, port: u16) -> Option<MeshAuditPortFinding> {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return None;
+    }
+    let service = mesh_service(port)?;
+    let bind = match (ip.is_unspecified(), ip.is_ipv4()) {
+        (true, true) => "0.0.0.0",
+        (true, false) => "[::]",
+        (false, true) => "IPv4",
+        (false, false) => "IPv6",
+    };
+    Some(MeshAuditPortFinding {
+        port,
+        service: service.into(),
+        exposed_non_loopback: true,
+        bind_summary: format!("{bind}:{port}"),
+    })
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn parse_mesh_netstat(text: &str, mac: bool) -> Vec<MeshAuditPortFinding> {
+    text.lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let proto = columns.next()?;
+            let local = if mac {
+                if !matches!(proto, "tcp4" | "tcp6" | "tcp46") {
+                    return None;
+                }
+                let local = columns.nth(2)?;
+                if columns.nth(1)? != "LISTEN" {
+                    return None;
+                }
+                local
+            } else {
+                if !proto.eq_ignore_ascii_case("TCP") {
+                    return None;
+                }
+                let local = columns.next()?;
+                if !columns.nth(1)?.eq_ignore_ascii_case("LISTENING") {
+                    return None;
+                }
+                local
+            };
+            let (host, port) = local.rsplit_once(if mac { '.' } else { ':' })?;
+            let host = host.trim_matches(['[', ']']).split('%').next()?;
+            let host = match host {
+                "*" if proto == "tcp6" => "::",
+                "*" => "0.0.0.0",
+                _ => host,
+            };
+            mesh_listener(host.parse().ok()?, port.parse().ok()?)
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mesh_proc(text: &str) -> Vec<MeshAuditPortFinding> {
+    text.lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let (raw, port) = columns.nth(1)?.split_once(':')?;
+            if columns.nth(1)? != "0A" || !raw.is_ascii() || !matches!(raw.len(), 8 | 32) {
+                return None;
+            }
+            let port = u16::from_str_radix(port, 16).ok()?;
+            mesh_service(port)?;
+            // Linux prints each 32-bit address word in native byte order.
+            let mut octets = [0u8; 16];
+            for offset in (0..raw.len()).step_by(8) {
+                let word = u32::from_str_radix(&raw[offset..offset + 8], 16).ok()?;
+                octets[offset / 2..offset / 2 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            let ip = if raw.len() == 8 {
+                std::net::IpAddr::from([octets[0], octets[1], octets[2], octets[3]])
+            } else {
+                std::net::IpAddr::from(octets)
+            };
+            mesh_listener(ip, port)
+        })
+        .collect()
+}
+
+pub fn evaluate_mesh_audit(
+    platform: &str,
+    exposure_mode: &str,
+    tailscale_status_json: Option<&Value>,
+    listeners: &[MeshAuditPortFinding],
+) -> MeshAuditReport {
+    let running = tailscale_status_json.is_some_and(|s| s["BackendState"] == "Running");
+    let peer_count = tailscale_status_json
+        .and_then(|s| s["Peer"].as_object())
+        .map_or(0, |p| p.len());
+    let health_warnings = tailscale_status_json
+        .map(|s| extract_tailscale_health(s).0)
+        .unwrap_or_default();
+    let mut risky_ports = Vec::new();
+    let mut hints = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for listener in listeners.iter().filter(|l| l.exposed_non_loopback) {
+        let port = listener.port;
+        let Some(service) = mesh_service(port) else {
+            continue;
+        };
+        // Rebuild the summary from a small vocabulary even for supplied fixtures.
+        let bind = match listener
+            .bind_summary
+            .rsplit_once(':')
+            .map(|(prefix, _)| prefix)
+        {
+            Some(v @ ("0.0.0.0" | "[::]" | "IPv4" | "IPv6")) => v,
+            Some(v) if v.contains(':') => "IPv6",
+            _ => "IPv4",
+        };
+        let bind_summary = format!("{bind}:{port}");
+        if risky_ports
+            .iter()
+            .any(|p: &MeshAuditPortFinding| p.bind_summary == bind_summary)
+        {
+            continue;
+        }
+        risky_ports.push(MeshAuditPortFinding {
+            port,
+            service: service.into(),
+            exposed_non_loopback: true,
+            bind_summary,
+        });
+        if !seen.insert(port) {
+            continue;
+        }
+        let command = match platform {
+            "windows" => format!(
+                "Get-NetTCPConnection -State Listen -LocalPort {port} | Select-Object LocalAddress,LocalPort,OwningProcess"
+            ),
+            "macos" => format!("lsof -nP -iTCP:{port} -sTCP:LISTEN"),
+            "linux" => format!("ss -ltnp 'sport = :{port}'"),
+            _ => continue,
+        };
+        hints.push(MeshAuditCommandHint {
+            title: msgf(
+                "检查 {} 端口 {}",
+                "Review {} port {}",
+                "{} ポート {} を確認",
+                "{} 포트 {} 확인",
+                &[&service, &port],
+            ),
+            description: msg(
+                "先确认监听进程。若无需远程访问，请在服务设置中限定为仅本机监听。",
+                "Check the listening process. If remote access is unnecessary, restrict the service to loopback in its settings.",
+                "待受プロセスを確認し、リモートアクセスが不要ならサービス設定でループバックに限定してください。",
+                "수신 프로세스를 확인하고 원격 접속이 필요 없다면 서비스 설정에서 루프백만 허용하세요.",
+            ),
+            command,
+        });
+    }
+    let severity = if !risky_ports.is_empty() {
+        MeshAuditSeverity::Warning
+    } else if !health_warnings.is_empty() || (tailscale_status_json.is_some() && !running) {
+        MeshAuditSeverity::Info
+    } else {
+        MeshAuditSeverity::Ok
+    };
+    MeshAuditReport {
+        platform: platform.to_owned(),
+        checked_at: String::new(),
+        severity,
+        tailscale_installed: tailscale_status_json.is_some(),
+        tailscale_running: running,
+        exposure_mode: exposure_mode.into(),
+        peer_count,
+        port_scan_coverage: PortScanCoverage::Complete,
+        health_warnings,
+        risky_ports,
+        hints,
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+fn combine_dual_stack_coverage<T>(
+    v4: Option<(Vec<T>, bool)>,
+    v6: Option<(Vec<T>, bool)>,
+) -> (Vec<T>, PortScanCoverage) {
+    match (v4, v6) {
+        (Some((mut a, trunc_a)), Some((b, trunc_b))) => {
+            a.extend(b);
+            let cov = if trunc_a || trunc_b {
+                PortScanCoverage::Partial
+            } else {
+                PortScanCoverage::Complete
+            };
+            (a, cov)
+        }
+        (Some((a, _)), None) | (None, Some((a, _))) => (a, PortScanCoverage::Partial),
+        (None, None) => (Vec::new(), PortScanCoverage::Failed),
+    }
+}
+
+async fn mesh_listeners() -> (Vec<MeshAuditPortFinding>, PortScanCoverage) {
+    #[cfg(windows)]
+    {
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return (Vec::new(), PortScanCoverage::Failed);
+        };
+        let path = PathBuf::from(root).join("System32/netstat.exe");
+        let run_proto = |proto: &'static str| {
+            let path = path.clone();
+            async move {
+                let (text, truncated) = run_cli_with_truncation(
+                    &path,
+                    &["-ano", "-p", proto],
+                    Duration::from_secs(3),
+                    false,
+                )
+                .await
+                .ok()?;
+                Some((parse_mesh_netstat(&text, false), truncated))
+            }
+        };
+        let (v4, v6) = tokio::join!(run_proto("TCP"), run_proto("TCPv6"));
+        combine_dual_stack_coverage(v4, v6)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = PathBuf::from("/usr/sbin/netstat");
+        match run_cli_with_truncation(&path, &["-an", "-p", "tcp"], Duration::from_secs(3), false)
+            .await
+            .ok()
+        {
+            Some((text, truncated)) => (
+                parse_mesh_netstat(&text, true),
+                if truncated {
+                    PortScanCoverage::Partial
+                } else {
+                    PortScanCoverage::Complete
+                },
+            ),
+            None => (Vec::new(), PortScanCoverage::Failed),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (v4, v6) = tokio::join!(
+            async {
+                tokio::fs::read_to_string("/proc/net/tcp")
+                    .await
+                    .ok()
+                    .map(|text| (parse_mesh_proc(&text), false))
+            },
+            async {
+                tokio::fs::read_to_string("/proc/net/tcp6")
+                    .await
+                    .ok()
+                    .map(|text| (parse_mesh_proc(&text), false))
+            },
+        );
+        combine_dual_stack_coverage(v4, v6)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        (Vec::new(), PortScanCoverage::Failed)
+    }
+}
+
+pub async fn run_tailscale_mesh_audit(exposure_mode: &str) -> MeshAuditReport {
+    let exe = tauri::async_runtime::spawn_blocking(|| discover_executable("tailscale.exe"))
+        .await
+        .ok()
+        .flatten();
+    let status = async {
+        let text = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_cli(exe.as_deref()?, &["status", "--json"]),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(Value::is_object)
+    };
+    let (status, (listeners, port_coverage)) = tokio::join!(status, mesh_listeners());
+    let mut report = evaluate_mesh_audit(
+        std::env::consts::OS,
+        exposure_mode,
+        status.as_ref(),
+        &listeners,
+    );
+    report.checked_at = crate::core::audit::now_iso();
+    report.tailscale_installed = exe.is_some();
+    report.port_scan_coverage = port_coverage;
+    if port_coverage != PortScanCoverage::Complete || (exe.is_some() && status.is_none()) {
+        report.health_warnings.push(msg(
+            "部分只读检查未能完成，请稍后重试。",
+            "Some read-only checks could not finish. Try again later.",
+            "一部の読み取り専用チェックを完了できませんでした。後でもう一度お試しください。",
+            "일부 읽기 전용 점검을 완료하지 못했습니다. 나중에 다시 시도하세요.",
+        ));
+        if report.risky_ports.is_empty() {
+            report.severity = MeshAuditSeverity::Info;
+        }
+    }
+    report
+}
+
 fn extract_tailscale_health(node: &Value) -> (Vec<String>, bool) {
     let mut warnings = Vec::new();
     let mut coordination_issue = false;
@@ -1741,29 +2133,61 @@ pub async fn probe_tailscale_preflight() -> TailscalePreflight {
     }
 }
 
-fn check_tailscale_https_ready(node: &Value) -> Result<(), String> {
-    if let Some(state) = node.get("BackendState").and_then(Value::as_str)
-        && state != "Running"
-    {
-        return Err(crate::profile::msg(
+enum TailscaleHttpsReadyError {
+    Transient(String),
+    ConfigurationConflict(String),
+}
+
+impl TailscaleHttpsReadyError {
+    fn is_configuration_conflict(&self) -> bool {
+        matches!(self, Self::ConfigurationConflict(_))
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Transient(msg) | Self::ConfigurationConflict(msg) => msg,
+        }
+    }
+}
+
+fn check_tailscale_https_ready_kind(node: &Value) -> Result<(), TailscaleHttpsReadyError> {
+    let backend_state = node.get("BackendState").and_then(Value::as_str);
+    if backend_state != Some("Running") {
+        return Err(TailscaleHttpsReadyError::Transient(crate::profile::msg(
             "Tailscale 尚未登录或未运行，请先在 Tailscale 客户端完成登录后重试",
             "Tailscale is not signed in or not running; sign in in the Tailscale client first, then retry",
             "Tailscale にサインインしていないか起動していません。先に Tailscale クライアントでサインインしてから再試行してください",
             "Tailscale에 로그인되어 있지 않거나 실행 중이 아닙니다. 먼저 Tailscale 클라이언트에서 로그인한 뒤 다시 시도하세요",
-        ));
+        )));
     }
     if !has_valid_cert_domain(node) {
-        return Err(
+        let node_online = node
+            .get("Self")
+            .and_then(|self_node| self_node.get("Online"))
+            .and_then(Value::as_bool);
+        if node_online != Some(true) {
+            return Err(TailscaleHttpsReadyError::Transient(crate::profile::msg(
+                "Tailscale 节点正在重连，等待恢复在线后将自动重试",
+                "Tailscale node is reconnecting; MuseLink will retry automatically once it is back online",
+                "Tailscale ノードは再接続中です。オンラインに復帰すると自動で再試行します",
+                "Tailscale 노드가 다시 연결 중입니다. 온라인으로 복구되면 자동으로 다시 시도합니다",
+            )));
+        }
+        return Err(TailscaleHttpsReadyError::ConfigurationConflict(
             crate::profile::msg(
-            "Tailnet 尚未启用 HTTPS Certificates，无法为 Serve/Funnel 签发证书；请先在 Tailscale 管理控制台 DNS 页面开启 HTTPS Certificates 后重试",
-            "HTTPS Certificates are not enabled for this tailnet, so no certificate can be issued for Serve/Funnel; enable HTTPS Certificates on the DNS page of the Tailscale admin console first, then retry",
-            "この Tailnet では HTTPS Certificates が有効になっていないため、Serve/Funnel 用の証明書を発行できません。先に Tailscale 管理コンソールの DNS ページで HTTPS Certificates を有効にしてから再試行してください",
-            "이 Tailnet에서 HTTPS Certificates가 활성화되어 있지 않아 Serve/Funnel 인증서를 발급할 수 없습니다. 먼저 Tailscale 관리 콘솔의 DNS 페이지에서 HTTPS Certificates를 켠 뒤 다시 시도하세요",
-        )
-                .into(),
-        );
+                "Tailnet 尚未启用 HTTPS Certificates，无法为 Serve/Funnel 签发证书；请先在 Tailscale 管理控制台 DNS 页面开启 HTTPS Certificates 后重试",
+                "HTTPS Certificates are not enabled for this tailnet, so no certificate can be issued for Serve/Funnel; enable HTTPS Certificates on the DNS page of the Tailscale admin console first, then retry",
+                "この Tailnet では HTTPS Certificates が有効になっていないため、Serve/Funnel 用の証明書を発行できません。先に Tailscale 管理コンソールの DNS ページで HTTPS Certificates を有効にしてから再試行してください",
+                "이 Tailnet에서 HTTPS Certificates가 활성화되어 있지 않아 Serve/Funnel 인증서를 발급할 수 없습니다. 먼저 Tailscale 관리 콘솔의 DNS 페이지에서 HTTPS Certificates를 켠 뒤 다시 시도하세요",
+            ),
+        ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn check_tailscale_https_ready(node: &Value) -> Result<(), String> {
+    check_tailscale_https_ready_kind(node).map_err(TailscaleHttpsReadyError::into_message)
 }
 
 // Keep the whole selected listener, including host names and handler options. Other
@@ -2303,6 +2727,105 @@ fn ensure_exclusive_mapping_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase4_10_mesh_audit_redacts_endpoints_and_limits_hints() {
+        let status = json!({"BackendState":"Running","Peer":{"private-machine":{},"private-other":{}},"Health":[]});
+        let listeners = parse_mesh_netstat(
+            "TCP 192.168.2.8:445 0.0.0.0:0 LISTENING 23\nTCP [::]:3389 [::]:0 LISTENING 40",
+            false,
+        );
+        for (os, cmd) in [
+            ("windows", "Get-NetTCPConnection "),
+            ("linux", "ss -ltnp "),
+            ("macos", "lsof -nP "),
+        ] {
+            let report = evaluate_mesh_audit(os, "funnel", Some(&status), &listeners);
+            assert_eq!(report.severity, MeshAuditSeverity::Warning);
+            assert_eq!(report.exposure_mode, "funnel");
+            assert!(report.tailscale_running && report.tailscale_installed);
+            assert_eq!(report.peer_count, 2);
+            assert_eq!(report.risky_ports.len(), 2);
+            assert_eq!(report.hints.len(), 2);
+            for (hint, port) in report.hints.iter().zip([445, 3389]) {
+                assert!(hint.command.starts_with(cmd) && hint.command.contains(&port.to_string()));
+                assert!(!hint.title.is_empty() && !hint.description.is_empty());
+            }
+            let raw = serde_json::to_string(&report).unwrap();
+            assert!(!raw.contains("192.168.2.8") && !raw.contains("private-machine"));
+            assert_eq!(
+                evaluate_mesh_audit(os, "serve", Some(&status), &[]).severity,
+                MeshAuditSeverity::Ok
+            );
+        }
+        assert_eq!(
+            platform_exe_name("tailscale.exe"),
+            if cfg!(windows) {
+                "tailscale.exe"
+            } else {
+                "tailscale"
+            }
+        );
+    }
+
+    #[test]
+    fn phase4_11_loopback_and_listener_parsing() {
+        let win = parse_mesh_netstat(
+            "TCP 127.0.0.1:22 0.0.0.0:0 LISTENING 10
+TCP [::1]:445 [::]:0 LISTENING 11
+TCP [::ffff:127.0.0.1]:445 [::]:0 LISTENING 12
+TCP 0.0.0.0:445 0.0.0.0:0 LISTENING 13
+TCP [::]:3389 [::]:0 LISTENING 14
+TCP 0.0.0.0:5900 1.2.3.4:23 ESTABLISHED 15
+TCP 0.0.0.0:80 0.0.0.0:0 LISTENING 16",
+            false,
+        );
+        assert_eq!(
+            win.iter()
+                .map(|p| p.bind_summary.as_str())
+                .collect::<Vec<_>>(),
+            ["0.0.0.0:445", "[::]:3389"]
+        );
+        let linux = parse_mesh_proc(
+            "0: 0100007F:0016 00000000:0000 0A
+1: 00000000000000000000000001000000:01BD 0 0A
+2: 00000000:01BD 0 0A
+3: 00000000000000000000000000000000:0D3D 0 0A
+4: 00000000:170C 0 01
+5: 00000000:0050 0 0A",
+        );
+        assert_eq!(linux, win);
+        let mac = parse_mesh_netstat(
+            "tcp4 0 0 127.0.0.1.22 *.* LISTEN
+tcp6 0 0 ::1.5900 *.* LISTEN
+tcp4 0 0 *.22 *.* LISTEN
+tcp6 0 0 *.5900 *.* LISTEN",
+            true,
+        );
+        assert_eq!(
+            mac.iter().map(|p| p.service.as_str()).collect::<Vec<_>>(),
+            ["SSH", "VNC"]
+        );
+        // Phase 5 P1-13: dual-stack coverage tracks failed / partial / complete distinctly,
+        // and IPv6-only listeners are preserved even when IPv4 fails.
+        let (none_found, none_cov) =
+            combine_dual_stack_coverage::<MeshAuditPortFinding>(None, None);
+        assert!(none_found.is_empty() && none_cov == PortScanCoverage::Failed);
+        let v6_only = parse_mesh_netstat("TCP [::]:445 [::]:0 LISTENING 21", false);
+        let (part_found, part_cov) =
+            combine_dual_stack_coverage(None, Some((v6_only.clone(), false)));
+        assert_eq!(part_cov, PortScanCoverage::Partial);
+        assert_eq!(part_found.len(), 1);
+        assert_eq!(part_found[0].bind_summary, "[::]:445");
+        let (trunc_found, trunc_cov) =
+            combine_dual_stack_coverage(Some((vec![], true)), Some((v6_only.clone(), false)));
+        assert_eq!(trunc_cov, PortScanCoverage::Partial);
+        assert_eq!(trunc_found.len(), 1);
+        let (full_found, full_cov) =
+            combine_dual_stack_coverage(Some((vec![], false)), Some((v6_only, false)));
+        assert_eq!(full_cov, PortScanCoverage::Complete);
+        assert_eq!(full_found.len(), 1);
+    }
+
     fn foreign_funnel_cfg(ports: &[u16]) -> Value {
         let mut web = serde_json::Map::new();
         let mut tcp = serde_json::Map::new();
@@ -3110,6 +3633,7 @@ exec /bin/sleep 15
         assert!(
             check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": []
             }))
             .unwrap_err()
@@ -3118,6 +3642,7 @@ exec /bin/sleep 15
         assert!(
             check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": null
             }))
             .unwrap_err()
@@ -3230,6 +3755,7 @@ exec /bin/sleep 15
         for cert_domains in [json!([""]), json!(["  "]), json!("host.ts.net"), json!(123)] {
             let err = check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": cert_domains
             }))
             .unwrap_err();
@@ -3247,6 +3773,98 @@ exec /bin/sleep 15
             }))
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn issue76_tailscale_transient_outage_does_not_freeze_conflict_and_recovers() {
+        // Regression test for #76: during an in-place Tailscale update, `status --json`
+        // may transiently report Stopped/Starting, fail IPC, or report Online=false with
+        // unhydrated CertDomains. None of these are permanent configuration conflicts;
+        // `configuration_conflict` must remain false so the supervisor keeps retrying and
+        // recovers automatically once Tailscale is back online.
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join(crate::core::token::generate()),
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_cli = phase.clone();
+        let serve_cfg = json!({
+            "Web": { "demo.tailnet.ts.net:8443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:18790" } } } },
+            "TCP": { "8443": { "HTTPS": true } },
+            "AllowFunnel": { "demo.tailnet.ts.net:8443": false }
+        });
+        let serve_cfg_cli = serve_cfg.clone();
+
+        let mut manager = TunnelManager::new(profile.clone());
+        manager.test_cli = Some(Box::new(move |args| {
+            let p = phase_cli.load(std::sync::atomic::Ordering::SeqCst);
+            if args == ["status", "--json"] {
+                return match p {
+                    0 => Ok(json!({ "BackendState": "Stopped", "CertDomains": [] }).to_string()),
+                    1 => Err("failed to connect to local tailscaled".into()),
+                    2 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": false },
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    3 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": null,
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    4 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": null },
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    _ => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": true },
+                        "CertDomains": ["demo.tailnet.ts.net"]
+                    })
+                    .to_string()),
+                };
+            }
+            if args.get(1) == Some(&"status") {
+                return if p < 5 {
+                    Ok(json!({}).to_string())
+                } else {
+                    Ok(serve_cfg_cli.to_string())
+                };
+            }
+            Ok(String::new())
+        }));
+
+        let settings = ProviderSettings {
+            kind: ProviderKind::TailscaleServe,
+            https_port: 8443,
+            ..Default::default()
+        };
+
+        for p in 0..5 {
+            phase.store(p, std::sync::atomic::Ordering::SeqCst);
+            let err = manager.start(&settings, 18790, false).await.unwrap_err();
+            assert!(!err.is_empty(), "phase {p} must return an error");
+            assert!(
+                !manager.configuration_conflict,
+                "phase {p} transient Tailscale outage must not set configuration_conflict"
+            );
+        }
+
+        // Tailscale finishes updating and comes back online -> start recovers cleanly.
+        phase.store(5, std::sync::atomic::Ordering::SeqCst);
+        let obs = manager.start(&settings, 18790, false).await.unwrap();
+        assert!(obs.configured);
+        assert!(obs.online);
+        assert!(!manager.configuration_conflict);
+
+        let _ = std::fs::remove_dir_all(&profile.home);
     }
 
     #[test]
