@@ -6,6 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.8.3] - 2027-01-02
+
+### Fixed
+- **Floating pill avatar restored to the original animated avatar**: on v0.8.2 the pill showed the app icon instead of the avatar because the avatar MP4 failed to load in WebView2 and fell back to the app icon. Idle/working avatar states now use animated WebP images (converted from the original avatar videos, background kept) bundled directly into the app, with no video decoding involved; the fallback image is also the original avatar still, never the app icon. Name display, pill shadow, edge snapping, permanent-grant dot and update badge are unchanged; local port 18890, permanent grants, own update key and endpoint, auto-reconnect, 5-second update check and code-control switch are preserved.
+
 ## [v0.8.2] - 2027-01-01
 
 ### Fixed

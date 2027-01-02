@@ -2,14 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize, PhysicalPosition } from "@tauri-apps/api/window";
-import appIcon from "../../src-tauri/icons/128x128.png";
+import idleAvatar from "../assets/avatar-idle.webp";
+import workingAvatar from "../assets/avatar-working.webp";
+import stillAvatar from "../assets/avatar-still.png";
 import { detectBrowserLanguage, LanguageProvider, useLanguage, type Language } from "@/lib/i18n";
 import type { Snapshot } from "@/lib/use-bridge";
 
 // 桌面悬浮图标：小乖原始头像（原样圆形裁切，不抠背景）。待机播休闲动画，有真实活动（命令执行、待审批、
 // 文件活动、协作任务进行中）时切工作动画；单击打开主窗口，拖动移动，右键菜单。
-const IDLE_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-idle.mp4`;
-const WORKING_VIDEO = `${import.meta.env.BASE_URL}assets/avatar-working.mp4`;
+// 头像动画用图片动画（WebP）直接 import：v0.8.2 实机 MP4 在 WebView2 里加载失败，
+// 胶囊回退成了应用图标；图片动画不依赖视频解码。兜底也是小乖原始头像静态图，
+// 不再回退应用图标。
 // 文件活动是瞬时的，活动后保持工作动画几秒再回待机，避免频繁闪烁。
 const ACTIVITY_HOLD_MS = 4000;
 // 阴影边距（逻辑像素）：窗口比胶囊大一圈透明边，B 版阴影（0 4px 18px）才不会被窗口裁掉。
@@ -133,7 +136,7 @@ export default function FloatBall() {
 
 function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null; working: boolean; updateVersion: string | null }) {
   const { t } = useLanguage();
-  const [failedVideos, setFailedVideos] = useState<ReadonlySet<string>>(new Set());
+  const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(new Set());
   const press = useRef<{ x: number; y: number; at: number; dragged: boolean; winX: number; winY: number } | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
 
@@ -179,7 +182,7 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
     .join(" · ");
 
   const markFailed = (name: string) =>
-    setFailedVideos(previous => new Set(previous).add(name));
+    setFailedImages(previous => new Set(previous).add(name));
 
   return (
     <div
@@ -258,12 +261,12 @@ function Ball({ snapshot, working, updateVersion }: { snapshot: Snapshot | null;
       >
         <div style={{ position: "relative", width: 32, height: 32, flex: "none", borderRadius: "50%", overflow: "hidden", background: "transparent" }}>
           <div style={{ position: "absolute", inset: 0, borderRadius: "50%", overflow: "hidden", background: "transparent" }}>
-            {failedVideos.has("idle") && failedVideos.has("working") ? (
-              <img src={appIcon} alt="" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none" }} />
+            {failedImages.has("idle") && failedImages.has("working") ? (
+              <img src={stillAvatar} alt="" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none" }} />
             ) : (
               <>
-                <video src={IDLE_VIDEO} muted loop autoPlay playsInline preload="auto" draggable={false} onError={() => markFailed("idle")} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", opacity: working && !failedVideos.has("working") ? 0 : 1, transition: "opacity 0.25s ease" }} />
-                <video src={WORKING_VIDEO} muted loop autoPlay playsInline preload="auto" draggable={false} onError={() => markFailed("working")} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", opacity: working && !failedVideos.has("working") ? 1 : 0, transition: "opacity 0.25s ease" }} />
+                <img src={idleAvatar} alt="" draggable={false} onError={() => markFailed("idle")} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", opacity: working && !failedImages.has("working") ? 0 : 1, transition: "opacity 0.25s ease" }} />
+                <img src={workingAvatar} alt="" draggable={false} onError={() => markFailed("working")} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", pointerEvents: "none", opacity: working && !failedImages.has("working") ? 1 : 0, transition: "opacity 0.25s ease" }} />
               </>
             )}
           </div>
